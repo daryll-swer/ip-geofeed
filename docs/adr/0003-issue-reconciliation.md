@@ -25,9 +25,12 @@ The evidence does not establish which endpoint failed or why.
 - Verify the current workflow run, attempt and main revision before writing.
   A partial or inconsistent page set cannot prove currency. Repeat the
   currency check after retry delays; a confirmed newer run supersedes this one.
-- Only reconcile a single marked bot issue. Do not repeat a mutation on
-  timeout. Read back the intended state; if it cannot be confirmed, report
-  incomplete. Close only after complete, current recovery.
+- Only reconcile a single marked bot issue. Confirm absence with a second
+  list read before creating one. Re-select the issue after API backoff.
+  Never resend an uncertain mutation. Read back immediately, then after
+  one and two seconds if the new issue is absent or the old state persists.
+  Stop on conflicting identity, unavailable evidence or budget exhaustion.
+  Close only after complete, current recovery.
 
 ## Consequences
 
@@ -36,6 +39,10 @@ Inspect the failed step, not just the workflow conclusion. For an uncertain
 write, inspect open **and closed** bot issues before authorising another run.
 Resolve competing markers explicitly. Do not create a replacement by hand or
 rerun a superseded revision. A later trusted current run reconciles state.
+
+An immediate listing did not confirm the newly created [test issue](https://github.com/daryll-swer/ip-geofeed/issues/5).
+A later read did. Neither the delay nor its cause is guaranteed, so these
+short waits are repository policy, not a GitHub consistency guarantee.
 
 Serialisation and fresh reads reduce races but cannot make GitHub's separate
 read and write calls atomic. Publication verification still has unauthenticated

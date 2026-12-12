@@ -1,0 +1,16 @@
+[tool.ruff]
+target-version = "py315"
+line-length = 100
+cache-dir = ".tooling/ruff-cache"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "UP", "B"]
+
+[tool.mypy]
+cache_dir = ".tooling/mypy-cache"
+disallow_untyped_defs = true
+check_untyped_defs = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+warn_unreachable = true
+show_error_codes = true

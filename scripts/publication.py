@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import re
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
-from typing import Callable
 
 from audit import Discovery
 from feed import BODY_LIMIT, InputError, parse_feed
@@ -21,19 +21,20 @@ CACHE_BODY_LIMIT = BODY_LIMIT + (4 * 1024 * 1024)
 
 
 def cache_delay(response: Response, wall: float) -> int:
+    """Return bounded freshness in seconds for the next poll."""
     control = response.headers.get("cache-control", "").lower()
     if re.search(r"(?:^|,)\s*(?:no-cache|no-store)(?:[\s,=]|$)", control):
         return 0
-    age = response.headers.get("age", "")
-    age = int(age) if re.fullmatch(r"[0-9]{1,9}", age) else 0
+    age_header = response.headers.get("age", "")
+    age = int(age_header) if re.fullmatch(r"[0-9]{1,9}", age_header) else 0
     for key in ("s-maxage", "max-age"):
-        match = re.search(r'(?:^|,)\s*' + key + r'\s*=\s*"?([0-9]{1,9})"?(?:\s*,|\s*$)', control)
+        match = re.search(r"(?:^|,)\s*" + key + r'\s*=\s*"?([0-9]{1,9})"?(?:\s*,|\s*$)', control)
         if match:
             return min(BACKOFF_CAP, max(0, int(match[1]) - age))
     try:
         expires = parsedate_to_datetime(response.headers.get("expires", "")).timestamp()
         return max(0, min(BACKOFF_CAP, int(expires - wall)))
-    except (OSError, OverflowError, TypeError, ValueError):
+    except OSError, OverflowError, TypeError, ValueError:
         return 0
 
 
@@ -44,14 +45,26 @@ class PollResult:
     cache_delay: int = 0
 
 
-def verify_publication(expected: bytes, discovery: Callable[[Deadline, Report], Discovery],
-                       current: Callable[[Deadline], bool], transport: Transport,
-                       deadline: Deadline, report: Report) -> None:
+def verify_publication(
+    expected: bytes,
+    discovery: Callable[[Deadline, Report], Discovery],
+    current: Callable[[Deadline], bool],
+    transport: Transport,
+    deadline: Deadline,
+    report: Report,
+) -> None:
+    """Poll managed publications within the deadline and report only current results.
+
+    Refresh registry discovery before reporting a final mismatch; an exact
+    match still requires a final revision check.
+    """
     stage = "publication"
     responses: OrderedDict[str, Response] = OrderedDict()
     cached_size = 0
     results: dict[str, PollResult] = {}
-    refresh_at = deadline.end - min(DISCOVERY_REFRESH_RESERVE, (deadline.end - deadline.clock.now()) / 4)
+    refresh_at = deadline.end - min(
+        DISCOVERY_REFRESH_RESERVE, (deadline.end - deadline.clock.now()) / 4
+    )
     refreshed = False
 
     def guard() -> bool:
@@ -103,8 +116,11 @@ def verify_publication(expected: bytes, discovery: Callable[[Deadline, Report], 
             try:
                 result = transport.get(url, deadline, cached=responses.get(url))
                 if result.status != 200:
-                    results[url] = PollResult("failure", "publication-http-status",
-                                              cache_delay(result, deadline.clock.wall()))
+                    results[url] = PollResult(
+                        "failure",
+                        "publication-http-status",
+                        cache_delay(result, deadline.clock.wall()),
+                    )
                     continue
                 if url in responses:
                     cached_size -= len(responses.pop(url).body)
@@ -151,7 +167,8 @@ def verify_publication(expected: bytes, discovery: Callable[[Deadline, Report], 
             break
         while deadline.clock.now() < wake:
             deadline.clock.sleep(min(CURRENCY_INTERVAL, wake - deadline.clock.now()))
-            if not guard():
+            # The next poll already checks currency at the final wake.
+            if deadline.clock.now() < wake and not guard():
                 return
         backoff = min(BACKOFF_CAP, backoff * 2)
 
@@ -159,9 +176,9 @@ def verify_publication(expected: bytes, discovery: Callable[[Deadline, Report], 
         report.add(stage, "incomplete", "publication-final-check-unavailable")
         return
     for url in urls:
-        result = results.get(url)
-        if result and result.outcome != "pass":
-            report.add(stage, result.outcome, result.code)
-        elif not result:
+        verdict = results.get(url)
+        if verdict and verdict.outcome != "pass":
+            report.add(stage, verdict.outcome, verdict.code)
+        elif not verdict:
             report.add(stage, "incomplete", "publication-final-check-unavailable")
     report.done(stage)

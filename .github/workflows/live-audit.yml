@@ -30,10 +30,16 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Set up pinned Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: .python-version
+
       - name: Install pinned ISO data
         run: |
-          python3 -m venv .venv
-          .venv/bin/python -m pip install --require-hashes --only-binary=:all: --no-deps -r requirements.txt
+          python -B scripts/runtime_pin.py
+          python -B -m venv .venv
+          .venv/bin/python -B -m pip install --require-hashes --only-binary=:all: --no-deps -r requirements.txt
 
       - name: Audit and verify accepted publication
         id: checks
@@ -42,7 +48,7 @@ jobs:
             local mode="$1" status=0
             local file="$RUNNER_TEMP/geofeed-$mode.json"
             shift
-            .venv/bin/python scripts/check_authority.py --mode "$mode" --asn 149794 \
+            .venv/bin/python -B scripts/check_authority.py --mode "$mode" --asn 149794 \
               --revision "$GITHUB_SHA" --json-report "$file" "$@" || status=$?
             if [[ -s "$file" ]]; then
               printf '%s=%s\n' "$mode" "$(<"$file")" >> "$GITHUB_OUTPUT"
@@ -77,9 +83,17 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Set up pinned Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: .python-version
+
+      - name: Verify runtime
+        run: python -B scripts/runtime_pin.py
+
       - name: Reconcile tracking issue
         env:
           AUDIT_REPORT: ${{ needs.live.outputs.audit }}
           PUBLICATION_REPORT: ${{ needs.live.outputs.publication }}
           GH_ISSUE_TOKEN: ${{ github.token }}
-        run: python3 scripts/update_issue.py --apply
+        run: python -B scripts/update_issue.py --apply

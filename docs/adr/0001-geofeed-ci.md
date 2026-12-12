@@ -2,7 +2,7 @@
 
 Date: 2026-06-30
 
-Status: Accepted
+Status: Superseded by [ADR 0002](0002-independent-validation-and-publication.md). The decision and implementation notes below are historical, not a runbook.
 
 ## Context
 
@@ -62,7 +62,7 @@ The CI result can fail because of external dependency drift or temporary APNIC W
 
 ## Implementation Clarification
 
-This clarification describes the current implementation without changing the original decision or its date. Repository-specific CI policies are not additional RFC requirements, and a passing check is not a certification of full RFC conformance.
+This clarification describes the implementation at the time of this decision. Repository-specific CI policies are not additional RFC requirements, and a passing check is not a certification of full RFC conformance.
 
 ### Discovery and Trust
 
@@ -88,7 +88,7 @@ Intentional nesting remains important: `122.99.126.0/23` has blank location fiel
 
 The fetcher accepts HTTP and HTTPS, follows library-supported redirects and reads complete responses without an explicit size cap. It has no explicit restriction against private, loopback or link-local destinations, including redirect targets. Socket timeouts and retries do not provide those safeguards. Registry attributes and fetched bodies are external inputs, not instructions or evidence that every destination is safe to access from a privileged environment.
 
-These gaps are documented, not fixed or endorsed here. Transport hardening, parser alignment and removal of the pre-merge publication dependency need separate review and authorisation. Diagnostic steps are in [AGENTS.md](../../AGENTS.md#troubleshooting); task state and actual validation results are in [PLANS.md](../../PLANS.md).
+These historical gaps motivated the successor decision. Current diagnostic steps are in [AGENTS.md](../../AGENTS.md#troubleshooting-and-scope); task state and actual validation results are in [PLANS.md](../../PLANS.md).
 
 ## Successor Decision
 

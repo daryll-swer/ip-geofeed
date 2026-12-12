@@ -8,22 +8,45 @@ ROOT = Path(__file__).resolve().parents[1] / ".github/workflows"
 
 
 class WorkflowTests(unittest.TestCase):
-    def test_offline_job_never_calls_live_entrypoint_and_pins_checkout(self):
-        config = (ROOT / "validate.yml").read_text()
-        self.assertIn("\n  validate:\n", config)
-        self.assertIn("scripts/validate_geofeed.py", config)
-        self.assertIn("-m unittest discover -s tests", config)
-        self.assertNotIn("check_authority.py", config)
-        self.assertNotIn("issues: write", config)
-        self.assertTrue(all(re.search(r"@[a-f0-9]{40}(?: |$)", line)
-                            for line in config.splitlines() if "uses:" in line))
+    def assert_pinned_actions(self, config: str) -> None:
+        for action in re.findall(r"(?m)^ *(?:- +)?uses: *(\S+)", config):
+            self.assertRegex(action, r"@[a-f0-9]{40}$")
 
-    def test_only_trusted_publisher_job_has_write_permissions(self):
-        config = (ROOT / "live-audit.yml").read_text()
+    def test_action_pin_check_covers_step_and_mapping_forms(self) -> None:
+        for key in ("      - uses:", "        uses:"):
+            with self.subTest(key=key):
+                self.assert_pinned_actions(f"{key} actions/checkout@{'a' * 40}\n")
+                with self.assertRaises(AssertionError):
+                    self.assert_pinned_actions(f"{key} actions/checkout@v7\n")
+
+    def test_validate_is_offline_and_runs_pinned_quality_checks(self) -> None:
+        config = (ROOT / "validate.yml").read_text(encoding="utf-8")
+        for command in (
+            "\n  validate:\n",
+            "contents: read",
+            "python -I -B scripts/bootstrap.py",
+            'base=(--base "$RUNNER_TEMP/geofeed-base.csv")',
+            '.tooling/bin/python -B scripts/validate_geofeed.py geofeed.csv "${base[@]}"',
+            ".tooling/bin/python -B -W error -m unittest discover -s tests",
+            ".tooling/bin/ruff check scripts tests",
+            ".tooling/bin/ruff format --check scripts tests",
+            ".tooling/bin/mypy scripts",
+            ".tooling/bin/actionlint -shellcheck= -pyflakes= .github/workflows/*.yml",
+        ):
+            self.assertIn(command, config)
+        self.assertNotIn("check_authority.py", config)
+        self.assertNotIn(": write", config)
+        self.assertNotIn("github.token", config)
+        self.assert_pinned_actions(config)
+
+    def test_only_trusted_publisher_job_has_write_permissions(self) -> None:
+        config = (ROOT / "live-audit.yml").read_text(encoding="utf-8")
         live, publisher = config.split("\n  publish-issue:\n", 1)
         self.assertIn("30 6 * * 6", live)
         self.assertIn("cancel-in-progress: true", live)
         self.assertIn('"$GITHUB_EVENT_NAME" != pull_request', live)
+        self.assertIn(".venv/bin/python -B scripts/check_authority.py", live)
+        self.assertIn("--no-deps -r requirements.txt", live)
         self.assertNotIn("issues: write", live)
         self.assertNotIn("GH_ISSUE_TOKEN", live)
         self.assertNotIn("github.token", live)
@@ -32,25 +55,24 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("github.repository == 'daryll-swer/ip-geofeed'", publisher)
         self.assertIn("needs: live", publisher)
         self.assertIn("cancel-in-progress: false", publisher)
-        self.assertIn("scripts/update_issue.py --apply", publisher)
+        self.assertIn("GH_ISSUE_TOKEN: ${{ github.token }}", publisher)
+        self.assertIn("python -B scripts/update_issue.py --apply", publisher)
+        self.assertNotIn("pip install", publisher)
         self.assertEqual(config.count("issues: write"), 1)
-        self.assertTrue(all(re.search(r"@[a-f0-9]{40}(?: |$)", line)
-                            for line in config.splitlines() if "uses:" in line))
+        for job in (live, publisher):
+            self.assertIn("python-version-file: .python-version", job)
+            self.assertIn("python -B scripts/runtime_pin.py", job)
+        self.assert_pinned_actions(config)
 
-    def test_exercise_is_dispatch_only_owner_gated_and_separate_from_production_concurrency(self):
-        config = (ROOT / "issue-exercise.yml").read_text()
-        triggers = config.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
-        self.assertEqual(re.findall(r"^  ([a-z_]+):", triggers, re.MULTILINE), ["workflow_dispatch"])
-        for guard in ("github.event_name == 'workflow_dispatch'", "github.ref == 'refs/heads/main'",
-                      "github.repository == 'daryll-swer/ip-geofeed'", "github.actor == 'daryll-swer'",
-                      "github.triggering_actor == 'daryll-swer'", "github.run_attempt == '1'",
-                      "inputs.confirm == 'create-public-test-issue'"):
-            self.assertIn(guard, config)
-        self.assertIn("group: geofeed-temporary-issue-exercise", config)
-        self.assertNotIn("geofeed-trusted-issue-publisher", config)
-        self.assertIn("cancel-in-progress: false", config)
+    def test_maintenance_is_advisory_and_main_only(self) -> None:
+        config = (ROOT / "python-maintenance.yml").read_text(encoding="utf-8")
+        self.assertIn("schedule:", config)
+        self.assertIn("workflow_dispatch:", config)
+        self.assertNotRegex(config, r"(?m)^  (?:push|pull_request[^:]*):")
+        self.assertIn("github.ref == 'refs/heads/main'", config)
+        self.assertIn("github.repository == 'daryll-swer/ip-geofeed'", config)
+        self.assertNotIn(": write", config)
         self.assertIn("persist-credentials: false", config)
-        self.assertEqual(config.count("issues: write"), 1)
-        self.assertIn("scripts/issue_exercise.py", config)
-        self.assertTrue(all(re.search(r"@[a-f0-9]{40}(?: |$)", line)
-                            for line in config.splitlines() if "uses:" in line))
+        self.assertIn("python -B scripts/check_python_release.py", config)
+        self.assertIn('tee -a "$GITHUB_STEP_SUMMARY"', config)
+        self.assert_pinned_actions(config)
