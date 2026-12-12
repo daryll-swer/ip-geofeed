@@ -1,12 +1,24 @@
 import random
 import unittest
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from unittest.mock import Mock
 
+# Import the test support module before importing scripts.
 from support import Timer, response
-from audit import Discovery, Selection, audit, audit_feeds, discover, merge_reference, partition, supporting_route
+
+# isort: split
+from audit import (
+    Discovery,
+    Selection,
+    audit,
+    audit_feeds,
+    discover,
+    merge_reference,
+    partition,
+    supporting_route,
+)
 from evidence import Evidence, Observation, Registration, Rpki, Span, Vrp, parse_rdap, whois_ranges
-from feed import Feed, Policy, network
+from feed import Feed, Network, Policy, network
 from report import Report
 from transport import FetchError, Response
 
@@ -15,11 +27,17 @@ CHILD = "https://child.example/feed"
 NO_POLICY = Policy((), frozenset())
 
 
-def reg(prefix, urls=(), identity="ORG-OWNER", **kwargs):
-    return Registration(Span.of(network(prefix)), identity, urls, **kwargs)
+def reg(
+    prefix: str,
+    urls: tuple[str, ...] = (),
+    identity: str | None = "ORG-OWNER",
+    *,
+    updated: datetime | None = None,
+) -> Registration:
+    return Registration(Span.of(network(prefix)), identity, urls, updated)
 
 
-def fake_evidence():
+def fake_evidence() -> Mock:
     source = Mock()
     source.asn = 149794
     source.transport.ports = frozenset()
@@ -28,24 +46,34 @@ def fake_evidence():
 
 
 class RegistryTests(unittest.TestCase):
-    def test_rdap_extension_advertisement_not_required_and_types(self):
+    def test_rdap_extension_advertisement_not_required_and_types(self) -> None:
         prefix = network("8.8.8.0/24")
         base = {
-            "objectClassName": "ip network", "startAddress": "8.8.8.0", "endAddress": "8.8.8.255",
+            "objectClassName": "ip network",
+            "startAddress": "8.8.8.0",
+            "endAddress": "8.8.8.255",
             "entities": [{"handle": "ORG-OWNER", "roles": ["registrant"]}],
-            "links": [{"value": "https://rdap.example/ip/8.8.8.0/24", "rel": "geofeed", "href": MANAGED}],
+            "links": [
+                {"value": "https://rdap.example/ip/8.8.8.0/24", "rel": "geofeed", "href": MANAGED}
+            ],
         }
         reg_apnic = parse_rdap(base, prefix)
         self.assertTrue(reg_apnic.missing_media)
         self.assertEqual(reg_apnic.urls, (MANAGED,))
-        for changed in (dict(base, endAddress="8.8.8.127"), dict(base, links=[{"rel": "geofeed"}]),
-                        dict(base, links=[None]), dict(base, entities=[None])):
+        for changed in (
+            dict(base, endAddress="8.8.8.127"),
+            dict(base, links=[{"rel": "geofeed"}]),
+            dict(base, links=[None]),
+            dict(base, entities=[None]),
+        ):
             with self.assertRaises(FetchError):
                 parse_rdap(changed, prefix)
 
-    def test_rpsl_attribute_precedence_and_conflicting_rdap(self):
-        text = ("% APNIC service\n\ninetnum: 8.8.8.0 - 8.8.8.255\norg: ORG-OWNER\n"
-                f"remarks: Geofeed {CHILD}\ngeofeed: {MANAGED}\nsource: APNIC\n")
+    def test_rpsl_attribute_precedence_and_conflicting_rdap(self) -> None:
+        text = (
+            "% APNIC service\n\ninetnum: 8.8.8.0 - 8.8.8.255\norg: ORG-OWNER\n"
+            f"remarks: Geofeed {CHILD}\ngeofeed: {MANAGED}\nsource: APNIC\n"
+        )
         local = whois_ranges(text)
         self.assertEqual(local[0].urls, (MANAGED,))
         transport = fake_evidence().transport
@@ -56,12 +84,27 @@ class RegistryTests(unittest.TestCase):
         with self.assertRaisesRegex(FetchError, "ambiguous-registry-reference"):
             merge_reference(reg("8.8.8.0/24", (MANAGED, CHILD)), [], transport)
 
-    def test_real_hierarchy_queries_entire_row_and_covering_envelope(self):
+    def test_equal_range_conflict_needs_timestamps_on_all_whois_references(self) -> None:
+        prefix = "8.8.8.0/24"
+        transport = fake_evidence().transport
+        remote = reg(prefix)
+        older = reg(prefix, (CHILD,), updated=datetime.fromisoformat("2026-01-01T00:00:00Z"))
+        newer = reg(prefix, (MANAGED,), updated=datetime.fromisoformat("2026-02-01T00:00:00Z"))
+
+        self.assertEqual(merge_reference(remote, [older, newer], transport), MANAGED)
+        with self.assertRaisesRegex(FetchError, "ambiguous-registry-reference"):
+            merge_reference(remote, [reg(prefix, (CHILD,)), newer], transport)
+
+    def test_real_hierarchy_queries_entire_row_and_covering_envelope(self) -> None:
         transport = Mock()
-        transport.get.return_value = response({
-            "objectClassName": "ip network", "startAddress": "8.8.8.0", "endAddress": "8.8.8.255",
-            "entities": [{"handle": "ORG-OWNER", "roles": ["registrant"]}],
-        })
+        transport.get.return_value = response(
+            {
+                "objectClassName": "ip network",
+                "startAddress": "8.8.8.0",
+                "endAddress": "8.8.8.255",
+                "entities": [{"handle": "ORG-OWNER", "roles": ["registrant"]}],
+            }
+        )
         transport.whois.side_effect = [
             "% APNIC\n\ninetnum: 8.8.8.0 - 8.8.8.255\nsource: APNIC\n",
             "% APNIC\n\ninetnum: 8.8.8.32 - 8.8.8.159\nsource: APNIC\n",
@@ -74,18 +117,22 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(transport.whois.call_args_list[1].args[0], "-M -r -T inetnum 8.8.8.0/24")
         self.assertTrue(transport.get.call_args.args[0].endswith("/ip/8.8.8.0/25"))
 
-    def test_partition_exactly_covers_inclusive_range_and_respects_boundaries(self):
+    def test_partition_exactly_covers_inclusive_range_and_respects_boundaries(self) -> None:
         rng = random.Random(149794)
         area = Span(4, 0, 255)
         for _ in range(100):
             boundaries = [Span(4, *sorted(rng.sample(range(256), 2))) for _ in range(20)]
             outcome = partition(area, boundaries)
-            self.assertEqual([addr for part in outcome for addr in range(part.first, part.last + 1)],
-                             list(range(256)))
+            self.assertEqual(
+                [addr for part in outcome for addr in range(part.first, part.last + 1)],
+                list(range(256)),
+            )
             for part in outcome:
-                self.assertTrue(all(not part.overlaps(bound) or bound.covers(part) for bound in boundaries))
+                self.assertTrue(
+                    all(not part.overlaps(bound) or bound.covers(part) for bound in boundaries)
+                )
 
-    def test_more_specific_reference_wins_even_if_parent_broken(self):
+    def test_more_specific_reference_wins_even_if_parent_broken(self) -> None:
         parent = reg("8.8.8.0/24", ("http://bad.example/feed",))
         child = reg("8.8.8.0/25", (CHILD,))
         evidence = fake_evidence()
@@ -97,7 +144,7 @@ class RegistryTests(unittest.TestCase):
         evidence.corroborate.assert_not_called()
         self.assertEqual(report.stages["authority"], "pass")
 
-    def test_child_without_reference_inherits_and_owned_need_no_routing(self):
+    def test_child_without_reference_inherits_and_owned_need_no_routing(self) -> None:
         parent = reg("8.8.8.0/24", (MANAGED,))
         child = reg("8.8.8.0/25")
         evidence = fake_evidence()
@@ -105,42 +152,55 @@ class RegistryTests(unittest.TestCase):
         evidence.corroborate.return_value = parent
         report = Report("audit")
         feed = Feed({network("8.8.8.8"): ("US", "", "", "")}, ())
-        self.assertEqual(discover(feed, NO_POLICY, evidence, Timer().deadline, report,
-                                  lambda: None).managed, {MANAGED})
+        self.assertEqual(
+            discover(feed, NO_POLICY, evidence, Timer().deadline, report, lambda: None).managed,
+            {MANAGED},
+        )
         evidence.rpki.assert_not_called()
         evidence.ranges.return_value = ([child], child)
         report = Report("audit")
         discover(feed, NO_POLICY, evidence, Timer().deadline, report, lambda: None)
         self.assertEqual(report.stages["authority"], "warning")
 
-    def test_delegation_wins_inside_aggregate_and_conflicts_with_explicit_row(self):
+    def test_delegation_wins_inside_aggregate_and_conflicts_with_explicit_row(self) -> None:
         parent, child = reg("8.8.8.0/24", (MANAGED,)), reg("8.8.8.128/25", (CHILD,), "ORG-LESSEE")
         evidence = fake_evidence()
         evidence.ranges.side_effect = lambda prefix, deadline: (
-            ([child, parent], parent if prefix.prefixlen == 24 else child))
+            ([child, parent], parent if prefix.prefixlen == 24 else child)
+        )
         evidence.corroborate.return_value = child
         candidates = {network("8.8.8.0/24"): ("US", "", "", "")}
         policy = Policy((network("8.8.8.128/25"),), frozenset())
         report = Report("audit")
-        result = discover(Feed(candidates, ()), policy, evidence, Timer().deadline, report, lambda: ())
+        result = discover(
+            Feed(candidates, ()), policy, evidence, Timer().deadline, report, lambda: ()
+        )
         self.assertEqual(result.managed, {MANAGED})
         self.assertTrue(any(item.url == CHILD and item.delegated for item in result.selected))
         self.assertEqual(report.stages["authority"], "pass")
         candidates[policy.delegations[0]] = ("", "", "", "")
         report = Report("audit")
         discover(Feed(candidates, ()), policy, evidence, Timer().deadline, report, lambda: ())
-        self.assertIn("explicit-row-in-independent-delegation", {f["code"] for f in report.findings})
+        self.assertIn(
+            "explicit-row-in-independent-delegation", {f["code"] for f in report.findings}
+        )
 
-    def test_unknown_registration_identity_has_no_owned_default(self):
+    def test_unknown_registration_identity_has_no_owned_default(self) -> None:
         evidence = fake_evidence()
         item = reg("8.8.8.0/24", (), None)
         evidence.ranges.return_value = ([item], item)
         report = Report("audit")
-        discover(Feed({network("8.8.8.8"): ("", "", "", "")}, ()), NO_POLICY,
-                 evidence, Timer().deadline, report, lambda: ())
+        discover(
+            Feed({network("8.8.8.8"): ("", "", "", "")}, ()),
+            NO_POLICY,
+            evidence,
+            Timer().deadline,
+            report,
+            lambda: (),
+        )
         self.assertEqual(report.stages["authority"], "incomplete")
 
-    def test_eligible_dormant_roa_and_ineligible_parent_or_sibling(self):
+    def test_eligible_dormant_roa_and_ineligible_parent_or_sibling(self) -> None:
         for geo, block, parent, sibling in (
             ("8.8.8.1", "8.8.8.0/24", "8.8.8.0/23", "8.8.9.0/24"),
             ("2001:4860:11::/64", "2001:4860:11::/48", "2001:4860:10::/47", "2001:4860:10::/48"),
@@ -149,19 +209,44 @@ class RegistryTests(unittest.TestCase):
                 lease = Span.of(network(block))
                 vrp = Vrp(network(block), 149794, network(block).prefixlen)
                 evidence = fake_evidence()
-                evidence.rpki_evidence.side_effect = lambda candidate, _: (
-                    Rpki("valid", (vrp,)) if candidate == vrp.prefix else
-                    Rpki("invalid-length", (vrp,)) if lease.covers(Span.of(candidate))
-                    else Rpki("not-found", ()))
+
+                def rpki_for(
+                    candidate: Network, _: object, vrp: Vrp = vrp, lease: Span = lease
+                ) -> Rpki:
+                    if candidate == vrp.prefix:
+                        return Rpki("valid", (vrp,))
+                    if lease.covers(Span.of(candidate)):
+                        return Rpki("invalid-length", (vrp,))
+                    return Rpki("not-found", ())
+
+                evidence.rpki_evidence.side_effect = rpki_for
                 evidence.irr_routes.return_value = set()
-                self.assertEqual(supporting_route(network(geo), lease, (), evidence, Timer().deadline),
-                                 "valid")
+                self.assertEqual(
+                    supporting_route(network(geo), lease, (), evidence, Timer().deadline), "valid"
+                )
                 for rejected in (parent, sibling):
-                    self.assertEqual(supporting_route(network(rejected), lease, (), evidence,
-                                                      Timer().deadline), "no-route")
+                    self.assertEqual(
+                        supporting_route(network(rejected), lease, (), evidence, Timer().deadline),
+                        "no-route",
+                    )
                 self.assertFalse(evidence.rpki.called)
 
-    def test_irr_fallback_only_on_notfound_not_unavailable_or_invalid(self):
+    def test_lease_candidates_in_other_address_family_are_ignored(self) -> None:
+        row = network("8.8.8.8")
+        lease = Span.of(network("8.8.8.0/24"))
+        # This IPv6 address has the same integer value as the IPv4 address.
+        other = network("::808:808")
+        evidence = fake_evidence()
+        evidence.rpki_evidence.return_value = Rpki("not-found", (Vrp(other, 149794, 128),))
+        evidence.irr_routes.return_value = {other}
+
+        result = supporting_route(row, lease, (other,), evidence, Timer().deadline)
+
+        self.assertEqual(result, "no-route")
+        evidence.rpki.assert_not_called()
+        evidence.rpki_evidence.assert_called_once()
+
+    def test_irr_fallback_only_on_notfound_not_unavailable_or_invalid(self) -> None:
         row, route = network("8.8.8.8"), network("8.8.8.0/24")
         lease = Span.of(route)
         evidence = fake_evidence()
@@ -171,43 +256,61 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(supporting_route(row, lease, (route,), evidence, Timer().deadline), "irr")
         for invalid in ("invalid-asn", "invalid-length"):
             evidence.rpki.return_value = invalid
-            self.assertEqual(supporting_route(row, lease, (route,), evidence, Timer().deadline), "invalid")
+            self.assertEqual(
+                supporting_route(row, lease, (route,), evidence, Timer().deadline), "invalid"
+            )
         evidence.rpki.reset_mock()
         evidence.rpki.side_effect = FetchError("api-unavailable")
         with self.assertRaisesRegex(FetchError, "lease-evidence-unavailable"):
             supporting_route(row, lease, (route,), evidence, Timer().deadline)
         evidence.rpki.assert_called_once()
 
-    def test_audit_does_not_require_candidate_to_exist_and_classifies_lf(self):
+    def test_audit_does_not_require_candidate_to_exist_and_classifies_lf(self) -> None:
         candidate = network("8.8.8.9")
         parent = Span.of(network("8.8.8.0/24"))
         transport = Mock()
-        for delegated, ending, wanted in ((False, b"\r\n", "pass"), (False, b"\n", "failure"),
-                                          (True, b"\n", "warning")):
+        for delegated, ending, wanted in (
+            (False, b"\r\n", "pass"),
+            (False, b"\n", "failure"),
+            (True, b"\n", "warning"),
+        ):
             with self.subTest(delegated=delegated, ending=ending):
                 transport.get.return_value = Response(200, b"8.8.8.0/24,,,," + ending, {}, MANAGED)
                 report = Report("audit")
-                audit_feeds(Discovery((Selection(candidate, Span.of(candidate), parent, MANAGED,
-                                                 delegated),)), transport, Timer().deadline, report)
+                audit_feeds(
+                    Discovery(
+                        (Selection(candidate, Span.of(candidate), parent, MANAGED, delegated),)
+                    ),
+                    transport,
+                    Timer().deadline,
+                    report,
+                )
                 self.assertEqual(report.stages["feeds"], wanted)
                 if not delegated and ending == b"\n":
-                    self.assertIn("fetched-publication-requires-crlf",
-                                  {finding["code"] for finding in report.findings})
+                    self.assertIn(
+                        "fetched-publication-requires-crlf",
+                        {finding["code"] for finding in report.findings},
+                    )
 
 
 class RoutingTests(unittest.TestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         self.timer = Timer()
         self.transport = Mock()
         self.evidence = Evidence(self.transport, 149794)
-        self.time = datetime.fromtimestamp(self.timer.clock.wall(), timezone.utc).isoformat()
+        self.time = datetime.fromtimestamp(self.timer.clock.wall(), UTC).isoformat()
 
-    def ripe(self, endpoint, **data):
-        self.transport.get.return_value = response({"status": "ok", "status_code": 200,
-                                                    "data_call_name": endpoint,
-                                                    "data": {"resource": "149794", **data}})
+    def ripe(self, endpoint: str, **data: object) -> None:
+        self.transport.get.return_value = response(
+            {
+                "status": "ok",
+                "status_code": 200,
+                "data_call_name": endpoint,
+                "data": {"resource": "149794", **data},
+            }
+        )
 
-    def test_fresh_empty_origin_is_warning_and_rpki_unevaluated(self):
+    def test_fresh_empty_origin_is_warning_and_rpki_unevaluated(self) -> None:
         self.ripe("bgp-state", timestamp=self.time, bgp_state=[], nr_routes=0)
         self.assertEqual(self.evidence.observations(self.timer.deadline).prefixes, ())
         evidence = fake_evidence()
@@ -215,25 +318,39 @@ class RoutingTests(unittest.TestCase):
         item = reg("8.8.8.0/24")
         evidence.ranges.return_value = ([item], item)
         report = Report("audit")
-        audit(Feed({network("8.8.8.8"): ("", "", "", "")}, ()), NO_POLICY, evidence,
-              self.timer.deadline, report)
+        audit(
+            Feed({network("8.8.8.8"): ("", "", "", "")}, ()),
+            NO_POLICY,
+            evidence,
+            self.timer.deadline,
+            report,
+        )
         self.assertEqual(report.stages["bgp"], "warning")
         self.assertEqual(report.stages["rpki"], "unevaluated")
 
-    def test_bgp_filters_terminal_as_and_validates_freshness_and_entire_path(self):
+    def test_bgp_filters_terminal_as_and_validates_freshness_and_entire_path(self) -> None:
         valid = {"target_prefix": "8.8.8.0/24", "source_id": "00-8.8.4.4", "path": [210, 149794]}
         foreign = dict(valid, path=[149794, 123])
         self.ripe("bgp-state", timestamp=self.time, bgp_state=[valid, foreign], nr_routes=2)
         result = self.evidence.observations(self.timer.deadline)
         self.assertEqual(result.prefixes, (network("8.8.8.0/24"),))
         self.assertEqual(result.matching_paths, 1)
-        for time, route, code in ((self.time, dict(valid, path=[None, 149794]), "malformed-bgp-observation"),
-                                  ("2020-01-01T01:01:01Z", valid, "stale-bgp-observation")):
+        for time, route, code in (
+            (self.time, dict(valid, path=[None, 149794]), "malformed-bgp-observation"),
+            ("2020-01-01T01:01:01Z", valid, "stale-bgp-observation"),
+        ):
             self.ripe("bgp-state", timestamp=time, bgp_state=[route], nr_routes=1)
             with self.assertRaisesRegex(FetchError, code):
                 self.evidence.observations(self.timer.deadline)
 
-    def test_rpki_outcomes_and_max_lengths(self):
+    def test_irr_route_with_wrong_address_family_is_malformed(self) -> None:
+        self.transport.whois.return_value = (
+            "% APNIC\n\nroute: ::808:808/128\norigin: AS149794\nsource: APNIC\n"
+        )
+        with self.assertRaisesRegex(FetchError, "malformed-whois-route"):
+            self.evidence.irr_routes(network("8.8.8.8"), self.timer.deadline)
+
+    def test_rpki_outcomes_and_max_lengths(self) -> None:
         route = network("2001:4860:11::/48")
         for state, roas, expected in (
             ("valid", [("149794", 48)], "valid"),
@@ -242,9 +359,15 @@ class RoutingTests(unittest.TestCase):
             ("unknown", [], "not-found"),
         ):
             self.evidence.rpki_cache.clear()
-            self.ripe("rpki-validation", prefix=str(route), status=state,
-                      validating_roas=[{"origin": asn, "prefix": "2001:4860::/32", "max_length": maximum}
-                                       for asn, maximum in roas])
+            self.ripe(
+                "rpki-validation",
+                prefix=str(route),
+                status=state,
+                validating_roas=[
+                    {"origin": asn, "prefix": "2001:4860::/32", "max_length": maximum}
+                    for asn, maximum in roas
+                ],
+            )
             self.assertEqual(self.evidence.rpki(route, self.timer.deadline), expected)
         self.evidence.rpki_cache.clear()
         self.ripe("rpki-validation", prefix=str(route), status="valid", validating_roas=[])

@@ -5,10 +5,10 @@ from __future__ import annotations
 import ipaddress
 import re
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from urllib.parse import urlencode
 
-from feed import Network, network, net_key
+from feed import Network, net_key, network
 from transport import Deadline, FetchError, Transport, decode_json, url_target
 
 RDAP = "https://rdap.apnic.net"
@@ -31,12 +31,16 @@ def as_number(value: object) -> int:
 def timestamp(value: str) -> datetime:
     if not isinstance(value, str) or not 19 <= len(value) <= 35 or "T" not in value:
         raise ValueError("invalid timestamp")
-    parsed = datetime.fromisoformat(value.removesuffix("Z") + ("+00:00" if value.endswith("Z") else ""))
-    return parsed.replace(tzinfo=parsed.tzinfo or timezone.utc).astimezone(timezone.utc)
+    parsed = datetime.fromisoformat(
+        value.removesuffix("Z") + ("+00:00" if value.endswith("Z") else "")
+    )
+    return parsed.replace(tzinfo=parsed.tzinfo or UTC).astimezone(UTC)
 
 
 @dataclass(frozen=True)
 class Span:
+    """Inclusive address bounds; containment and overlap never cross families."""
+
     version: int
     first: int
     last: int
@@ -55,10 +59,14 @@ class Span:
         return cls(start.version, int(start), int(end))
 
     def covers(self, other: Span) -> bool:
-        return self.version == other.version and self.first <= other.first <= other.last <= self.last
+        return (
+            self.version == other.version and self.first <= other.first <= other.last <= self.last
+        )
 
     def overlaps(self, other: Span) -> bool:
-        return self.version == other.version and self.first <= other.last and other.first <= self.last
+        return (
+            self.version == other.version and self.first <= other.last and other.first <= self.last
+        )
 
     def blocks(self) -> list[Network]:
         address = ipaddress.IPv4Address if self.version == 4 else ipaddress.IPv6Address
@@ -100,6 +108,7 @@ def registrant(value: dict) -> str | None:
 
 
 def parse_rdap(value: dict, query: Network) -> Registration:
+    """Require RDAP to cover the full query; expose only classified failures."""
     try:
         span = Span.parse(value["startAddress"], value["endAddress"])
         if value["objectClassName"] != "ip network" or not span.covers(Span.of(query)):
@@ -111,8 +120,10 @@ def parse_rdap(value: dict, query: Network) -> Registration:
         for link in links:
             if link["rel"] != "geofeed":
                 continue
-            if any(not isinstance(link.get(field), str) or not 0 < len(link[field]) <= 8192
-                   for field in ("value", "href")):
+            if any(
+                not isinstance(link.get(field), str) or not 0 < len(link[field]) <= 8192
+                for field in ("value", "href")
+            ):
                 raise ValueError
             if "type" not in link:
                 missing_media = True
@@ -120,12 +131,22 @@ def parse_rdap(value: dict, query: Network) -> Registration:
                 raise ValueError
             urls.append(link["href"])
         return Registration(span, registrant(value), tuple(urls), missing_media=missing_media)
-    except (AttributeError, KeyError, TypeError, ValueError):
+    except AttributeError, KeyError, TypeError, ValueError:
         raise FetchError("malformed-rdap-network") from None
 
 
-RPSL_KEYS = {"inetnum", "inet6num", "route", "route6", "source", "org", "origin", "geofeed",
-             "last-modified", "remarks"}
+RPSL_KEYS = {
+    "inetnum",
+    "inet6num",
+    "route",
+    "route6",
+    "source",
+    "org",
+    "origin",
+    "geofeed",
+    "last-modified",
+    "remarks",
+}
 
 
 def rpsl_objects(text: str) -> list[dict[str, list[str]]]:
@@ -204,12 +225,15 @@ def whois_ranges(text: str) -> list[Registration]:
                     raise ValueError
             urls = obj.get("geofeed", [])
             if not urls:
-                urls = [match[1] for remark in obj.get("remarks", [])
-                        if (match := re.fullmatch(r"geofeed[ \t]+(\S+)", remark, re.IGNORECASE))]
+                urls = [
+                    match[1]
+                    for remark in obj.get("remarks", [])
+                    if (match := re.fullmatch(r"geofeed[ \t]+(\S+)", remark, re.IGNORECASE))
+                ]
             org = scalar(obj, "org").upper() if "org" in obj else None
             updated = timestamp(scalar(obj, "last-modified")) if "last-modified" in obj else None
             result.append(Registration(span, org, tuple(urls), updated))
-    except (KeyError, ValueError):
+    except KeyError, ValueError:
         raise FetchError("malformed-whois-registration") from None
     return result
 
@@ -244,25 +268,32 @@ class Evidence:
 
     def rdap(self, query: Network, deadline: Deadline) -> Registration:
         if query not in self.rdap_cache:
-            response = self.transport.get(f"{RDAP}/ip/{query}", deadline, limit=API_LIMIT, fixed=True)
+            response = self.transport.get(
+                f"{RDAP}/ip/{query}", deadline, limit=API_LIMIT, fixed=True
+            )
             self.rdap_cache[query] = parse_rdap(decode_json(response), query)
         return self.rdap_cache[query]
 
     def as_registrant(self, deadline: Deadline) -> str:
-        value = decode_json(self.transport.get(f"{RDAP}/autnum/{self.asn}", deadline,
-                                               limit=API_LIMIT, fixed=True))
+        value = decode_json(
+            self.transport.get(f"{RDAP}/autnum/{self.asn}", deadline, limit=API_LIMIT, fixed=True)
+        )
         try:
-            if (value["objectClassName"] != "autnum" or
-                    not as_number(value["startAutnum"]) <= self.asn <= as_number(value["endAutnum"])):
+            if value["objectClassName"] != "autnum" or not as_number(
+                value["startAutnum"]
+            ) <= self.asn <= as_number(value["endAutnum"]):
                 raise ValueError
             identity = registrant(value)
-        except (AttributeError, KeyError, TypeError, ValueError):
+        except AttributeError, KeyError, TypeError, ValueError:
             raise FetchError("malformed-rdap-autnum") from None
         if identity is None:
             raise FetchError("missing-as-registrant")
         return identity
 
-    def ranges(self, prefix: Network, deadline: Deadline) -> tuple[list[Registration], Registration]:
+    def ranges(
+        self, prefix: Network, deadline: Deadline
+    ) -> tuple[list[Registration], Registration]:
+        """Find covering and overlapping child objects and corroborate the closest cover."""
         rdap = self.rdap(prefix, deadline)
         area = Span.of(prefix)
         kind = "inetnum" if prefix.version == 4 else "inet6num"
@@ -274,8 +305,9 @@ class Evidence:
             raise FetchError("rdap-whois-range-conflict")
         # Query the whole enclosing registration: a non-CIDR child may cross the row boundary.
         if envelope not in self.child_cache:
-            children = whois_ranges(self.transport.whois(
-                f"-M -r -T {kind} {envelope.query()}", deadline))
+            children = whois_ranges(
+                self.transport.whois(f"-M -r -T {kind} {envelope.query()}", deadline)
+            )
             if any(child.span == envelope or not envelope.covers(child.span) for child in children):
                 raise FetchError("whois-child-range-conflict")
             self.child_cache[envelope] = children
@@ -292,6 +324,8 @@ class Evidence:
         raise FetchError("rdap-whois-range-conflict")
 
     def irr_routes(self, prefix: Network, deadline: Deadline) -> set[Network]:
+        """Return APNIC route objects covering the query and registered to this ASN."""
+        area = Span.of(prefix)
         kind = "route" if prefix.version == 4 else "route6"
         objects = rpsl_objects(self.transport.whois(f"-L -r -T {kind} {prefix}", deadline))
         result = set()
@@ -300,28 +334,37 @@ class Evidence:
                 if kind not in obj or not apnic_source(obj):
                     continue
                 route = network(scalar(obj, kind))
-                if route.version != prefix.version or not prefix.subnet_of(route):
+                if not Span.of(route).covers(area):
                     raise ValueError
                 if as_number(scalar(obj, "origin")) == self.asn:
                     result.add(route)
-        except (KeyError, ValueError):
+        except KeyError, ValueError:
             raise FetchError("malformed-whois-route") from None
         return result
 
     def _ripe(self, endpoint: str, deadline: Deadline, **query: str) -> dict:
-        response = self.transport.get(f"{RIPESTAT}/{endpoint}/data.json?{urlencode(query)}",
-                                      deadline, limit=API_LIMIT, fixed=True)
+        response = self.transport.get(
+            f"{RIPESTAT}/{endpoint}/data.json?{urlencode(query)}",
+            deadline,
+            limit=API_LIMIT,
+            fixed=True,
+        )
         value = decode_json(response)
         try:
-            if (value["status"] != "ok" or value["status_code"] != 200
-                    or value["data_call_name"] != endpoint or not isinstance(value["data"], dict)
-                    or as_number(value["data"]["resource"]) != self.asn):
+            if (
+                value["status"] != "ok"
+                or value["status_code"] != 200
+                or value["data_call_name"] != endpoint
+                or not isinstance(value["data"], dict)
+                or as_number(value["data"]["resource"]) != self.asn
+            ):
                 raise ValueError
             return value["data"]
-        except (KeyError, ValueError):
+        except KeyError, ValueError:
             raise FetchError("malformed-ripestat-envelope") from None
 
     def observations(self, deadline: Deadline) -> Observation:
+        """Validate a fresh RIS snapshot and retain only routes ending in this ASN."""
         data = self._ripe("bgp-state", deadline, resource=f"AS{self.asn}")
         try:
             times = [timestamp(data[key]) for key in ("timestamp", "query_time") if key in data]
@@ -329,8 +372,12 @@ class Evidence:
                 raise ValueError
             when = times[0]
             routes = data["bgp_state"]
-            if (not isinstance(routes, list) or type(data["nr_routes"]) is not int
-                    or data["nr_routes"] != len(routes) or len(routes) > 30_000):
+            if (
+                not isinstance(routes, list)
+                or type(data["nr_routes"]) is not int
+                or data["nr_routes"] != len(routes)
+                or len(routes) > 30_000
+            ):
                 raise ValueError
             prefixes, collectors, paths = set(), set(), 0
             for row in routes:
@@ -338,9 +385,12 @@ class Evidence:
                 route = network(row["target_prefix"])
                 path = row["path"]
                 source = row["source_id"]
-                if (not isinstance(path, list) or not 0 < len(path) <= 256
-                        or not isinstance(source, str)
-                        or not re.fullmatch(r"[0-9]{1,3}-[^-]{1,64}", source)):
+                if (
+                    not isinstance(path, list)
+                    or not 0 < len(path) <= 256
+                    or not isinstance(source, str)
+                    or not re.fullmatch(r"[0-9]{1,3}-[^-]{1,64}", source)
+                ):
                     raise ValueError
                 collector, peer = source.split("-", 1)
                 ipaddress.ip_address(peer)
@@ -356,23 +406,29 @@ class Evidence:
                 if origin == self.asn:
                     prefixes.add(route)
                     paths += 1
-        except (KeyError, TypeError, ValueError):
+        except KeyError, TypeError, ValueError:
             raise FetchError("malformed-bgp-observation") from None
         age = deadline.clock.wall() - when.timestamp()
         if age > BGP_MAX_AGE or age < -300:
             raise FetchError("stale-bgp-observation")
-        return Observation(tuple(sorted(prefixes, key=net_key)), when.isoformat(), len(collectors), paths)
+        return Observation(
+            tuple(sorted(prefixes, key=net_key)), when.isoformat(), len(collectors), paths
+        )
 
     def rpki_evidence(self, route: Network, deadline: Deadline) -> Rpki:
+        """Check that RPKI status agrees with returned covering VRPs and route length."""
         if route in self.rpki_cache:
             return self.rpki_cache[route]
         data = self._ripe("rpki-validation", deadline, resource=f"AS{self.asn}", prefix=str(route))
         try:
             state = data["status"]
             roas = data["validating_roas"]
-            if (network(data["prefix"]) != route or state not in {"valid", "invalid_asn",
-                                                                 "invalid_length", "unknown"}
-                    or not isinstance(roas, list) or len(roas) > MAX_OBJECTS):
+            if (
+                network(data["prefix"]) != route
+                or state not in {"valid", "invalid_asn", "invalid_length", "unknown"}
+                or not isinstance(roas, list)
+                or len(roas) > MAX_OBJECTS
+            ):
                 raise ValueError
             valid, vrps = False, []
             for roa in roas:
@@ -382,14 +438,17 @@ class Evidence:
                 # AS0 is a valid ROA origin used to deny routing, not a BGP origin.
                 origin = 0 if origin in (0, "0", "AS0") else as_number(origin)
                 maximum = roa["max_length"]
-                if (not Span.of(block).covers(Span.of(route)) or type(maximum) is not int
-                        or not block.prefixlen <= maximum <= route.max_prefixlen):
+                if (
+                    not Span.of(block).covers(Span.of(route))
+                    or type(maximum) is not int
+                    or not block.prefixlen <= maximum <= route.max_prefixlen
+                ):
                     raise ValueError
                 vrps.append(Vrp(block, origin, maximum))
                 valid |= origin == self.asn and route.prefixlen <= maximum
             if (state == "valid") != valid or (state == "unknown") != (not roas):
                 raise ValueError
-        except (KeyError, TypeError, ValueError):
+        except KeyError, TypeError, ValueError:
             raise FetchError("malformed-rpki-evidence") from None
         result = Rpki("not-found" if state == "unknown" else state.replace("_", "-"), tuple(vrps))
         self.rpki_cache[route] = result

@@ -12,14 +12,22 @@ STAGES = {
     "audit": ("input", "bgp", "rpki", "authority", "feeds"),
     "publication": ("input", "currency", "authority", "publication"),
 }
-SEVERITY = {"unevaluated": -1, "info": 0, "pass": 0, "warning": 1, "failure": 2,
-            "incomplete": 3, "superseded": 4}
+SEVERITY = {
+    "unevaluated": -1,
+    "info": 0,
+    "pass": 0,
+    "warning": 1,
+    "failure": 2,
+    "incomplete": 3,
+    "superseded": 4,
+}
 MAX_FINDINGS = 100
 CODE = re.compile(r"[a-z][a-z0-9-]{0,62}")
 SHA = re.compile(r"[0-9a-f]{40}")
 
 
 def stage_outcome(stages: dict[str, str]) -> str:
+    """Report the highest finding, or incomplete when a stage still lacks evidence."""
     maximum = max(stages.values(), key=SEVERITY.__getitem__)
     if SEVERITY[maximum] > 0:
         return maximum
@@ -47,8 +55,11 @@ class Report:
         if severity != "info" and SEVERITY[severity] > SEVERITY[self.stages[stage]]:
             self.stages[stage] = severity
         finding = {"stage": stage, "severity": severity, "code": code}
-        if (prefix is not None and public_ip(str(prefix.network_address))
-                and public_ip(str(prefix.broadcast_address))):
+        if (
+            prefix is not None
+            and public_ip(str(prefix.network_address))
+            and public_ip(str(prefix.broadcast_address))
+        ):
             finding["prefix"] = str(prefix)
         if finding in self.findings:
             return
@@ -64,7 +75,13 @@ class Report:
     def outcome(self) -> str:
         return stage_outcome(self.stages)
 
-    def document(self) -> dict:
-        return {"version": 1, "mode": self.mode, "revision": self.revision,
-                "outcome": self.outcome, "stages": self.stages, "findings": self.findings,
-                "observations": self.observations}
+    def document(self) -> dict[str, object]:
+        return {
+            "version": 1,
+            "mode": self.mode,
+            "revision": self.revision,
+            "outcome": self.outcome,
+            "stages": self.stages,
+            "findings": self.findings,
+            "observations": self.observations,
+        }

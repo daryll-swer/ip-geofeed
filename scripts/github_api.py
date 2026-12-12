@@ -4,13 +4,21 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from enum import Enum
-from typing import Callable
 
 from feed import no_duplicate_keys
-from transport import Deadline, FetchError, GitHubWireError, Response, TRANSIENT, Transport, validate_github_token
+from transport import (
+    TRANSIENT,
+    Deadline,
+    FetchError,
+    GitHubWireError,
+    Response,
+    Transport,
+    validate_github_token,
+)
 
 PUBLISHER_SECONDS = 120
 CALL_SECONDS = 30
@@ -29,9 +37,11 @@ class Operation(Enum):
 
 class ApiError(FetchError):
     def __init__(self, reason: str, receipt: Receipt, *, ambiguous: bool = False) -> None:
-        super().__init__(f"{reason} operation={receipt.operation.value} "
-                         f"status={receipt.status if receipt.status is not None else 'none'} "
-                         f"attempt={receipt.attempt} throttle={receipt.throttle}")
+        super().__init__(
+            f"{reason} operation={receipt.operation.value} "
+            f"status={receipt.status if receipt.status is not None else 'none'} "
+            f"attempt={receipt.attempt} throttle={receipt.throttle}"
+        )
         self.receipt, self.ambiguous = receipt, ambiguous
 
 
@@ -54,8 +64,21 @@ class Reply:
     def json(self) -> object:
         try:
             return json.loads(self.response.body, object_pairs_hook=no_duplicate_keys)
-        except (ValueError, RecursionError):
+        except ValueError, RecursionError:
             raise self.receipt.error("invalid-api-json") from None
+
+
+def object_fields(value: object) -> dict[str, object]:
+    """Require a JSON object; callers still validate the fields they consume."""
+    if not isinstance(value, dict):
+        raise ValueError("expected a JSON object")
+    return value
+
+
+def positive_int(value: object) -> int:
+    if type(value) is not int or value < 1:
+        raise ValueError("expected a positive JSON integer")
+    return value
 
 
 def seconds(value: str, wall: float, *, retry_after: bool = False) -> float:
@@ -66,8 +89,8 @@ def seconds(value: str, wall: float, *, retry_after: bool = False) -> float:
             date = parsedate_to_datetime(value)
             if date.tzinfo is not None:
                 return max(0.0, date.timestamp() - wall)
-        except (AttributeError, ValueError, TypeError, OverflowError, OSError):
-            pass
+        except ValueError, TypeError, OverflowError, OSError:
+            return float("inf")
     return float("inf")  # A malformed limit must not make the client retry sooner.
 
 
@@ -75,15 +98,21 @@ def secondary_limit(body: bytes) -> bool:
     try:
         result = json.loads(body, object_pairs_hook=no_duplicate_keys)
         message = result.get("message") if isinstance(result, dict) else None
-        return isinstance(message, str) and any(marker in message.lower() for marker in
-                                                ("secondary rate limit", "abuse detection"))
-    except (ValueError, RecursionError):
+        return isinstance(message, str) and any(
+            marker in message.lower() for marker in ("secondary rate limit", "abuse detection")
+        )
+    except ValueError, RecursionError:
         return False
 
 
 class GitHubAPI:
-    def __init__(self, transport: Transport, token: str, deadline: Deadline,
-                 log: Callable[[str], None] = print) -> None:
+    def __init__(
+        self,
+        transport: Transport,
+        token: str,
+        deadline: Deadline,
+        log: Callable[[str], None] = print,
+    ) -> None:
         validate_github_token(token)
         self.transport, self._token, self.deadline, self.log = transport, token, deadline, log
         self.pauses = 0
@@ -110,8 +139,9 @@ class GitHubAPI:
         except FetchError:
             raise receipt.error("github-backoff-budget-exceeded") from None
 
-    def _throttle(self, status: int | None, fields: dict[str, str], body: bytes,
-                  attempt: int) -> tuple[str, float]:
+    def _throttle(
+        self, status: int | None, fields: dict[str, str], body: bytes, attempt: int
+    ) -> tuple[str, float]:
         wall = self.deadline.clock.wall()
         after = fields.get("retry-after")
         if fields.get("x-ratelimit-remaining") == "0":
@@ -129,12 +159,16 @@ class GitHubAPI:
     def get(self, operation: Operation, path: str) -> Reply:
         return self._request(operation, path, "GET", None)
 
-    def write(self, operation: Operation, path: str, payload: dict) -> Reply:
+    def write(self, operation: Operation, path: str, payload: dict[str, str]) -> Reply:
         if operation not in {Operation.CREATE, Operation.PATCH}:
             raise ValueError("invalid write operation")
-        return self._request(operation, path, "POST" if operation is Operation.CREATE else "PATCH", payload)
+        return self._request(
+            operation, path, "POST" if operation is Operation.CREATE else "PATCH", payload
+        )
 
-    def _request(self, operation: Operation, path: str, method: str, payload: dict | None) -> Reply:
+    def _request(
+        self, operation: Operation, path: str, method: str, payload: dict[str, str] | None
+    ) -> Reply:
         read = method == "GET"
         expected = 201 if method == "POST" else 200
         attempts = READ_ATTEMPTS if read else 1
@@ -155,27 +189,41 @@ class GitHubAPI:
             except FetchError:
                 raise Receipt(operation, None, attempt).error("deadline-exceeded") from None
             try:
-                response = self.transport.github_exchange(path, budget, self._token,
-                                                          method=method, payload=payload)
+                response = self.transport.github_exchange(
+                    path, budget, self._token, method=method, payload=payload
+                )
                 status, fields = response.status, response.headers
                 budget.remaining()
             except FetchError as exc:
                 if isinstance(exc, GitHubWireError):
                     status, fields = exc.status, exc.headers
                 response, reason, transient = None, exc.code, exc.transient
-            throttle, delay = self._throttle(status, fields, response.body if response else b"", attempt)
+            throttle, delay = self._throttle(
+                status, fields, response.body if response else b"", attempt
+            )
             receipt = Receipt(operation, status, attempt, throttle)
             if delay > 0:
                 self._blocked_until = self.deadline.clock.now() + delay
                 self._block_receipt = receipt
             if response is not None and status == expected:
                 return Reply(response, receipt)
-            retryable = (status in TRANSIENT or (status in {403, 429} and throttle != "none")
-                         or (transient and (status is None or status == expected)))
-            if not read or not retryable or attempt == attempts:
-                ambiguous = not read and (status is None or status in (TRANSIENT - {429}) or status == 409
-                                          or 100 <= status < 300)
+            retryable = (
+                status in TRANSIENT
+                or (status in {403, 429} and throttle != "none")
+                or (transient and (status is None or status == expected))
+            )
+            if not read:
+                # A partial or transient response might follow a committed mutation. Read back;
+                # a confirmed rejection (including 429) is not an ambiguous write.
+                ambiguous = (
+                    status is None
+                    or status in TRANSIENT - {429}
+                    or status == 409
+                    or (100 <= status < 300)
+                )
                 raise receipt.error(reason, ambiguous=ambiguous)
+            if not retryable or attempt == attempts:
+                raise receipt.error(reason)
             if delay == 0:
                 self._pause(2 ** (attempt - 1), receipt)
         raise AssertionError("unreachable")

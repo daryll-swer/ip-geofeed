@@ -12,7 +12,7 @@ The publication follows the repository's `main` branch. APNIC registration suppl
 
 | Check | Purpose | Merge requirement |
 | --- | --- | --- |
-| Local validation | Parse proposed data, validate policy and run offline tests | Required `validate` check |
+| Local validation | Parse proposed data, validate policy and run offline tests, lint, formatting and type checks | Required `validate` check |
 | Live audit | Check APNIC authority, selected feeds and observed AS149794 route authorisation | Non-blocking |
 | Publication verification | Compare managed published feeds with accepted file bytes | Post-publication, non-blocking |
 
@@ -22,21 +22,20 @@ Blank location fields are intentional for some prefixes. Postal codes and nested
 
 ## Local Validation
 
-Use Python 3.10 or newer and an isolated environment:
+Use the exact final CPython release in [`.python-version`](.python-version) with pip. From the repository root on macOS arm64 or glibc Linux x86-64:
 
 ```bash
-python3 -m venv .venv
-.venv/bin/python -m pip install --require-hashes --only-binary=:all: -r requirements.txt
-.venv/bin/python scripts/validate_geofeed.py geofeed.csv
-.venv/bin/python -m unittest discover -s tests
+python3 -I -B scripts/bootstrap.py
+.tooling/bin/python -B scripts/validate_geofeed.py geofeed.csv
+.tooling/bin/python -B -W error -m unittest discover -s tests
 ```
 
-The pinned ISO dataset is used offline during validation. Local checks do not need APNIC or RIPEstat to be available.
+Setup downloads hash-pinned wheels and actionlint into a new `.tooling/` directory without installing global packages. Reuse an existing working environment by skipping setup. To rebuild, inspect and move the old directory aside first; setup refuses an existing path, including a partial installation. Local checks use the pinned ISO dataset offline. See the [quality commands](AGENTS.md#maintenance) for the remaining CI checks.
 
 To run the separate live audit:
 
 ```bash
-.venv/bin/python scripts/check_authority.py --geofeed geofeed.csv --asn 149794
+.tooling/bin/python -B scripts/check_authority.py --geofeed geofeed.csv --asn 149794
 ```
 
 Live results distinguish invalid evidence from unavailable or incomplete checks. No observed BGP routes is a warning, not proof of an outage or successful RPKI validation.
@@ -45,7 +44,7 @@ Live results distinguish invalid evidence from unavailable or incomplete checks.
 
 This repository publishes CRLF line endings. Independent feeds using LF remain readable with a warning. Publication verification preserves exact file bytes and allows up to two hours for convergence; superseded revisions do not replace newer findings.
 
-The workflow definitions provide weekly live audits on Saturday at 12:00 IST, manual runs and change-triggered checks. Trusted runs maintain one tracking issue for warnings, failures and incomplete results. Scheduled execution is best effort; local edits do not activate these workflows until separately approved publication.
+Live audits run on changes, on request and weekly (Saturday, 12:00 IST). Scheduling is best effort. Trusted runs maintain one tracking issue for warnings, failures and incomplete results. [Issue reporting](docs/adr/0003-issue-reconciliation.md) can fail independently of the audit. The separate Python maintenance workflow is configured to report release drift weekly in its job summary. It cannot upgrade the runtime or raise a geofeed incident.
 
 The geofeed remains unsigned. Plaintext WHOIS URL discovery, collector visibility and operator-supplied geographic truth remain explicit limitations. See [the current design and trust boundaries](docs/adr/0002-independent-validation-and-publication.md) for details.
 

@@ -31,10 +31,14 @@ These are descriptive links, not validator inputs or fallback URLs. Discover app
 - `scripts/github_api.py`: bounded authenticated publisher client, throttle handling and safe diagnostics.
 - `scripts/update_issue.py`: guarded trusted-workflow issue reporting; no local writes without explicit authorisation.
 - `geofeed-policy.json`: reviewed prefix delegations and HTTPS-port exceptions, never feed URLs.
-- `requirements.txt`: hash-pinned ISO dataset dependency.
+- `requirements.txt`: hash-pinned ISO data. `requirements-dev.txt` and `scripts/bootstrap.py` pin the quality tools. Install only inside the ignored `.tooling/` directory.
+- `.python-version` and `scripts/runtime_pin.py`: single supported CPython release and enforcement. `scripts/check_python_release.py` checks the published stable release; it never changes the pin.
 - `.gitattributes`: preserves the committed CSV's CRLF bytes.
 - `tests/`: offline fixtures, boundary cases and security regression tests.
-- `.github/workflows/`: required local validation and separate non-blocking live checks.
+- `.github/workflows/validate.yml` (Validate geofeed): the single required `validate` job. Preserve the name.
+- `.github/workflows/live-audit.yml` (Live geofeed checks): audit on PRs; publication and reporting only on trusted main events.
+- `.github/workflows/python-maintenance.yml` (Python maintenance): weekly or manual interpreter check, independent of geofeed results.
+- `docs/adr/0003-issue-reconciliation.md`: reporting decisions, failure handling and race limits.
 - `docs/adr/0002-independent-validation-and-publication.md`: current design, trust boundaries and accepted limitations.
 - `PLANS.md`: current implementation state, verification and next action.
 
@@ -54,7 +58,7 @@ These are descriptive links, not validator inputs or fallback URLs. Discover app
 
 ## Validation Boundaries
 
-The required `validate` check is local and deterministic. External checks are separate and non-blocking; never restore the dependency requiring proposed rows to exist in production before merge.
+After pinned tools are installed, `validate` runs offline. External audits are separate and non-blocking; never restore the dependency requiring proposed rows to exist in production before merge.
 
 A live audit checks discovered authority, selected feeds and observed routes. Publication verification checks managed feeds against accepted raw bytes, allowing up to two hours for convergence. Delegated publications are not byte-compared with this repository. Superseded runs cannot replace newer findings.
 
@@ -83,15 +87,37 @@ PR jobs remain unprivileged. Only trusted main/scheduled/manual reporting may re
 
 ## Validation Entry Points
 
-Use the dependency/setup instructions in [README.md](README.md). Keep these entry points compatible:
+Use the [local setup](README.md#local-validation) from the repository root. Keep these entry points compatible:
 
 ```bash
-python3 scripts/validate_geofeed.py geofeed.csv
-python3 scripts/check_authority.py --geofeed geofeed.csv --asn 149794
+.tooling/bin/python -B scripts/validate_geofeed.py geofeed.csv
+.tooling/bin/python -B scripts/check_authority.py --geofeed geofeed.csv --asn 149794
 ```
 
 The first command is local; the second queries external services. See PLANS.md for current validation results and any unverified activation steps.
 
-`check_authority.py` defaults to `--mode audit`. `--json-report PATH` writes the same structured result printed to stdout. Publication mode additionally requires `--repository OWNER/REPO --revision FULL_SHA`; the local CSV must equal that commit's blob. Do not use it to claim an uncommitted candidate is published. Exit codes are 0 for pass/warning, 1 for failure, 2 for incomplete and 3 for superseded; inspect stages and findings as well as the exit code.
+`check_authority.py` defaults to `--mode audit`. Publication mode additionally requires `--repository OWNER/REPO --revision FULL_SHA`; the local CSV must equal that commit's blob. Do not use it to claim an uncommitted candidate is published.
 
-For a local change review, `validate_geofeed.py --base PATH geofeed.csv` reports added, removed and changed prefix locations without rewriting either file. Run offline tests with `python3 -m unittest discover -s tests`.
+For structured reports, exit codes are 0 for pass/warning, 1 for failure, 2 for incomplete and 3 for superseded. Inspect stages and findings too. `--json-report PATH` writes the same JSON printed to stdout; if the write fails, exit 2 may have no stdout report. Runtime and argument errors can occur before any report exists.
+
+For a local change review, `validate_geofeed.py --base PATH geofeed.csv` reports added, removed and changed prefix locations without rewriting either file.
+
+## Maintenance
+
+Read the **Python maintenance** job summary as well as its conclusion. A newer stable release warns with exit 0; unavailable or inconsistent release evidence is incomplete. Neither is a geofeed finding.
+
+After [setup](README.md#local-validation), run the same offline suite and quality checks as CI:
+
+```bash
+.tooling/bin/python -B -W error -m unittest discover -s tests
+.tooling/bin/ruff check scripts tests
+.tooling/bin/ruff format --check scripts tests
+.tooling/bin/mypy scripts
+.tooling/bin/actionlint -shellcheck= -pyflakes= .github/workflows/*.yml
+```
+
+Ruff covers code and tests; mypy covers the production and setup scripts. Optional external actionlint helpers are disabled for consistent results. Keep caches in `.tooling/` via `pyproject.toml`. The docs tests cover repository-relative links, conventional headings and workflow wiring; they cannot prove prose is accurate.
+
+On release drift, verify the final CPython version on Python.org, runner availability and compatible wheels. Update `.python-version` in a reviewed PR. Review Ruff's language target on minor upgrades. Refresh affected hashes from upstream, test clean setup on supported platforms and check the merged workflows. Bootstrap requires a new `.tooling/` path to prevent writes through stale environment files. Do not float the pin, auto-upgrade or classify missing release data as a geofeed fault.
+
+When changing workflows, check both permissions and token delivery. Preserve immutable action revisions, disabled persisted checkout credentials, isolated job outputs and the trusted publisher gate. Review the actual `main` SHA, not just a PR's synthetic merge. Revert through a protected PR if necessary; do not restore temporary write-capable workflows.

@@ -8,9 +8,9 @@ import ipaddress
 import json
 import re
 import unicodedata
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
 
 Network = ipaddress.IPv4Network | ipaddress.IPv6Network
 Location = tuple[str, str, str, str]
@@ -28,6 +28,7 @@ class InputError(ValueError):
 
 
 def read_bounded(path: Path, limit: int = BODY_LIMIT) -> bytes:
+    """Read at most the limit, raising InputError instead of returning truncated bytes."""
     with path.open("rb") as handle:
         raw = handle.read(limit + 1)
     if len(raw) > limit:
@@ -54,6 +55,11 @@ class Feed:
 
 
 def parse_feed(raw: bytes, *, own: bool, check_budget: Callable[[], float] | None = None) -> Feed:
+    """Parse rows and warnings without altering publication bytes.
+
+    Managed feeds require CRLF; independent feeds may use LF with a warning.
+    The optional budget callback can stop parsing by raising.
+    """
     import pycountry
 
     if len(raw) > BODY_LIMIT:
@@ -154,8 +160,8 @@ def hostname(value: str) -> str:
     return name
 
 
-def no_duplicate_keys(pairs: list[tuple[str, object]]) -> dict:
-    result = {}
+def no_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
     for key, value in pairs:
         if key in result:
             raise ValueError("duplicate JSON key")
@@ -164,19 +170,26 @@ def no_duplicate_keys(pairs: list[tuple[str, object]]) -> dict:
 
 
 def load_policy(path: Path) -> Policy:
+    """Load reviewed delegations and port exceptions; reject an invalid policy as a unit."""
     try:
         doc = json.loads(read_bounded(path, 65536), object_pairs_hook=no_duplicate_keys)
-        if (set(doc) != {"version", "delegations", "https_ports"}
-                or type(doc["version"]) is not int or doc["version"] != 1):
+        if (
+            set(doc) != {"version", "delegations", "https_ports"}
+            or type(doc["version"]) is not int
+            or doc["version"] != 1
+        ):
             raise ValueError
-        if any(not isinstance(doc[key], list) or len(doc[key]) > 128
-               for key in ("delegations", "https_ports")):
+        if any(
+            not isinstance(doc[key], list) or len(doc[key]) > 128
+            for key in ("delegations", "https_ports")
+        ):
             raise ValueError
         delegations: list[Network] = []
         for item in doc["delegations"]:
             prefix = network(item)
-            if str(prefix) != item or any(prefix.overlaps(old) for old in delegations
-                                          if prefix.version == old.version):
+            if str(prefix) != item or any(
+                prefix.overlaps(old) for old in delegations if prefix.version == old.version
+            ):
                 raise ValueError
             delegations.append(prefix)
         ports: set[tuple[str, int]] = set()
@@ -184,10 +197,16 @@ def load_policy(path: Path) -> Policy:
             if set(item) != {"host", "port"}:
                 raise ValueError
             host, port = item["host"], item["port"]
-            if (host != hostname(host) or "." not in host or type(port) is not int
-                    or not 1 <= port <= 65535 or port == 443 or (host, port) in ports):
+            if (
+                host != hostname(host)
+                or "." not in host
+                or type(port) is not int
+                or not 1 <= port <= 65535
+                or port == 443
+                or (host, port) in ports
+            ):
                 raise ValueError
             ports.add((host, port))
-    except (OSError, ValueError, TypeError, AttributeError, KeyError, RecursionError):
+    except OSError, ValueError, TypeError, AttributeError, KeyError, RecursionError:
         raise InputError("invalid-policy") from None
     return Policy(tuple(delegations), frozenset(ports))

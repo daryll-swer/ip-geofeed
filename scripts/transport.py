@@ -12,8 +12,8 @@ import threading
 import time
 import urllib.parse
 import zlib
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable
 
 from feed import BODY_LIMIT, hostname, no_duplicate_keys
 
@@ -94,7 +94,7 @@ def public_ip(value: str) -> bool:
     if not ip.is_global or ip.is_multicast or ip.is_reserved or ip.is_loopback or ip.is_link_local:
         return False
     if ip.version == 4:
-        # Python 3.10 predates corrections to several special-purpose ranges.
+        # Deny these special-purpose ranges explicitly, regardless of ipaddress classification.
         return not any(ip in block for block in V4_SPECIAL)
     # Require native public unicast; avoid mapped/translation/tunnel destinations.
     return ip in V6_UNICAST and not any(ip in block for block in V6_SPECIAL)
@@ -107,13 +107,21 @@ V6_SPECIAL = tuple(map(ipaddress.ip_network, ("2001::/23", "2002::/16", "3fff::/
 
 def url_target(url: str, ports: frozenset[tuple[str, int]] = frozenset()) -> Target:
     try:
-        if (not isinstance(url, str) or not 0 < len(url) <= 8192
-                or any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in url)
-                or "\\" in url):
+        if (
+            not isinstance(url, str)
+            or not 0 < len(url) <= 8192
+            or any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in url)
+            or "\\" in url
+        ):
             raise ValueError
         parsed = urllib.parse.urlsplit(url)
-        if (parsed.scheme != "https" or not parsed.hostname or "@" in parsed.netloc
-                or "%" in parsed.netloc or parsed.netloc.endswith(":")):
+        if (
+            parsed.scheme != "https"
+            or not parsed.hostname
+            or "@" in parsed.netloc
+            or "%" in parsed.netloc
+            or parsed.netloc.endswith(":")
+        ):
             raise ValueError
         port = parsed.port if parsed.port is not None else 443
         host = parsed.hostname
@@ -121,10 +129,10 @@ def url_target(url: str, ports: frozenset[tuple[str, int]] = frozenset()) -> Tar
             ip = ipaddress.ip_address(host)
         except ValueError:
             if "[" in parsed.netloc or "]" in parsed.netloc:
-                raise ValueError
+                raise ValueError from None
             host = hostname(host)
             if "." not in host:
-                raise ValueError
+                raise ValueError from None
             authority = host
         else:
             if not public_ip(host):
@@ -139,7 +147,7 @@ def url_target(url: str, ports: frozenset[tuple[str, int]] = frozenset()) -> Tar
         if parsed.query:
             path += "?" + urllib.parse.quote(parsed.query, safe="/?%:@!$&'()*+,;=-._~")
         return Target(f"https://{authority}{path}", host, port, authority, path)
-    except (UnicodeError, ValueError):
+    except UnicodeError, ValueError:
         raise FetchError("unsafe-https-url") from None
 
 
@@ -150,12 +158,15 @@ def resolve(host: str, port: int, deadline: Deadline) -> list[Address]:
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
-        pass
-    else:
+        ip = None  # This is a DNS name, not an IP literal.
+    if ip is not None:
         if not public_ip(host):
             raise FetchError("non-public-address")
-        return [(socket.AF_INET, (str(ip), port))] if ip.version == 4 else [
-            (socket.AF_INET6, (str(ip), port, 0, 0))]
+        return (
+            [(socket.AF_INET, (str(ip), port))]
+            if ip.version == 4
+            else [(socket.AF_INET6, (str(ip), port, 0, 0))]
+        )
     dns = deadline.child(DNS_SECONDS)
     if not DNS_SLOT.acquire(blocking=False):
         raise FetchError("dns-resolver-busy", transient=True)
@@ -164,8 +175,9 @@ def resolve(host: str, port: int, deadline: Deadline) -> list[Address]:
     def lookup() -> None:
         try:
             # A fully qualified name prevents DNS search-list suffix expansion.
-            answer = socket.getaddrinfo(host + ".", port, socket.AF_UNSPEC,
-                                        socket.SOCK_STREAM, socket.IPPROTO_TCP)
+            answer = socket.getaddrinfo(
+                host + ".", port, socket.AF_UNSPEC, socket.SOCK_STREAM, socket.IPPROTO_TCP
+            )
         except OSError:
             answer = None
         finally:
@@ -191,9 +203,11 @@ def resolve(host: str, port: int, deadline: Deadline) -> list[Address]:
             raise FetchError("dns-unsupported-family")
         try:
             ip = ipaddress.ip_address(address[0])
-            if (ip.version != (4 if family == socket.AF_INET else 6)
-                    or not public_ip(address[0])
-                    or (family == socket.AF_INET6 and address[3] != 0)):
+            if (
+                ip.version != (4 if family == socket.AF_INET else 6)
+                or not public_ip(address[0])
+                or (family == socket.AF_INET6 and address[3] != 0)
+            ):
                 raise FetchError("non-public-address")
         except ValueError:
             raise FetchError("dns-invalid-answer") from None
@@ -247,8 +261,8 @@ class Reader:
             if pos >= 0:
                 if pos + 1 > limit or pos == 0 or self.buf[pos - 1] != 13:
                     raise FetchError("invalid-http-line")
-                line = bytes(self.buf[:pos - 1])
-                del self.buf[:pos + 1]
+                line = bytes(self.buf[: pos - 1])
+                del self.buf[: pos + 1]
                 return line
             if len(self.buf) >= limit:
                 raise FetchError("http-line-limit")
@@ -277,8 +291,14 @@ def headers(reader: Reader) -> dict[str, str]:
         if not sep or not TOKEN.fullmatch(key) or any(b < 32 and b != 9 or b == 127 for b in value):
             raise FetchError("invalid-http-header")
         name, text = key.decode("ascii").lower(), value.strip(b" \t").decode("latin-1")
-        if name in result and name in {"location", "transfer-encoding", "content-length",
-                                      "content-encoding", "etag", "last-modified"}:
+        if name in result and name in {
+            "location",
+            "transfer-encoding",
+            "content-length",
+            "content-encoding",
+            "etag",
+            "last-modified",
+        }:
             raise FetchError("ambiguous-http-header")
         result[name] = result[name] + ", " + text if name in result else text
     raise FetchError("http-header-limit")
@@ -287,7 +307,9 @@ def headers(reader: Reader) -> dict[str, str]:
 def read_body(reader: Reader, fields: dict[str, str], limit: int) -> bytes:
     transfer = fields.get("transfer-encoding", "").lower()
     length = fields.get("content-length")
-    if ("transfer-encoding" in fields and transfer != "chunked") or (transfer and length is not None):
+    if ("transfer-encoding" in fields and transfer != "chunked") or (
+        transfer and length is not None
+    ):
         raise FetchError("invalid-http-framing")
     if length is not None and not re.fullmatch(r"[0-9]{1,12}", length):
         raise FetchError("invalid-http-framing")
@@ -332,7 +354,9 @@ def read_body(reader: Reader, fields: dict[str, str], limit: int) -> bytes:
             if framing > HEADER_LIMIT:
                 raise FetchError("chunk-framing-limit")
             size = line.partition(b";")[0]
-            if not re.fullmatch(rb"[0-9a-fA-F]{1,12}", size) or any(not 32 <= b <= 126 for b in line):
+            if not re.fullmatch(rb"[0-9a-fA-F]{1,12}", size) or any(
+                not 32 <= b <= 126 for b in line
+            ):
                 raise FetchError("invalid-http-chunk")
             count = int(size, 16)
             if not count:
@@ -381,15 +405,30 @@ class Transport:
         self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         self.context.load_default_certs()
 
-    def _exchange(self, target: Target, deadline: Deadline, limit: int,
-                  extra: dict[str, str], method: str = "GET", body: bytes = b"", *,
-                  github_token: str | None = None) -> Response:
-        request = {"Host": target.authority, "User-Agent": UA, "Connection": "close",
-                   "Accept-Encoding": "gzip", **extra}
+    def _exchange(
+        self,
+        target: Target,
+        deadline: Deadline,
+        limit: int,
+        extra: dict[str, str],
+        method: str = "GET",
+        body: bytes = b"",
+        *,
+        github_token: str | None = None,
+    ) -> Response:
+        request = {
+            "Host": target.authority,
+            "User-Agent": UA,
+            "Connection": "close",
+            "Accept-Encoding": "gzip",
+            **extra,
+        }
         if body:
             request.update({"Content-Type": "application/json", "Content-Length": str(len(body))})
-        if any(key.lower() == "authorization" or not safe_header(value)
-               for key, value in request.items()):
+        if any(
+            key.lower() == "authorization" or not safe_header(value)
+            for key, value in request.items()
+        ):
             raise FetchError("invalid-request-header")
         if github_token is not None:
             if target.host != "api.github.com" or target.port != 443:
@@ -425,24 +464,37 @@ class Transport:
         except (FetchError, OSError) as exc:
             if isinstance(exc, FetchError) and github_token is None:
                 raise
-            error = exc if isinstance(exc, FetchError) else FetchError("network-io-unavailable", transient=True)
+            error = (
+                exc
+                if isinstance(exc, FetchError)
+                else FetchError("network-io-unavailable", transient=True)
+            )
             if github_token is not None:
                 raise GitHubWireError(error, status, fields) from None
             raise error from None
 
-    def _retry(self, operation: Callable[[Deadline], Response | str],
-               deadline: Deadline) -> Response | str:
+    def _retry(
+        self, operation: Callable[[Deadline], Response | str], deadline: Deadline
+    ) -> Response | str:
         for attempt in range(ATTEMPTS):
             try:
                 return operation(deadline.child(ATTEMPT_SECONDS))
             except FetchError as exc:
                 if not exc.transient or attempt == ATTEMPTS - 1:
                     raise
-                deadline.pause(2 ** attempt)
+                deadline.pause(2**attempt)
         raise AssertionError("unreachable")
 
-    def get(self, url: str, deadline: Deadline, *, limit: int = BODY_LIMIT,
-            cached: Response | None = None, fixed: bool = False, fresh: bool = False) -> Response:
+    def get(
+        self,
+        url: str,
+        deadline: Deadline,
+        *,
+        limit: int = BODY_LIMIT,
+        cached: Response | None = None,
+        fixed: bool = False,
+        fresh: bool = False,
+    ) -> Response:
         def operation(attempt: Deadline) -> Response:
             current = url
             seen: set[str] = set()
@@ -454,8 +506,10 @@ class Transport:
                 conditional = {"Cache-Control": "no-cache"} if fresh else {}
                 has_validator = False
                 if cached and cached.url == target.url:
-                    for name, header in (("etag", "If-None-Match"),
-                                         ("last-modified", "If-Modified-Since")):
+                    for name, header in (
+                        ("etag", "If-None-Match"),
+                        ("last-modified", "If-Modified-Since"),
+                    ):
                         if safe_header(cached.headers.get(name, "")):
                             conditional[header] = cached.headers[name]
                             has_validator = True
@@ -463,7 +517,9 @@ class Transport:
                 if result.status == 304:
                     if not has_validator or cached is None:
                         raise FetchError("unexpected-not-modified")
-                    return Response(200, cached.body, {**cached.headers, **result.headers}, result.url)
+                    return Response(
+                        200, cached.body, {**cached.headers, **result.headers}, result.url
+                    )
                 if result.status not in REDIRECT:
                     return result
                 if fixed or hop == REDIRECTS or not result.headers.get("location"):
@@ -506,21 +562,39 @@ class Transport:
         assert isinstance(result, str)
         return result
 
-    def github_exchange(self, path: str, deadline: Deadline, token: str, *,
-                        method: str = "GET", payload: dict | None = None) -> Response:
-        # The only authenticated interface is a fixed origin with no redirects or proxy.
-        if not path.startswith("/repos/") or "\\" in path or "#" in path or method not in {
-                "GET", "POST", "PATCH"}:
+    def github_exchange(
+        self,
+        path: str,
+        deadline: Deadline,
+        token: str,
+        *,
+        method: str = "GET",
+        payload: dict[str, str] | None = None,
+    ) -> Response:
+        """Perform one authenticated exchange, without redirects, a proxy or retries."""
+        if (
+            not path.startswith("/repos/")
+            or "\\" in path
+            or "#" in path
+            or method not in {"GET", "POST", "PATCH"}
+        ):
             raise FetchError("invalid-github-api-path")
         target = url_target(GITHUB + path)
         if target.host != "api.github.com" or target.port != 443:
             raise FetchError("invalid-github-api-path")
-        return self._exchange(target, deadline, 4 * 1024 * 1024,
-                              {"Accept": "application/vnd.github+json",
-                               "Cache-Control": "no-cache",
-                               "X-GitHub-Api-Version": "2022-11-28"},
-                              method, json.dumps(payload).encode() if payload is not None else b"",
-                              github_token=token)
+        return self._exchange(
+            target,
+            deadline,
+            4 * 1024 * 1024,
+            {
+                "Accept": "application/vnd.github+json",
+                "Cache-Control": "no-cache",
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+            method,
+            json.dumps(payload).encode() if payload is not None else b"",
+            github_token=token,
+        )
 
 
 def decode_json(response: Response) -> dict:
@@ -530,6 +604,6 @@ def decode_json(response: Response) -> dict:
         value = json.loads(response.body, object_pairs_hook=no_duplicate_keys)
         if not isinstance(value, dict):
             raise ValueError
-    except (ValueError, RecursionError):
+    except ValueError, RecursionError:
         raise FetchError("malformed-api-response") from None
     return value

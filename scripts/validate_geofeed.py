@@ -12,6 +12,9 @@ from feed import POLICY_PATH, InputError, load_policy, net_key, parse_feed, read
 
 
 def main() -> int:
+    from runtime_pin import require_runtime
+
+    require_runtime()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("geofeed", type=Path, nargs="?", default=Path("geofeed.csv"))
     parser.add_argument("--policy", type=Path, default=POLICY_PATH)
@@ -26,11 +29,17 @@ def main() -> int:
             for prefix in sorted(old.keys() | feed.rows.keys(), key=net_key):
                 before, after = old.get(prefix), feed.rows.get(prefix)
                 if before != after:
-                    print(json.dumps({"prefix": str(prefix), "before": before, "after": after},
-                                     ensure_ascii=True))
+                    print(
+                        json.dumps(
+                            {"prefix": str(prefix), "before": before, "after": after},
+                            ensure_ascii=True,
+                        )
+                    )
     except (OSError, InputError) as exc:
-        print(f"ERROR: {exc if isinstance(exc, InputError) else 'local-file-unavailable'}",
-              file=sys.stderr)
+        print(
+            f"ERROR: {exc if isinstance(exc, InputError) else 'local-file-unavailable'}",
+            file=sys.stderr,
+        )
         return 1
     for code, line in feed.warnings:
         print(f"WARNING: {code} (line {line})")

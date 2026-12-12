@@ -2,7 +2,7 @@
 
 Date: 2026-11-21
 
-Status: Accepted; implementation and validation tracked in [PLANS.md](../../PLANS.md).
+Status: Accepted. [ADR 0003](0003-issue-reconciliation.md) extends the publisher safeguards. See [PLANS.md](../../PLANS.md) for deployment evidence.
 
 ## Context
 
@@ -14,7 +14,7 @@ This decision replaces that publication dependency and the earlier single blocki
 
 ### Candidate, Live Audit and Publication
 
-The required `validate` check is deterministic: parse the candidate, validate public policy and run offline tests. No APNIC, RIPEstat or production-feed availability is required for this check. Live audits remain visible but do not gate merging.
+The required `validate` check parses the candidate, validates policy and runs offline tests and quality checks. Tool acquisition requires network access on a cold runner. The checks themselves do not depend on APNIC, RIPEstat or production-feed availability. Live audits remain visible but do not gate merging.
 
 Live audits discover geofeed references from APNIC at runtime and fetch the selected publications. They do not require a proposed new row or changed location to exist in production. Fetched data is evidence, not a replacement for the candidate. A broken publication must not prevent a corrective change from being reviewed.
 
