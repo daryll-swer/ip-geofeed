@@ -4,7 +4,7 @@
 
 This repository publishes public RFC 8805 geofeed data for AS149794. Treat it as operational network data; preserve correctness over cosmetic geolocation.
 
-Read this file, [PLANS.md](PLANS.md), then [ADR 0002](docs/adr/0002-independent-validation-and-publication.md). Inspect `git status --short --branch`, `git diff` and affected code before editing. Preserve user changes. [ADR 0001](docs/adr/0001-geofeed-ci.md) describes the superseded design, not current validation guarantees.
+Read this file, [PLANS.md](PLANS.md), [ADR 0002](docs/adr/0002-independent-validation-and-publication.md) and [ADR 0003](docs/adr/0003-issue-reconciliation.md). Inspect `git status --short --branch`, `git diff` and affected code before editing. Preserve user changes. [ADR 0001](docs/adr/0001-geofeed-ci.md) describes the superseded design, not current validation guarantees.
 
 Keep task progress, actual test results, unresolved risks and the next action in PLANS.md. Keep durable decisions in ADRs. Recorded validation is historical evidence; rerun drift-prone external checks. Do not assume Markdown files load automatically.
 
@@ -28,6 +28,7 @@ These are descriptive links, not validator inputs or fallback URLs. Discover app
 - `scripts/report.py`: public-safe stage outcomes and findings.
 - `scripts/publication.py`: bounded cache-aware byte verification and convergence.
 - `scripts/github_state.py`: main-revision and workflow-run currency checks.
+- `scripts/github_api.py`: bounded authenticated publisher client, throttle handling and safe diagnostics.
 - `scripts/update_issue.py`: guarded trusted-workflow issue reporting; no local writes without explicit authorisation.
 - `geofeed-policy.json`: reviewed prefix delegations and HTTPS-port exceptions, never feed URLs.
 - `requirements.txt`: hash-pinned ISO dataset dependency.
@@ -70,6 +71,7 @@ Geographic truth remains operator-reviewed. Code membership and successful publi
 5. Inspect RIPEstat response shape, timestamps, origin filtering and actual route RPKI states. Do not change ROAs or routing to make this repository's checks pass.
 6. For publication mismatch, confirm the target revision has not been superseded, inspect cache evidence and respect the convergence deadline. Do not rewrite URLs, auto-publish a candidate or roll back.
 7. Inspect the safe report and tracking issue. Never copy raw contact records, credentials, private addresses or unchecked remote text into public diagnostics.
+8. If `publish-issue` fails, check the separate `live` result. Use the operation, status, attempt and throttle classification to distinguish permissions, throttling and missing evidence. For ambiguous writes inspect open and closed bot issues first. Follow [ADR 0003](docs/adr/0003-issue-reconciliation.md#consequences); never replay a write blindly.
 
 Report the failing stage, safe evidence, checks not reached and next action in PLANS.md. Do not weaken security limits, enable ambient credentials/proxies, bypass protections or reinterpret an unavailable lookup as NotFound.
 

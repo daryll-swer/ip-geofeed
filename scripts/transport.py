@@ -43,6 +43,14 @@ class FetchError(Exception):
         self.transient = transient
 
 
+class GitHubWireError(FetchError):
+    """Keep the HTTP evidence if a fixed-origin exchange failed during framing or I/O."""
+
+    def __init__(self, error: FetchError, status: int | None, fields: dict[str, str]) -> None:
+        super().__init__(error.code, transient=error.transient)
+        self.status, self.headers = status, fields
+
+
 @dataclass(frozen=True)
 class Clock:
     now: Callable[[], float] = time.monotonic
@@ -390,6 +398,8 @@ class Transport:
             request["Authorization"] = "Bearer " + github_token
         message = f"{method} {target.path} HTTP/1.1\r\n"
         message += "".join(f"{key}: {value}\r\n" for key, value in request.items()) + "\r\n"
+        status = None
+        fields: dict[str, str] = {}
         try:
             with dial(target.host, target.port, deadline, self.context) as sock:
                 sock.settimeout(deadline.remaining())
@@ -401,13 +411,24 @@ class Transport:
                     raise FetchError("invalid-http-status")
                 status = int(match[1])
                 fields = headers(reader)
-                if status in TRANSIENT:
+                if github_token is None and status in TRANSIENT:
                     raise FetchError("http-transient-status", transient=True)
-                response_body = read_body(reader, fields, limit) if status in {200, 201} else b""
+                if status in {200, 201}:
+                    response_body = read_body(reader, fields, limit)
+                elif github_token is not None and status == 403:
+                    # GitHub can signal a secondary limit only in this error body.
+                    response_body = read_body(reader, fields, 65536)
+                else:
+                    response_body = b""
                 deadline.remaining()
                 return Response(status, response_body, fields, target.url)
-        except OSError:
-            raise FetchError("network-io-unavailable", transient=True) from None
+        except (FetchError, OSError) as exc:
+            if isinstance(exc, FetchError) and github_token is None:
+                raise
+            error = exc if isinstance(exc, FetchError) else FetchError("network-io-unavailable", transient=True)
+            if github_token is not None:
+                raise GitHubWireError(error, status, fields) from None
+            raise error from None
 
     def _retry(self, operation: Callable[[Deadline], Response | str],
                deadline: Deadline) -> Response | str:
@@ -485,8 +506,8 @@ class Transport:
         assert isinstance(result, str)
         return result
 
-    def github_write_api(self, path: str, deadline: Deadline, token: str, *,
-                         method: str = "GET", payload: dict | None = None) -> Response:
+    def github_exchange(self, path: str, deadline: Deadline, token: str, *,
+                        method: str = "GET", payload: dict | None = None) -> Response:
         # The only authenticated interface is a fixed origin with no redirects or proxy.
         if not path.startswith("/repos/") or "\\" in path or "#" in path or method not in {
                 "GET", "POST", "PATCH"}:
@@ -494,7 +515,7 @@ class Transport:
         target = url_target(GITHUB + path)
         if target.host != "api.github.com" or target.port != 443:
             raise FetchError("invalid-github-api-path")
-        return self._exchange(target, deadline.child(30), 4 * 1024 * 1024,
+        return self._exchange(target, deadline, 4 * 1024 * 1024,
                               {"Accept": "application/vnd.github+json",
                                "Cache-Control": "no-cache",
                                "X-GitHub-Api-Version": "2022-11-28"},

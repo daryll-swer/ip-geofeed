@@ -1,0 +1,39 @@
+name: Temporary issue publisher exercise
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: Type create-public-test-issue to authorise one public test issue
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  exercise:
+    if: >-
+      ${{ github.event_name == 'workflow_dispatch' && github.repository == 'daryll-swer/ip-geofeed'
+        && github.ref == 'refs/heads/main' && github.actor == 'daryll-swer'
+        && github.triggering_actor == 'daryll-swer' && github.run_attempt == '1'
+        && inputs.confirm == 'create-public-test-issue' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: geofeed-temporary-issue-exercise
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    steps:
+      - name: Check out trusted run revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Exercise the isolated public test issue
+        env:
+          EXERCISE_CONFIRM: ${{ inputs.confirm }}
+          GH_ISSUE_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/issue_exercise.py

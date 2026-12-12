@@ -1,4 +1,37 @@
-# Geofeed Validation and Publication Hardening
+# Geofeed Reliability and Engineering Modernisation
+
+## Active Work
+
+The [scheduled run](https://github.com/daryll-swer/ip-geofeed/actions/runs/49035584344)
+passed the audit and byte check but failed in issue reconciliation. The old
+diagnostic lost the operation and HTTP status. Rate limiting is not proven.
+
+1. Publisher implemented and reviewed: authenticated reads, bounded retries,
+   uncertain-write reconciliation and run completeness checks. Deployment
+   and one isolated public issue exercise remain to be verified.
+2. Pending: retire the temporary workflow, pin the runtime and quality tools,
+   check maintenance drift, review documentation and verify production.
+
+Use protected pull requests. Preserve CSV bytes and required validation.
+Baseline: 50 offline tests passed and all nine rows validated. A separate
+in-memory run of the corrected exercise opened one synthetic issue, made no
+write for an identical report, updated it, closed it, reopened it and left it
+closed. The live exercise has not yet run.
+
+The temporary `issue-exercise.yml` is manual, owner-only and restricted to
+trusted main. Use it once after the production checks pass. Its dedicated
+marker and title must never select the real tracking issue. If interrupted,
+inspect the test issue and reconcile its identity and state before any action.
+Do not dispatch again to recover a partial write. Remove the test workflow,
+harness and exercise-only wiring in the modernisation PR.
+
+All 66 offline tests passed with warnings as errors. Actionlint and the
+nine-prefix validator passed. Review corrections cover the first exercise
+transition, issue reselection after backoff, interim HTTP responses and
+rate-limited writes. Next: verify the merged revision's workflows before
+the one-off exercise.
+
+## Previous Deployment (Historical)
 
 ## Scope and State
 
@@ -97,4 +130,4 @@ These are known limits and unverified deployment steps, not authorisation for ad
 
 ## Next Action
 
-No further implementation or deployment work is pending. Use the weekly or manual audit for subsequent evidence, and investigate actual findings without weakening checks. A live fault-injection or issue-lifecycle exercise requires separate scoped approval; it is not an outstanding authorised task.
+Follow [Active Work](#active-work) for the current deployment.

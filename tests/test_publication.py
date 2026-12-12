@@ -8,11 +8,12 @@ from support import Timer, response
 from audit import Discovery, Selection
 from evidence import Span
 from feed import network
+from github_api import GitHubAPI
 from github_state import current_run
 from publication import WINDOW, verify_publication
 from report import Report
 from transport import FetchError, Response
-from update_issue import BOT, MARKER, Issues, issue_lines, main, update
+from update_issue import BOT, MARKER, TITLE, IssueSelector, Issues, issue_lines, main, update
 
 REVISION = "a" * 40
 URL = "https://managed.example/feed"
@@ -141,6 +142,8 @@ class IssuesTests(unittest.TestCase):
         self.publication = report_json("publication")
         self.issues = Mock()
         self.issues.find.return_value = None
+        self.issues.api.pauses = 0
+        self.issues.selector = IssueSelector(MARKER, TITLE)
 
     def test_no_apply_is_refused_before_transport(self):
         with patch("sys.argv", ["update_issue.py"]), patch("update_issue.Transport") as network_client, \
@@ -173,7 +176,7 @@ class IssuesTests(unittest.TestCase):
                 self.assertEqual((call.args[0].host, call.args[0].port), ("api.github.com", 443))
                 self.assertEqual(call.args[4] if len(call.args) > 4 else "GET", "GET")
             self.assertEqual([call.kwargs.get("github_token") for call in exchange.call_args_list],
-                             [token, token, None, token])
+                             [token] * 4)
 
     def test_entrypoint_token_rejections_are_named_and_do_not_start_transport(self):
         for token, code in (("", "github-token-missing"), ("x" * 4097, "github-token-size-limit"),
@@ -189,53 +192,55 @@ class IssuesTests(unittest.TestCase):
     def test_entrypoint_emits_safe_fetch_error_code(self):
         with patch.dict(os.environ, self.workflow_env("synthetic"), clear=True), \
                 patch("sys.argv", ["update_issue.py", "--apply"]), patch("builtins.print") as log, \
-                patch("update_issue.current_run", side_effect=FetchError("workflow-currency-unavailable")):
+                patch("transport.Transport._exchange", return_value=response({}, status=401)):
             self.assertEqual(main(), 2)
-            log.assert_called_once_with("issue-publisher-incomplete: workflow-currency-unavailable")
+            log.assert_called_once_with("issue-publisher-incomplete: github-http-status "
+                                        "operation=workflow-run status=401 attempt=1 throttle=none")
 
     def test_issue_api_only_edits_marked_bot_issue(self):
         marked = {"number": 9, "title": "Previous title", "state": "open",
                   "body": MARKER + "\nprevious", "user": {"login": BOT}}
         another = {**marked, "number": 10, "user": {"login": "human"}}
         transport = Mock()
-        transport.github_write_api.side_effect = [response([marked, another]), response(marked)]
-        issues = Issues(transport, "owner/repo", "token", Timer().deadline)
-        self.assertEqual(update(issues, lambda: True, self.audit, self.publication, REVISION),
+        transport.github_exchange.side_effect = [response([marked, another]),
+                                                 response(dict(marked, state="closed", state_reason="completed"))]
+        issues = Issues(GitHubAPI(transport, "token", Timer().deadline), "owner/repo")
+        self.assertEqual(update(issues, lambda: True, self.audit, self.publication, REVISION).action,
                          "closed")
-        operation = transport.github_write_api.call_args
+        operation = transport.github_exchange.call_args
         self.assertEqual(operation.args[0], "/repos/owner/repo/issues/9")
         self.assertEqual(operation.kwargs, {"method": "PATCH",
                                             "payload": {"state": "closed", "state_reason": "completed"}})
 
     def test_issue_opens_updates_only_changes_and_reopens(self):
         warning = report_json("audit", "warning")
-        self.assertEqual(update(self.issues, lambda: True, warning, self.publication, REVISION), "opened")
+        self.assertEqual(update(self.issues, lambda: True, warning, self.publication, REVISION).action, "opened")
         issue = {"number": 123, "state": "open", "body": self.issues.write.call_args.args[1]["body"]}
         self.assertTrue(issue["body"].startswith(MARKER))
         self.issues.find.return_value = issue
         self.issues.write.reset_mock()
-        self.assertEqual(update(self.issues, lambda: True, warning, self.publication, REVISION), "unchanged")
+        self.assertEqual(update(self.issues, lambda: True, warning, self.publication, REVISION).action, "unchanged")
         self.issues.write.assert_not_called()
         issue["state"] = "closed"
-        self.assertEqual(update(self.issues, lambda: True, warning, self.publication, REVISION), "updated")
+        self.assertEqual(update(self.issues, lambda: True, warning, self.publication, REVISION).action, "updated")
         self.assertEqual(self.issues.write.call_args.args[1]["state"], "open")
 
     def test_only_complete_current_recovery_could_close(self):
         self.issues.find.return_value = {"number": 123, "state": "open", "body": "previous"}
-        self.assertEqual(update(self.issues, lambda: True, self.audit, "", REVISION), "updated")
+        self.assertEqual(update(self.issues, lambda: True, self.audit, "", REVISION).action, "updated")
         self.assertNotEqual(self.issues.write.call_args.args[1].get("state"), "closed")
         self.issues.write.reset_mock()
         current = Mock(side_effect=[True, False])
-        self.assertEqual(update(self.issues, current, self.audit, self.publication, REVISION), "superseded")
+        self.assertEqual(update(self.issues, current, self.audit, self.publication, REVISION).action, "superseded")
         self.issues.write.assert_not_called()
-        self.assertEqual(update(self.issues, lambda: True, self.audit, self.publication, REVISION), "closed")
+        self.assertEqual(update(self.issues, lambda: True, self.audit, self.publication, REVISION).action, "closed")
         self.assertEqual(self.issues.write.call_args.args[1]["state"], "closed")
 
     def test_superseded_and_injected_report_never_publish_unsafe_text(self):
         report = Report("publication", REVISION)
         report.add("currency", "superseded", "main-revision-superseded")
         self.assertEqual(update(self.issues, lambda: True, self.audit, json.dumps(report.document()),
-                                REVISION), "superseded")
+                                REVISION).action, "superseded")
         self.issues.find.assert_not_called()
         tampered = json.loads(report_json("audit", "warning"))
         tampered["findings"][0]["code"] = "@someone https://user:secret@example.org"
@@ -251,15 +256,16 @@ class IssuesTests(unittest.TestCase):
         run = {"id": 10, "run_number": 70, "run_attempt": 2, "event": "schedule",
                "head_branch": "main", "head_sha": REVISION, "created_at": "2026-11-21T16:00:00Z",
                "head_repository": {"full_name": repository}}
-        earlier = [dict(run, id=i, run_number=i) for i in range(1, 51)]
+        earlier = [dict(run, id=100 + i, run_number=i) for i in range(1, 51)]
         transport = Mock()
-        transport.github_write_api.side_effect = [response(run),
+        api = GitHubAPI(transport, "token", Timer().deadline)
+        transport.github_exchange.side_effect = [response(run),
                                                   response({"workflow_runs": earlier, "total_count": 51}),
                                                   response({"workflow_runs": [run], "total_count": 51})]
-        self.assertTrue(current_run(transport, repository, REVISION, 10, 2, "token", Timer().deadline))
-        filter_string = transport.github_write_api.call_args_list[2].args[0]
+        self.assertTrue(current_run(api, repository, REVISION, 10, 2))
+        filter_string = transport.github_exchange.call_args_list[2].args[0]
         self.assertEqual(parse_qs(urlsplit(filter_string).query)["page"], ["2"])
         self.assertIn(">=2026", parse_qs(urlsplit(filter_string).query)["created"][0])
-        transport.github_write_api.side_effect = [response(run), response({
+        transport.github_exchange.side_effect = [response(run), response({
             "workflow_runs": [dict(run, id=11, run_number=71), run], "total_count": 2})]
-        self.assertFalse(current_run(transport, repository, REVISION, 10, 2, "token", Timer().deadline))
+        self.assertFalse(current_run(api, repository, REVISION, 10, 2))
