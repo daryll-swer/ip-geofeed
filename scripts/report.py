@@ -19,6 +19,13 @@ CODE = re.compile(r"[a-z][a-z0-9-]{0,62}")
 SHA = re.compile(r"[0-9a-f]{40}")
 
 
+def stage_outcome(stages: dict[str, str]) -> str:
+    maximum = max(stages.values(), key=SEVERITY.__getitem__)
+    if SEVERITY[maximum] > 0:
+        return maximum
+    return "incomplete" if "unevaluated" in stages.values() else "pass"
+
+
 @dataclass
 class Report:
     mode: str
@@ -55,10 +62,7 @@ class Report:
 
     @property
     def outcome(self) -> str:
-        maximum = max(self.stages.values(), key=SEVERITY.__getitem__)
-        if SEVERITY[maximum] > 0:
-            return maximum
-        return "incomplete" if "unevaluated" in self.stages.values() else "pass"
+        return stage_outcome(self.stages)
 
     def document(self) -> dict:
         return {"version": 1, "mode": self.mode, "revision": self.revision,

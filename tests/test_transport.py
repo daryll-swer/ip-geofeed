@@ -1,4 +1,5 @@
 import gzip
+import os
 import socket
 import ssl
 import threading
@@ -6,7 +7,7 @@ import unittest
 from unittest.mock import MagicMock, Mock, patch
 
 from support import Timer
-from transport import (GITHUB_TOKEN_LIMIT, Clock, Deadline, FetchError, Reader, Response,
+from transport import (GITHUB_TOKEN_LIMIT, Clock, Deadline, FetchError, GitHubWireError, Reader, Response,
                        Transport, dial, headers, read_body, resolve, url_target)
 
 
@@ -194,7 +195,7 @@ class TransportTests(unittest.TestCase):
         client = Transport()
         with patch.object(client, "_exchange") as request:
             with self.assertRaisesRegex(FetchError, "invalid-github-api-path"):
-                client.github_write_api("@host.example", Timer().deadline, "token")
+                client.github_exchange("@host.example", Timer().deadline, "token")
             request.assert_not_called()
 
     def test_long_authorization_serialises_only_to_github_and_does_not_follow_redirects(self):
@@ -205,13 +206,41 @@ class TransportTests(unittest.TestCase):
         wire.recv.return_value = (b"HTTP/1.1 302 Found\r\n"
                                   b"Location: https://example.org/other\r\nContent-Length: 0\r\n\r\n")
         with patch("transport.dial", return_value=wire) as connect:
-            result = client.github_write_api("/repos/owner/repo/issues", Timer().deadline, token)
+            result = client.github_exchange("/repos/owner/repo/issues", Timer().deadline, token)
         self.assertEqual(result.status, 302)
         connect.assert_called_once()
         self.assertEqual(connect.call_args.args[:2], ("api.github.com", 443))
         self.assertIs(connect.call_args.args[3], client.context)
         sent = wire.sendall.call_args.args[0]
         self.assertIn(("Authorization: Bearer " + token + "\r\n").encode("ascii"), sent)
+
+    def test_ordinary_main_and_discovered_gets_ignore_ambient_credentials(self):
+        client = Transport()
+        env = {"GITHUB_TOKEN": "synthetic-one", "GH_ISSUE_TOKEN": "synthetic-two",
+               "HTTPS_PROXY": "https://test-proxy.example"}
+        for url in ("https://api.github.com/repos/owner/repo/git/ref/heads/main",
+                    "https://public.example/geofeed.csv"):
+            with self.subTest(url=url), patch.dict(os.environ, env), patch("transport.dial") as connect:
+                wire = connect.return_value.__enter__.return_value
+                wire.recv.return_value = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"
+                self.assertEqual(client.get(url, Timer().deadline).body, b"{}")
+                sent = wire.sendall.call_args.args[0]
+                self.assertNotIn(b"Authorization", sent)
+                self.assertNotIn(b"synthetic", sent)
+                self.assertEqual(connect.call_args.args[0], url_target(url).host)
+
+    def test_authenticated_wire_retains_http_status_and_throttle_headers(self):
+        client = Transport()
+        path = "/repos/owner/repo/issues"
+        with patch("transport.dial") as connect:
+            wire = connect.return_value.__enter__.return_value
+            wire.recv.return_value = b"HTTP/1.1 503 Busy\r\nRetry-After: 7\r\nContent-Length: 0\r\n\r\n"
+            reply = client.github_exchange(path, Timer().deadline, "synthetic")
+            self.assertEqual((reply.status, reply.headers["retry-after"]), (503, "7"))
+            wire.recv.side_effect = [b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\n{", b""]
+            with self.assertRaises(GitHubWireError) as caught:
+                client.github_exchange(path, Timer().deadline, "synthetic", method="POST", payload={})
+            self.assertEqual((caught.exception.code, caught.exception.status), ("truncated-response", 201))
 
     def test_unsafe_authorization_and_oversized_generic_headers_fail_before_dial(self):
         client = Transport()
@@ -224,7 +253,7 @@ class TransportTests(unittest.TestCase):
                                 ("x y", "github-token-unsafe-header"),
                                 ("x\x7f", "github-token-unsafe-header")):
                 with self.subTest(code=code), self.assertRaisesRegex(FetchError, code):
-                    client.github_write_api("/repos/owner/repo/issues", budget, token)
+                    client.github_exchange("/repos/owner/repo/issues", budget, token)
             with self.assertRaisesRegex(FetchError, "invalid-github-api-origin"):
                 client._exchange(url_target("https://example.org/"), budget, 100, {},
                                  github_token="synthetic")
