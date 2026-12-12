@@ -20,6 +20,7 @@ from transport import Clock, Deadline, FetchError, Transport, public_ip, validat
 TITLE = "Geofeed validation findings"
 MARKER = "<!-- ip-geofeed-live-audit:v1 -->"
 BOT = "github-actions[bot]"
+LOGIN = re.compile(r"[A-Za-z0-9_-]+(?:\[bot\])?")
 NEXT_LINK = re.compile(r';\s*rel\s*=\s*(?:"next"|next)(?=\s*[,;]|\s*$)', re.IGNORECASE)
 
 
@@ -74,9 +75,11 @@ class IssueSelector:
 
     def matches(self, issue: dict) -> bool:
         if "pull_request" in issue:
+            if not isinstance(issue["pull_request"], dict):
+                raise ValueError
             return False
         login = issue["user"]["login"]
-        if not isinstance(login, str) or not login.strip():
+        if not isinstance(login, str) or not LOGIN.fullmatch(login):
             raise ValueError
         if login != BOT:
             return False

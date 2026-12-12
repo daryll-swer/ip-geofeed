@@ -25,7 +25,7 @@ inspect the test issue and reconcile its identity and state before any action.
 Do not dispatch again to recover a partial write. Remove the test workflow,
 harness and exercise-only wiring in the modernisation PR.
 
-All 66 offline tests passed with warnings as errors. Actionlint and the
+All 67 offline tests passed with warnings as errors. Actionlint and the
 nine-prefix validator passed. Review corrections cover the first exercise
 transition, issue reselection after backoff, interim HTTP responses and
 rate-limited writes. Next: verify the merged revision's workflows before

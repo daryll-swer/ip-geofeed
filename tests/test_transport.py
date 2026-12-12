@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import MagicMock, Mock, patch
 
 from support import Timer
-from transport import (GITHUB_TOKEN_LIMIT, Clock, Deadline, FetchError, Reader, Response,
+from transport import (GITHUB_TOKEN_LIMIT, Clock, Deadline, FetchError, GitHubWireError, Reader, Response,
                        Transport, dial, headers, read_body, resolve, url_target)
 
 
@@ -228,6 +228,19 @@ class TransportTests(unittest.TestCase):
                 self.assertNotIn(b"Authorization", sent)
                 self.assertNotIn(b"synthetic", sent)
                 self.assertEqual(connect.call_args.args[0], url_target(url).host)
+
+    def test_authenticated_wire_retains_http_status_and_throttle_headers(self):
+        client = Transport()
+        path = "/repos/owner/repo/issues"
+        with patch("transport.dial") as connect:
+            wire = connect.return_value.__enter__.return_value
+            wire.recv.return_value = b"HTTP/1.1 503 Busy\r\nRetry-After: 7\r\nContent-Length: 0\r\n\r\n"
+            reply = client.github_exchange(path, Timer().deadline, "synthetic")
+            self.assertEqual((reply.status, reply.headers["retry-after"]), (503, "7"))
+            wire.recv.side_effect = [b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\n{", b""]
+            with self.assertRaises(GitHubWireError) as caught:
+                client.github_exchange(path, Timer().deadline, "synthetic", method="POST", payload={})
+            self.assertEqual((caught.exception.code, caught.exception.status), ("truncated-response", 201))
 
     def test_unsafe_authorization_and_oversized_generic_headers_fail_before_dial(self):
         client = Transport()

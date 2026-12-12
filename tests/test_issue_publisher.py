@@ -136,7 +136,8 @@ class PublisherTests(unittest.TestCase):
 
     def test_creator_filter_does_not_turn_malformed_rows_into_absence(self):
         for user in ({}, {"user": None}, {"user": []}, {"user": {}}, {"user": {"login": None}},
-                     {"user": {"login": " "}}):
+                     {"user": {"login": " "}}, {"user": {"login": f"{BOT} "}},
+                     {"user": {"login": BOT}, "pull_request": None}):
             with self.subTest(user=user):
                 issue = {key: value for key, value in ISSUE.items() if key != "user"} | user
                 self.exchange.return_value = response([issue])
