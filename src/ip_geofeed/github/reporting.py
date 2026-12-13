@@ -1,6 +1,7 @@
 """Validate the workflow report handoff before rendering public issue text."""
 
 import json
+from typing import cast
 
 from ip_geofeed.domain.common import no_duplicate_keys, timestamp
 from ip_geofeed.domain.networks import network, public_ip
@@ -8,10 +9,16 @@ from ip_geofeed.domain.reports import (
     CODE,
     MAX_FINDINGS,
     MAX_REPORT_CHARS,
+    RPKI_EVIDENCE_MISSING,
     SEVERITY,
     SHA,
     STAGES,
     Finding,
+    ReportMode,
+    ReportOutcome,
+    ReportSeverity,
+    ReportStage,
+    StageStatus,
     stage_outcome,
 )
 from ip_geofeed.github.client import object_fields
@@ -29,8 +36,8 @@ _AUTHORITY_INFO = {
 }
 
 
-def _report_envelope(raw: str, mode: str, revision: str) -> dict[str, object]:
-    if mode not in STAGES or not 0 < len(raw) <= MAX_REPORT_CHARS or not SHA.fullmatch(revision):
+def _report_envelope(raw: str, mode: ReportMode, revision: str) -> dict[str, object]:
+    if not 0 < len(raw) <= MAX_REPORT_CHARS or not SHA.fullmatch(revision):
         raise ValueError
     report = object_fields(json.loads(raw, object_pairs_hook=no_duplicate_keys))
     if (
@@ -44,19 +51,22 @@ def _report_envelope(raw: str, mode: str, revision: str) -> dict[str, object]:
     return report
 
 
-def _report_stages(value: object, mode: str) -> dict[str, str]:
+def _report_stages(value: object, mode: ReportMode) -> dict[ReportStage, StageStatus]:
     fields = object_fields(value)
     if set(fields) != set(STAGES[mode]):
         raise ValueError
-    stages = {}
-    for stage, status in fields.items():
+    stages: dict[ReportStage, StageStatus] = {}
+    for stage in STAGES[mode]:
+        status = fields[stage]
         if not isinstance(status, str) or status not in SEVERITY or status == "info":
             raise ValueError
         stages[stage] = status
     return stages
 
 
-def _check_stage_order(mode: str, stages: dict[str, str], truncated: set[str]) -> None:
+def _check_stage_order(
+    mode: ReportMode, stages: dict[ReportStage, StageStatus], truncated: set[ReportStage]
+) -> None:
     input_completed = stages["input"] in {"pass", "warning"} or "input" in truncated
     if not input_completed:
         if any(status != "unevaluated" for stage, status in stages.items() if stage != "input"):
@@ -93,7 +103,7 @@ def _finding_line(finding: Finding, mode: str) -> str:
     return f"- `{mode}/{finding.stage}`: `{finding.code}`{prefix} ({finding.severity})"
 
 
-def _finding(value: object, stages: dict[str, str]) -> Finding:
+def _finding(value: object, stages: dict[ReportStage, StageStatus]) -> Finding:
     item = object_fields(value)
     if set(item) - {"stage", "severity", "code", "prefix"}:
         raise ValueError
@@ -105,14 +115,16 @@ def _finding(value: object, stages: dict[str, str]) -> Finding:
         or severity not in {"info", "warning", "failure", "incomplete", "superseded"}
         or not isinstance(code, str)
         or not CODE.fullmatch(code)
-        or (severity != "info" and SEVERITY[severity] > SEVERITY[stages[stage]])
     ):
         raise ValueError
+    checked_severity = cast("ReportSeverity", severity)
+    if checked_severity != "info" and SEVERITY[checked_severity] > SEVERITY[stages[stage]]:
+        raise ValueError
     prefix = _finding_prefix(item["prefix"]) if "prefix" in item else None
-    return Finding(stage, severity, code, prefix)
+    return Finding(stage, checked_severity, code, prefix)
 
 
-def _check_reserved_finding(finding: Finding, mode: str) -> None:
+def _check_reserved_finding(finding: Finding, mode: ReportMode) -> None:
     identity = (finding.stage, finding.severity, finding.prefix)
     if finding.severity == "info":
         # Only these producer notes are non-actionable; an arbitrary code could hide a failure.
@@ -121,6 +133,8 @@ def _check_reserved_finding(finding: Finding, mode: str) -> None:
         valid = mode == "publication" and identity == ("currency", "superseded", None)
     elif finding.code == _EMPTY_BGP:
         valid = mode == "audit" and identity == ("bgp", "warning", None)
+    elif finding.code == RPKI_EVIDENCE_MISSING:
+        valid = mode == "audit" and identity == ("rpki", "incomplete", None)
     elif finding.code == _SIZE_LIMIT:
         evaluated_stage = "bgp" if mode == "audit" else "publication"
         valid = (
@@ -136,12 +150,19 @@ def _check_reserved_finding(finding: Finding, mode: str) -> None:
         raise ValueError
 
 
-def _report_findings(value: object, mode: str, stages: dict[str, str]) -> list[Finding]:
+def _report_findings(
+    value: object, mode: ReportMode, stages: dict[ReportStage, StageStatus]
+) -> list[Finding]:
     if not isinstance(value, list) or len(value) > MAX_FINDINGS:
         raise ValueError
     findings = [_finding(item, stages) for item in value]
     for finding in findings:
         _check_reserved_finding(finding, mode)
+    rpki_findings = [finding for finding in findings if finding.stage == "rpki"]
+    if len(rpki_findings) > 1 and any(
+        finding.code == RPKI_EVIDENCE_MISSING for finding in rpki_findings
+    ):
+        raise ValueError
     witnessed = {(finding.stage, finding.severity) for finding in findings}
     for stage, status in stages.items():
         # Each affected stage has its own overflow marker if its details were dropped.
@@ -172,7 +193,7 @@ def _observation_prefixes(observations: dict[str, object]) -> int:
 
 
 def _check_observations(
-    value: object, mode: str, stages: dict[str, str], findings: list[Finding]
+    value: object, mode: ReportMode, stages: dict[ReportStage, StageStatus], findings: list[Finding]
 ) -> None:
     observations = object_fields(value)
     size_fallback = any(finding.code == _SIZE_LIMIT for finding in findings)
@@ -193,7 +214,14 @@ def _check_observations(
     prefixes = _observation_prefixes(observations)
     # A bounded report may omit the original warning, but can never use truncation as recovery.
     if prefixes:
-        if empty_warning or (bgp not in {"pass", "warning"} and not bgp_truncated):
+        if (
+            rpki == "unevaluated"
+            or empty_warning
+            or (bgp not in {"pass", "warning"} and not bgp_truncated)
+            or any(
+                finding.stage == "rpki" and finding.severity == "warning" for finding in findings
+            )
+        ):
             raise ValueError
     elif (
         rpki != "unevaluated"
@@ -203,8 +231,12 @@ def _check_observations(
         raise ValueError
 
 
-def _parse_report(raw: str, mode: str, revision: str) -> tuple[str, dict[str, str], list[Finding]]:
+def _parse_report(
+    raw: str, mode: str, revision: str
+) -> tuple[ReportOutcome, dict[ReportStage, StageStatus], list[Finding]]:
     try:
+        if mode not in STAGES:
+            raise ValueError
         report = _report_envelope(raw, mode, revision)
         stages = _report_stages(report["stages"], mode)
         outcome = stage_outcome(stages)
@@ -221,7 +253,7 @@ def _parse_report(raw: str, mode: str, revision: str) -> tuple[str, dict[str, st
     return outcome, stages, findings
 
 
-def validate_report(raw: str, mode: str, revision: str) -> str:
+def validate_report(raw: str, mode: str, revision: str) -> ReportOutcome:
     """Return the verified report outcome, or raise ValueError for invalid evidence."""
     outcome, _, _ = _parse_report(raw, mode, revision)
     return outcome

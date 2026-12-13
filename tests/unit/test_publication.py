@@ -12,7 +12,13 @@ from ip_geofeed.authority.discovery import Discovery, Selection
 from ip_geofeed.authority.routing import Observation
 from ip_geofeed.domain.networks import Span, network
 from ip_geofeed.domain.policy import Policy
-from ip_geofeed.domain.reports import MAX_FINDINGS, MAX_REPORT_CHARS, Report
+from ip_geofeed.domain.reports import (
+    MAX_FINDINGS,
+    MAX_REPORT_CHARS,
+    Report,
+    ReportSeverity,
+    ReportStage,
+)
 from ip_geofeed.geofeed.parser import parse_feed
 from ip_geofeed.github.client import GitHubAPI
 from ip_geofeed.github.currency import current_run
@@ -27,11 +33,11 @@ from ip_geofeed.github.issues import (
     update,
 )
 from ip_geofeed.github.reporting import issue_lines, validate_report
-from ip_geofeed.networking.deadlines import Deadline
+from ip_geofeed.networking.deadlines import Clock, Deadline
 from ip_geofeed.networking.transport import Response
 from ip_geofeed.operations.audit import audit
 from ip_geofeed.operations.publication import main as run_live_check
-from ip_geofeed.publication.verification import WINDOW, verify_publication
+from ip_geofeed.publication.verification import WINDOW, _Poll, verify_publication
 from ip_geofeed.runtime import ROOT, STRICT_FLAGS
 from tests.support import Timer, report_fixture, report_json, response
 
@@ -61,6 +67,37 @@ class PublicationTests(unittest.TestCase):
         self.report = Report("publication", REVISION)
         self.report.done("input")
         self.transport = Mock()
+
+    def test_poll_wait_uses_one_clock_sample_to_decide_and_bound_sleep(self) -> None:
+        for next_sample in (60.0, 60.125):
+            with self.subTest(next_sample=next_sample):
+                now = Mock(side_effect=[59.75, next_sample, next_sample, next_sample])
+                sleep = Mock()
+                current = Mock()
+                clock = Clock(now, sleep)
+                poll = _Poll(
+                    EXPECTED, Mock(), current, self.transport, Deadline(clock, WINDOW), self.report
+                )
+                self.assertTrue(poll.wait(0, 60, None))
+                sleep.assert_called_once_with(0.25)
+                current.assert_not_called()
+
+    def test_poll_wait_does_not_sleep_or_check_currency_at_or_after_final_wake(self) -> None:
+        for now in (30, 31):
+            with self.subTest(now=now):
+                sleep = Mock()
+                current = Mock()
+                poll = _Poll(
+                    EXPECTED,
+                    Mock(),
+                    current,
+                    self.transport,
+                    Deadline(Clock(Mock(return_value=now), sleep), WINDOW),
+                    self.report,
+                )
+                self.assertTrue(poll.wait(0, 60, 30))
+                sleep.assert_not_called()
+                current.assert_not_called()
 
     def test_exact_decoded_bytes_not_rows_and_ignore_delegated_feed(self) -> None:
         self.transport.get.side_effect = [
@@ -476,6 +513,50 @@ class IssuesTests(unittest.TestCase):
                     self.assertEqual(self.issues.write.call_args.args[1]["state"], "open")
                     self.assertIn("invalid report", self.issues.write.call_args.args[1]["body"])
 
+    def test_positive_bgp_with_unevaluated_rpki_is_rejected_before_issue_recovery(self) -> None:
+        self.issues.find.return_value = TrackingIssue(123, TITLE, MARKER + "\nold", "open", None)
+        for severity in ("warning", "failure", "incomplete"):
+            with self.subTest(severity=severity):
+                base = report_fixture("audit", REVISION)
+                base.add("authority", severity, "test-authority")
+                raw = json.dumps(
+                    dict(base.document(), stages=base.stages | {"rpki": "unevaluated"})
+                )
+                self.assertEqual(
+                    update(self.issues, lambda: True, raw, self.publication, REVISION), "updated"
+                )
+                payload = self.issues.write.call_args.args[1]
+                self.assertEqual(payload["state"], "open")
+                self.assertIn("invalid report", payload["body"])
+                with self.assertRaisesRegex(ValueError, "missing or invalid report"):
+                    validate_report(raw, "audit", REVISION)
+
+    def test_positive_bgp_rejects_rpki_warnings_and_mislabelled_missing_evidence(self) -> None:
+        cases: tuple[tuple[ReportStage, ReportSeverity, str, str | None], ...] = (
+            ("rpki", "warning", "invented-warning", None),
+            ("rpki", "warning", "rpki-evidence-missing", None),
+            ("rpki", "failure", "rpki-evidence-missing", None),
+            ("rpki", "incomplete", "rpki-evidence-missing", "8.8.8.0/24"),
+            ("authority", "incomplete", "rpki-evidence-missing", None),
+        )
+        for stage, severity, code, prefix in cases:
+            with self.subTest(stage=stage, severity=severity, code=code, prefix=prefix):
+                base = report_fixture("audit", REVISION)
+                base.add(stage, severity, "test-finding")
+                finding = {"stage": stage, "severity": severity, "code": code}
+                if prefix is not None:
+                    finding["prefix"] = prefix
+                raw = json.dumps(dict(base.document(), findings=[finding]))
+                with self.assertRaisesRegex(ValueError, "missing or invalid report"):
+                    validate_report(raw, "audit", REVISION)
+
+        base = report_fixture("audit", REVISION)
+        base.add("rpki", "incomplete", "deadline-exceeded")
+        warning = {"stage": "rpki", "severity": "warning", "code": "invented-warning"}
+        raw = json.dumps(dict(base.document(), findings=[*base.findings, warning]))
+        with self.assertRaisesRegex(ValueError, "missing or invalid report"):
+            validate_report(raw, "audit", REVISION)
+
     def test_report_schema_rejects_extra_missing_and_contradictory_fields(self) -> None:
         base = report_fixture("audit", REVISION)
         audit_document = base.document()
@@ -664,11 +745,12 @@ class IssuesTests(unittest.TestCase):
 
     def test_actionable_findings_labelled_info_cannot_close(self) -> None:
         self.issues.find.return_value = TrackingIssue(123, TITLE, MARKER + "\nold", "open", None)
-        for stage, code in (
+        cases: tuple[tuple[ReportStage, str], ...] = (
             ("publication", "publication-byte-mismatch"),
             ("authority", "publication-byte-mismatch"),
             ("publication", "geofeed-signature-not-verified"),
-        ):
+        )
+        for stage, code in cases:
             with self.subTest(stage=stage, code=code):
                 report = report_fixture("publication", REVISION)
                 report.add(stage, "info", code)

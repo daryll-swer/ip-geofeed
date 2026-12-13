@@ -2,7 +2,7 @@
 
 import json
 
-from ip_geofeed.domain.reports import Report
+from ip_geofeed.domain.reports import Report, ReportMode, ReportSeverity
 from ip_geofeed.networking.deadlines import Clock, Deadline
 from ip_geofeed.networking.transport import Response
 
@@ -21,7 +21,9 @@ def response(value: object, *, status: int = 200, url: str = "https://data.examp
     return Response(status, json.dumps(value).encode("utf-8"), {}, url)
 
 
-def report_fixture(mode: str, revision: str, severity: str | None = None) -> Report:
+def report_fixture(
+    mode: ReportMode, revision: str, severity: ReportSeverity | None = None
+) -> Report:
     report = Report(mode, revision)
     if severity:
         report.add("input", severity, "input-" + severity)
@@ -40,5 +42,5 @@ def report_fixture(mode: str, revision: str, severity: str | None = None) -> Rep
     return report
 
 
-def report_json(mode: str, revision: str, severity: str | None = None) -> str:
+def report_json(mode: ReportMode, revision: str, severity: ReportSeverity | None = None) -> str:
     return report_fixture(mode, revision, severity).serialise()

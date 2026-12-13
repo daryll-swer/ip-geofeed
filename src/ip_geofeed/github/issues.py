@@ -74,7 +74,10 @@ def tracking_issue(issue: dict[str, object], number: int) -> TrackingIssue | Non
     body, title = issue["body"], issue["title"]
     if not isinstance(title, str) or (body is not None and not isinstance(body, str)):
         raise ValueError
-    if body is None or body.partition("\n")[0] != MARKER:
+    if body is None:
+        return None
+    body = body.replace("\r\n", "\n")
+    if body.partition("\n")[0] != MARKER:
         return None
     state, reason = issue["state"], issue.get("state_reason")
     if (

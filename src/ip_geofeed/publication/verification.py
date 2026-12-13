@@ -2,10 +2,11 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Final
 
 from ip_geofeed.authority.discovery import Discovery
 from ip_geofeed.domain.common import InputError
-from ip_geofeed.domain.reports import Report
+from ip_geofeed.domain.reports import Report, ReportOutcome
 from ip_geofeed.geofeed.parser import parse_feed
 from ip_geofeed.networking.deadlines import Deadline, FetchError
 from ip_geofeed.networking.transport import Transport
@@ -14,7 +15,7 @@ from ip_geofeed.publication.cache import BACKOFF_CAP, ResponseCache, cache_delay
 WINDOW = 2 * 60 * 60
 _DISCOVERY_REFRESH_RESERVE = 10 * 60
 _CURRENCY_INTERVAL = 120
-_STAGE = "publication"
+_STAGE: Final = "publication"
 
 type _Discover = Callable[[Deadline, Report], Discovery]
 type _Current = Callable[[Deadline], bool]
@@ -22,7 +23,7 @@ type _Current = Callable[[Deadline], bool]
 
 @dataclass(frozen=True)
 class _PollResult:
-    outcome: str
+    outcome: ReportOutcome
     code: str = ""
     cache_delay: int = 0
     byte_mismatch: bool = False
@@ -113,8 +114,8 @@ class _Poll:
         if refresh_at is not None:
             wake = min(wake, refresh_at)
         clock = self.deadline.clock
-        while clock.now() < wake:
-            clock.sleep(min(_CURRENCY_INTERVAL, wake - clock.now()))
+        while (remaining := wake - clock.now()) > 0:
+            clock.sleep(min(_CURRENCY_INTERVAL, remaining))
             # The next poll already checks currency at the final wake.
             if clock.now() < wake and not self.guard():
                 return False

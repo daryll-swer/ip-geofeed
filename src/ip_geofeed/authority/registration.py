@@ -3,7 +3,6 @@
 import re
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
 
 from ip_geofeed.authority.asn import as_number
 from ip_geofeed.authority.rpsl import Attributes, apnic_source, rpsl_objects, scalar
@@ -15,6 +14,8 @@ from ip_geofeed.networking.transport import Transport, decode_json
 
 _RDAP = "https://rdap.apnic.net"
 _API_LIMIT = 8 * 1024 * 1024
+# Whitespace, C0/C1 controls and DEL are invalid in a relation token or URI.
+_INVALID_REL = re.compile(r"[\s\x00-\x1f\x7f-\x9f]")
 
 
 @dataclass(frozen=True)
@@ -28,12 +29,25 @@ class Registration:
     missing_media: bool = False
 
 
-def _registrant(value: dict[str, Any]) -> str | None:
+def _rdap_object(value: object) -> dict[str, object]:
+    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
+        raise ValueError
+    return value
+
+
+def _rdap_string(value: object) -> str:
+    if not isinstance(value, str) or not value:
+        raise ValueError
+    return value
+
+
+def _registrant(value: dict[str, object]) -> str | None:
     entities = value.get("entities", [])
     if not isinstance(entities, list) or len(entities) > 256:
         raise ValueError
     handles: set[str] = set()
-    for entity in entities:
+    for item in entities:
+        entity = _rdap_object(item)
         roles = entity.get("roles")
         if not isinstance(roles, list) or not all(isinstance(role, str) for role in roles):
             raise ValueError
@@ -54,31 +68,36 @@ def _rdap_links(links: object) -> tuple[tuple[str, ...], bool]:
         raise ValueError
     urls: list[str] = []
     missing_media = False
-    for link in links:
-        if link["rel"] != "geofeed":
+    for item in links:
+        link = _rdap_object(item)
+        rel = _rdap_string(link["rel"])
+        value = _rdap_string(link["value"])
+        href = _rdap_string(link["href"])
+        if _INVALID_REL.search(rel):
+            raise ValueError
+        # Registered relations compare case-insensitively; leave unrelated links opaque.
+        if not rel.isascii() or rel.lower() != "geofeed":
             continue
-        if any(
-            not isinstance(link.get(field), str) or not 0 < len(link[field]) <= 8192
-            for field in ("value", "href")
-        ):
+        if len(value) > 8192 or len(href) > 8192:
             raise ValueError
         if "type" not in link:
             missing_media = True
         elif link["type"] != "application/geofeed+csv":
             raise ValueError
-        urls.append(link["href"])
+        urls.append(href)
     return tuple(urls), missing_media
 
 
-def parse_rdap(value: dict[str, Any], query: Network) -> Registration:
+def parse_rdap(value: object, query: Network) -> Registration:
     """Require RDAP to cover the full query; expose only classified failures."""
     try:
-        span = Span.parse(value["startAddress"], value["endAddress"])
-        if value["objectClassName"] != "ip network" or not span.covers(Span.of(query)):
+        fields = _rdap_object(value)
+        span = Span.parse(_rdap_string(fields["startAddress"]), _rdap_string(fields["endAddress"]))
+        if fields["objectClassName"] != "ip network" or not span.covers(Span.of(query)):
             raise ValueError
-        urls, missing_media = _rdap_links(value.get("links", []))
-        return Registration(span, _registrant(value), urls, missing_media=missing_media)
-    except AttributeError, KeyError, TypeError, ValueError:
+        urls, missing_media = _rdap_links(fields.get("links", []))
+        return Registration(span, _registrant(fields), urls, missing_media=missing_media)
+    except KeyError, ValueError:
         raise FetchError("malformed-rdap-network") from None
 
 
@@ -124,16 +143,17 @@ def fetch_rdap(query: Network, transport: Transport, deadline: Deadline) -> Regi
 
 def fetch_as_registrant(asn: int, transport: Transport, deadline: Deadline) -> str:
     """Require a single RDAP registrant whose autnum covers the ASN."""
-    value = decode_json(
+    value: object = decode_json(
         transport.get(f"{_RDAP}/autnum/{asn}", deadline, limit=_API_LIMIT, fixed=True)
     )
     try:
-        if value["objectClassName"] != "autnum" or not as_number(
-            value["startAutnum"]
-        ) <= asn <= as_number(value["endAutnum"]):
+        fields = _rdap_object(value)
+        if fields["objectClassName"] != "autnum" or not as_number(
+            fields["startAutnum"]
+        ) <= asn <= as_number(fields["endAutnum"]):
             raise ValueError
-        identity = _registrant(value)
-    except AttributeError, KeyError, TypeError, ValueError:
+        identity = _registrant(fields)
+    except KeyError, ValueError:
         raise FetchError("malformed-rdap-autnum") from None
     if identity is None:
         raise FetchError("missing-as-registrant")

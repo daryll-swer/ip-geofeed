@@ -3,6 +3,7 @@
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from itertools import pairwise
+from typing import Final
 
 from ip_geofeed.authority.authorisation import supporting_route
 from ip_geofeed.authority.evidence import Evidence
@@ -15,7 +16,7 @@ from ip_geofeed.networking.deadlines import Deadline, FetchError
 
 MAX_CANDIDATES = 1024
 MAX_SELECTIONS = 4096
-_STAGE = "authority"
+_STAGE: Final = "authority"
 
 type _Observations = Callable[[], tuple[Network, ...] | None]
 

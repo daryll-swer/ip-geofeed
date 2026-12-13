@@ -19,8 +19,9 @@ from ip_geofeed.authority.routing import Observation, Rpki, Vrp
 from ip_geofeed.domain.common import InputError, timestamp
 from ip_geofeed.domain.networks import Network, Span, network
 from ip_geofeed.domain.policy import Policy
-from ip_geofeed.domain.reports import Report
+from ip_geofeed.domain.reports import Report, ReportMode
 from ip_geofeed.geofeed.parser import Feed
+from ip_geofeed.github.reporting import validate_report
 from ip_geofeed.networking.deadlines import Deadline, FetchError
 from ip_geofeed.networking.transport import Response
 from ip_geofeed.operations.audit import audit, audit_feeds
@@ -52,6 +53,76 @@ def fake_evidence() -> Mock:
 
 
 class RegistryTests(unittest.TestCase):
+    def test_malformed_rdap_links_prevent_whois_fallback(self) -> None:
+        prefix = network("8.8.8.0/24")
+        base = {
+            "objectClassName": "ip network",
+            "startAddress": "8.8.8.0",
+            "endAddress": "8.8.8.255",
+            "entities": [{"handle": "ORG-OWNER", "roles": ["registrant"]}],
+        }
+        link = {"rel": "alternate", "value": MANAGED, "href": CHILD}
+        malformed: list[object] = [None, [], "geofeed", 1, True]
+        invalid_values: tuple[object, ...] = (None, [], {}, 1, True, "")
+        for field in link:
+            malformed.append({key: value for key, value in link.items() if key != field})
+            malformed.extend(dict(link, **{field: value}) for value in invalid_values)
+        malformed.extend(
+            dict(link, rel=rel)
+            for rel in (
+                " ",
+                "\t",
+                " geofeed",
+                "alternate\t",
+                "geo feed",
+                "geo\tfeed",
+                "geo\nfeed",
+                "geo\u00a0feed",
+                "geo\x00feed",
+                "geo\x1bfeed",
+                "geo\x7ffeed",
+                "geo\x80feed",
+            )
+        )
+        for row in malformed:
+            with self.subTest(row=row):
+                transport = Mock()
+                transport.get.return_value = response(dict(base, links=[row]))
+                transport.whois.return_value = (
+                    "inetnum: 8.8.8.0 - 8.8.8.255\norg: ORG-OWNER\n"
+                    f"geofeed: {MANAGED}\nsource: APNIC\n"
+                )
+                with self.assertRaisesRegex(FetchError, "^malformed-rdap-network$"):
+                    Evidence(transport, 149794).ranges(prefix, Timer().deadline)
+                transport.whois.assert_not_called()
+
+    def test_rdap_unrelated_links_and_absent_references_do_not_hide_geofeed_conflicts(self) -> None:
+        prefix = network("8.8.8.0/24")
+        base = {
+            "objectClassName": "ip network",
+            "startAddress": "8.8.8.0",
+            "endAddress": "8.8.8.255",
+            "entities": [{"handle": "ORG-OWNER", "roles": ["registrant"]}],
+        }
+        unrelated = {"rel": "https://links.example/custom", "value": MANAGED, "href": "urn:other"}
+        unknown_token = dict(unrelated, rel="private-relation")
+        transport = fake_evidence().transport
+        local = [reg(str(prefix), (MANAGED,))]
+        for document in (base, dict(base, links=[]), dict(base, links=[unrelated, unknown_token])):
+            remote = parse_rdap(document, prefix)
+            self.assertEqual(remote.urls, ())
+            self.assertEqual(merge_reference(remote, local, transport), MANAGED)
+        geofeed = {"rel": "geofeed", "value": MANAGED, "href": MANAGED}
+        other = dict(geofeed, rel="GeOfEeD", href=CHILD, type="application/geofeed+csv")
+        with self.assertRaisesRegex(FetchError, "^rdap-whois-reference-conflict$"):
+            merge_reference(
+                parse_rdap(dict(base, links=[unrelated, other]), prefix), local, transport
+            )
+        with self.assertRaisesRegex(FetchError, "^ambiguous-registry-reference$"):
+            merge_reference(
+                parse_rdap(dict(base, links=[unrelated, geofeed, other]), prefix), local, transport
+            )
+
     def test_rdap_extension_advertisement_not_required_and_types(self) -> None:
         prefix = network("8.8.8.0/24")
         base = {
@@ -405,6 +476,38 @@ class AuthorityCommandTests(unittest.TestCase):
     revision = "a" * 40
     raw = b"8.8.8.0/24,US,,,\r\n"
 
+    def test_positive_bgp_without_rpki_exits_incomplete_despite_unrelated_warning(self) -> None:
+        def interrupted_audit(
+            _feed: Feed, _policy: Policy, _evidence: Evidence, _deadline: Deadline, report: Report
+        ) -> None:
+            report.observations = {
+                "scope": "ripe-ris-bgp-state",
+                "timestamp": "2026-11-21T16:00:00+00:00",
+                "collectors": 1,
+                "matching_paths": 1,
+                "prefixes": 1,
+            }
+            report.done("bgp")
+            report.add("input", "warning", "input-warning")
+
+        with (
+            patch(f"{self.command}.load_policy", return_value=NO_POLICY),
+            patch(f"{self.command}.read_bounded", return_value=self.raw),
+            patch(f"{self.command}.Transport"),
+            patch(f"{self.command}.audit", side_effect=interrupted_audit),
+            patch("builtins.print") as output,
+        ):
+            status = main("audit", ["--revision", self.revision])
+        self.assertEqual(status, 2)
+        raw = output.call_args.args[0]
+        document = json.loads(raw)
+        self.assertEqual(document["version"], 1)
+        self.assertEqual(document["stages"]["rpki"], "incomplete")
+        self.assertIn(
+            {"stage": "input", "severity": "warning", "code": "input-warning"}, document["findings"]
+        )
+        self.assertEqual(validate_report(raw, "audit", self.revision), "incomplete")
+
     def test_audit_defaults_and_report_contract(self) -> None:
         with (
             patch(f"{self.command}.load_policy", return_value=NO_POLICY),
@@ -454,12 +557,13 @@ class AuthorityCommandTests(unittest.TestCase):
         self.assertEqual((document["mode"], document["outcome"]), ("publication", "superseded"))
 
     def test_publication_rejects_missing_revision_and_old_mode_option(self) -> None:
-        for mode, argv in (
+        cases: tuple[tuple[ReportMode, list[str]], ...] = (
             ("publication", []),
             ("audit", ["--mode", "audit"]),
             ("audit", ["--json-report=report.json"]),
             ("publication", ["--revision", self.revision, "--json-rep=report.json"]),
-        ):
+        )
+        for mode, argv in cases:
             with (
                 self.subTest(mode=mode, argv=argv),
                 redirect_stderr(io.StringIO()),
