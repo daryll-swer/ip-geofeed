@@ -4,15 +4,52 @@ from __future__ import annotations
 
 import re
 import zlib
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 
 from ip_geofeed.networking.addresses import BUFFER, ReadSocket, recv_bounded
 from ip_geofeed.networking.deadlines import Deadline, FetchError
 
 HEADER_LIMIT = 65536
+MAX_INTERIM_RESPONSES = 8
 TOKEN = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 SINGLE_HEADERS = frozenset(
     {"location", "transfer-encoding", "content-length", "content-encoding", "etag", "last-modified"}
 )
+_HTTP_DATE = re.compile(
+    r"(?:[A-Za-z]{3}, [0-9]{2} [A-Za-z]{3} [0-9]{4} (?:[0-9]{2}:){2}[0-9]{2} GMT"
+    r"|[A-Za-z]{6,9}, [0-9]{2}-[A-Za-z]{3}-(?P<short_year>[0-9]{2}) (?:[0-9]{2}:){2}[0-9]{2} GMT"
+    r"|[A-Za-z]{3} [A-Za-z]{3} (?: [0-9]|[0-9]{2}) (?:[0-9]{2}:){2}[0-9]{2} [0-9]{4})"
+)
+
+
+def retry_after_seconds(value: str, wall: float) -> float | None:
+    """Return an HTTP delay, distinguishing absent or invalid values from long waits."""
+    if re.fullmatch(r"[0-9]+", value):
+        return float(value)
+    match = _HTTP_DATE.fullmatch(value)
+    if not match:
+        return None
+    try:
+        date = parsedate_to_datetime(value)
+        if date.tzinfo is None:
+            date = date.replace(tzinfo=UTC)
+        if match["short_year"]:
+            # HTTP's obsolete date uses a rolling 50-year rule, not email's fixed pivot.
+            now = datetime.fromtimestamp(wall, UTC)
+            limit = now.year + 50
+            year = limit - (limit - int(match["short_year"])) % 100
+            if year == limit and (date.month, date.day, date.time()) > (
+                now.month,
+                now.day,
+                now.time(),
+            ):
+                year -= 100
+            date = date.replace(year=year)
+        return max(0.0, date.timestamp() - wall)
+    except ValueError, TypeError, OverflowError, OSError:
+        return None
 
 
 class Reader:
@@ -49,21 +86,35 @@ class Reader:
         return data
 
 
-def read_status(reader: Reader) -> int:
+@dataclass
+class HeaderBudget:
+    """Charge status lines, fields and delimiters to one response-head allowance."""
+
+    remaining: int = HEADER_LIMIT
+
+    def line(self, reader: Reader) -> bytes:
+        if self.remaining < 2:
+            raise FetchError("http-header-limit")
+        line = reader.line(min(8192, self.remaining))
+        self.remaining -= len(line) + 2
+        return line
+
+
+def read_status(reader: Reader, budget: HeaderBudget | None = None) -> int:
     """Parse a single HTTP/1.0 or HTTP/1.1 status line."""
-    match = re.fullmatch(rb"HTTP/1\.[01] ([1-5][0-9][0-9])(?: [ -~]*)?", reader.line(8192))
+    line = (budget or HeaderBudget()).line(reader)
+    match = re.fullmatch(rb"HTTP/1\.[01] ([1-5][0-9][0-9])(?: [ -~]*)?", line)
     if not match:
         raise FetchError("invalid-http-status")
     return int(match[1])
 
 
-def headers(reader: Reader) -> dict[str, str]:
+def headers(reader: Reader, budget: HeaderBudget | None = None) -> dict[str, str]:
     """Parse bounded fields and reject repeated framing or validator headers."""
-    remaining = HEADER_LIMIT
+    budget = budget or HeaderBudget()
     result: dict[str, str] = {}
     for _ in range(101):
-        line = reader.line(min(8192, remaining))
-        remaining -= len(line) + 2
+        line = budget.line(reader)
         if not line:
             return result
         key, sep, value = line.partition(b":")
@@ -78,6 +129,21 @@ def headers(reader: Reader) -> dict[str, str]:
             raise FetchError("ambiguous-http-header")
         result[name] = result[name] + ", " + text if name in result else text
     raise FetchError("http-header-limit")
+
+
+def read_final_status(reader: Reader, budget: HeaderBudget) -> int:
+    """Consume informational heads; leave the final fields unread for error attribution."""
+    for interim_count in range(MAX_INTERIM_RESPONSES + 1):
+        status = read_status(reader, budget)
+        if status >= 200:
+            return status
+        if status == 101:
+            raise FetchError("unsupported-http-upgrade")
+        if interim_count == MAX_INTERIM_RESPONSES:
+            raise FetchError("http-interim-response-limit")
+        if {"content-length", "transfer-encoding"} & headers(reader, budget).keys():
+            raise FetchError("invalid-interim-http-framing")
+    raise AssertionError("unreachable")
 
 
 class _Body:

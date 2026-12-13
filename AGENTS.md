@@ -81,6 +81,13 @@ unexpected 304 is incomplete, never a match. Check early download
 deadlines separately from revision confirmation and the outer deadline.
 For any 5xx issue mutation inspect read-back before taking further action.
 
+See [ADR 0017](docs/adr/0017-final-evidence-and-http.md) for late
+downloads, registry conflicts and HTTP delays. Check equal-range
+timestamps before comparing URLs; absence and ambiguity differ.
+Check the exact legacy `Geofeed ` marker. Diagnose the final HTTP
+response, not interim headers. Do not bypass a target's retry delay
+or spend the final revision reserve fetching bytes.
+
 For input or resource errors, see [ADR 0013](docs/adr/0013-error-boundaries.md).
 Check file type before content. For discovery, count distinct candidate and
 delegation prefixes before diagnosing the scope limit. A malformed redirect
@@ -116,7 +123,8 @@ Use the [local setup](README.md#local-validation) from the repository root. Use 
 
 Skip bootstrap if already provisioned. Comparison uses the working candidate and a full local commit ID or `--base PATH`. A missing, obsolete or invalid baseline is advisory: inspect the Git diff manually. A bad candidate or policy still fails. See [ADR 0007](docs/adr/0007-independent-comparison.md).
 
-Only with approval for external checks:
+Only with approval for read-only external checks. These commands do
+not authorise issue writes:
 
 ```bash
 ./geofeed audit --asn 149794
@@ -126,7 +134,7 @@ Only with approval for external checks:
 
 Publication requires both local CSV and policy bytes to match the same accepted main commit, even with override paths. See [ADR 0016](docs/adr/0016-publication-integrity.md). Local verification stays anonymous. Only the trusted main `ci-live` step receives `GH_REF_TOKEN`; never pass it to PRs, child commands, Git or feed fetches. Only the separate publisher receives `GH_ISSUE_TOKEN` and runs `./geofeed reconcile-issue --apply`. Never fall back to anonymous CI publication.
 
-For structured reports, exit codes are 0 for pass/warning, 1 for failure, 2 for incomplete and 3 for superseded. Inspect stages and findings too. Both evaluated commands produce one JSON line on stdout; diagnostics belong on stderr. Argument and runtime errors can occur before a report exists. Never reuse a previous report or redirect output over input files. Migrate or roll back producer, workflow adapter and publisher together.
+For structured reports, exit codes are 0 for pass/warning, 1 for failure, 2 for incomplete and 3 for superseded. Inspect stages and findings too. `audit` and `verify-publication` each produce one JSON line on stdout; diagnostics belong on stderr. Argument and runtime errors can occur before a report exists. Never reuse a previous report or redirect output over input files. Migrate or roll back producer, workflow adapter and publisher together.
 
 Unavailable accepted Git data and unreadable policy are incomplete. A proven byte mismatch or malformed policy is a failure. Neither condition changes advisory comparison behaviour. See [ADR 0008](docs/adr/0008-live-reports.md) for evidence and issue-closure rules.
 

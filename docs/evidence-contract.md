@@ -52,6 +52,10 @@ for interruption, blocked dependencies and stale revisions.
 See [ADR 0016](adr/0016-publication-integrity.md) for the rediscovery
 reserve and full-body rule. A 304 cannot stand in for bytes. A failed
 download cannot complete a comparison using an earlier response.
+The [final confirmation reserve](adr/0017-final-evidence-and-http.md)
+limits downloads, not revision checks. Interim HTTP responses are not
+evaluations. Unresolved equal-range reference conflicts are incomplete
+authority evidence, not proof that a feed is absent.
 
 Discovery requires `0 <= managed_urls <= selected_urls <= 4096`. Audit
 uses `selected_urls`; publication uses `managed_urls`. Changing the

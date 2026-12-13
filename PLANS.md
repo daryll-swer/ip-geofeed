@@ -2,6 +2,43 @@
 
 Read [AGENTS.md](AGENTS.md), [architecture](ARCHITECTURE.md) and the applicable ADR before editing. Recheck the actual checkout, protection and current workflow results; recorded observations are not live health.
 
+## Final evidence and HTTP
+
+Branch: `codex/final-evidence-and-http`. Base: `03fa848`, 411 test IDs.
+[ADR 0017](docs/adr/0017-final-evidence-and-http.md) records the fixes.
+All five primary regression tests failed with the previous implementations
+substituted in memory and passed with the corrections.
+
+- [Registry](tests/unit/test_audit.py): an older WHOIS URL survived a
+  newer absence; the legacy remarks marker ignored case. All 972
+  synthetic registration combinations now agree with the selection rules.
+- [Transport](tests/unit/test_transport.py): interim status hid the
+  final response; retries disregarded server delays. Checked 600 interim
+  sequences, 92 response boundaries, 126 framing limits, 360 delay cases
+  and 1,170 date boundaries. A rotating redirect cannot bypass the wait.
+- [Publication](tests/unit/test_publication.py): a late download could
+  exhaust final confirmation. Review also reproduced a slow regular
+  lookup doing the same. Rechecked 256 full-window and 864 variable-window
+  timing cases, plus 288 pre-refresh cases. A missing body is not a
+  mismatch. Test [diagnostic timeouts](tests/unit/test_reports.py)
+  separately from lost currency.
+
+Local gates and independent reviews complete. All 411 baseline IDs
+retained, 426 tests passed. Statement coverage 89.7%; branch arms
+63.0% (informational). Validation, comparison, Ruff, strict mypy on
+84 files, actionlint and limited pattern scan passed. Advisory
+expression diagnostics: 23/9/952 in source/tooling/tests respectively.
+These are not a count of defects.
+
+At commit time hosted checks are pending. See the
+[release PR](https://github.com/daryll-swer/ip-geofeed/pulls?q=is%3Apr+head%3Acodex%2Ffinal-evidence-and-http)
+for the reviewed SHA, deployment and remaining work. Next: check
+the PR tree, required validation, read-only audit and skipped
+writer. Merge only with authorisation and green checks. Confirm the
+accepted tree, both main workflows and reports, both public endpoints
+and issue state. Stop on discrepancies; record hosted results on the PR.
+Keep the geofeed, policy, dependencies and workflows unchanged.
+
 ## Publication integrity
 
 Release branch: `codex/publication-integrity`, based on `e975cdf`, 403 test IDs.
@@ -25,12 +62,10 @@ credential in scope; HTTP 520 failed to trigger ambiguous write read-back.
    tooling and tests. Independent architecture, correctness, security
    and documentation reviews completed. Existing protections for 408
    and 425 writes remain covered, independently of read retries.
-4. At commit time hosted verification is pending. Check the
-   [release PR](https://github.com/daryll-swer/ip-geofeed/pulls?q=is%3Apr+head%3Acodex%2Fpublication-integrity)
-   for subsequent results. Confirm the tested tree and both workflows,
-   published bytes and issue state on main. Use the post-merge review
-   there to identify any outstanding work. No data changes, live issue
-   experiments or protection bypass.
+4. [PR #21 production verification](https://github.com/daryll-swer/ip-geofeed/pull/21#issuecomment-7673248085)
+   confirmed the reviewed tree, both workflows, both endpoints,
+   both current reports and unchanged issue state. The review identified
+   the four follow-up cases above.
 
 ## Authority scope and recovery (merged)
 
@@ -82,7 +117,7 @@ Baseline: `f1e6417`, 334 test IDs. Four protected PRs, in sequence:
 ### Recovery
 
 The fourth PR merged at `ad80352`. For the next release use the
-[current task](#publication-integrity) and [offline gates](AGENTS.md#validation-entry-points).
+[current task](#final-evidence-and-http) and [offline gates](AGENTS.md#validation-entry-points).
 Check the exact tested tree, required `validate`, read-only audit and
 skipped PR writer. Check both main workflows, current v3 report bindings,
 public bytes and issue reconciliation before declaring success.
