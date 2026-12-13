@@ -1,4 +1,4 @@
-"""Validate the workflow report handoff before rendering public issue text."""
+"""Verify the untrusted workflow report before rendering public issue text."""
 
 import json
 from typing import cast
@@ -7,43 +7,84 @@ from ip_geofeed.domain.common import no_duplicate_keys, timestamp
 from ip_geofeed.domain.networks import network, public_ip
 from ip_geofeed.domain.reports import (
     CODE,
+    EMPTY_BGP,
+    FINDING_LIMIT,
+    MAX_CANDIDATES,
     MAX_FINDINGS,
     MAX_REPORT_CHARS,
+    MAX_SELECTIONS,
+    NO_MANAGED,
+    OWNED_UNDISCOVERABLE,
     RPKI_EVIDENCE_MISSING,
     SEVERITY,
     SHA,
+    SIZE_LIMIT,
     STAGES,
+    DiscoveryCounts,
+    Execution,
     Finding,
     ReportMode,
     ReportOutcome,
     ReportSeverity,
     ReportStage,
-    StageStatus,
-    stage_outcome,
+    StageReason,
+    StageState,
+    Work,
 )
 from ip_geofeed.github.client import object_fields
 
-_REPORT_FIELDS = {"version", "mode", "revision", "outcome", "stages", "findings", "observations"}
+_REPORT_FIELDS = {
+    "version",
+    "mode",
+    "revision",
+    "outcome",
+    "stages",
+    "findings",
+    "observations",
+    "discovery",
+}
 _OBSERVATION_FIELDS = {"scope", "timestamp", "collectors", "matching_paths", "prefixes"}
-_EMPTY_BGP = "no-observed-origin-routes"
 _SUPERSEDED = "main-revision-superseded"
-_OVERFLOW = "finding-limit"
-_SIZE_LIMIT = "report-size-limit"
 _AUTHORITY_INFO = {
     "geofeed-signature-not-verified",
     "plaintext-whois-url-binding",
     "lease-supported-by-apnic-irr",
 }
+_UNREADABLE = {
+    "accepted-feed-unavailable",
+    "input-size-limit",
+    "local-file-unavailable",
+    "policy-entry-limit",
+    "policy-nesting-limit",
+    "policy-unavailable",
+    "record-size-limit",
+    "row-count-limit",
+}
+_SKIPS = {
+    StageReason.INVALID_INPUT,
+    StageReason.UNREADABLE_INPUT,
+    StageReason.NO_OBSERVED_ROUTES,
+    StageReason.BGP_UNAVAILABLE,
+    StageReason.NO_SELECTED_URLS,
+    StageReason.AUTHORITY_BLOCKED,
+    StageReason.NO_MANAGED_URLS,
+    StageReason.STALE_REVISION,
+}
+_EMPTY_SCOPES = {
+    StageReason.NO_OBSERVED_ROUTES,
+    StageReason.NO_SELECTED_URLS,
+    StageReason.NO_MANAGED_URLS,
+}
 
 
 def _report_envelope(raw: str, mode: ReportMode, revision: str) -> dict[str, object]:
-    if not 0 < len(raw) <= MAX_REPORT_CHARS or not SHA.fullmatch(revision):
+    if not 0 < len(raw) <= MAX_REPORT_CHARS or not raw.isascii() or not SHA.fullmatch(revision):
         raise ValueError
     report = object_fields(json.loads(raw, object_pairs_hook=no_duplicate_keys))
     if (
         set(report) != _REPORT_FIELDS
         or type(report["version"]) is not int
-        or report["version"] != 1
+        or report["version"] != 2
         or report["mode"] != mode
         or report["revision"] != revision
     ):
@@ -51,38 +92,75 @@ def _report_envelope(raw: str, mode: ReportMode, revision: str) -> dict[str, obj
     return report
 
 
-def _report_stages(value: object, mode: ReportMode) -> dict[ReportStage, StageStatus]:
+def _count(value: object) -> int:
+    if type(value) is not int or value < 0:
+        raise ValueError
+    return value
+
+
+def _execution(value: object, stage: ReportStage) -> Execution:
+    fields = object_fields(value)
+    if set(fields) != {"state", "reason", "work"}:
+        raise ValueError
+    state_value, reason_value = fields["state"], fields["reason"]
+    if not isinstance(state_value, str) or (
+        reason_value is not None and not isinstance(reason_value, str)
+    ):
+        raise ValueError
+    state = StageState(state_value)
+    reason = StageReason(reason_value) if reason_value is not None else None
+    counts = object_fields(fields["work"])
+    if set(counts) != {"expected", "attempted", "evaluated"}:
+        raise ValueError
+    expected = _count(counts["expected"]) if counts["expected"] is not None else None
+    attempted = _count(counts["attempted"])
+    evaluated = _count(counts["evaluated"])
+    work = Work(expected, attempted, evaluated)
+    if not evaluated <= attempted <= (expected if expected is not None else 0):
+        raise ValueError
+    if expected is not None and (
+        (stage == "authority" and expected > MAX_CANDIDATES and attempted != 0)
+        or (stage in {"feeds", "publication"} and expected > MAX_SELECTIONS)
+    ):
+        raise ValueError
+    if state == StageState.SKIPPED:
+        valid = reason in _SKIPS and work == Work(0 if reason in _EMPTY_SCOPES else None, 0, 0)
+    elif state == StageState.COMPLETE:
+        valid = reason is None and expected is not None and expected == evaluated > 0
+    elif state == StageState.SUPERSEDED:
+        valid = reason == StageReason.STALE_REVISION and (
+            (stage == "currency" and work == Work(1, 1, 1))
+            or (stage == "publication" and expected is not None and expected > 0)
+        )
+    else:
+        valid = (
+            (reason == StageReason.WORK_UNKNOWN and expected is None)
+            or (
+                reason == StageReason.WORK_INCOMPLETE
+                and expected is not None
+                and evaluated < expected
+            )
+            or (reason == StageReason.WORK_UNFINISHED and expected == evaluated and evaluated > 0)
+            or reason == StageReason.WORK_ID_UNKNOWN
+            or (
+                reason == StageReason.WORK_SCOPE_MISMATCH
+                and (attempted == 0 or stage == "authority")
+            )
+        )
+    if not valid or (
+        stage in {"input", "bgp", "currency"}
+        and state != StageState.SKIPPED
+        and expected not in {None, 1}
+    ):
+        raise ValueError
+    return Execution(state, reason, work)
+
+
+def _report_stages(value: object, mode: ReportMode) -> dict[ReportStage, Execution]:
     fields = object_fields(value)
     if set(fields) != set(STAGES[mode]):
         raise ValueError
-    stages: dict[ReportStage, StageStatus] = {}
-    for stage in STAGES[mode]:
-        status = fields[stage]
-        if not isinstance(status, str) or status not in SEVERITY or status == "info":
-            raise ValueError
-        stages[stage] = status
-    return stages
-
-
-def _check_stage_order(
-    mode: ReportMode, stages: dict[ReportStage, StageStatus], truncated: set[ReportStage]
-) -> None:
-    input_completed = stages["input"] in {"pass", "warning"} or "input" in truncated
-    if not input_completed:
-        if any(status != "unevaluated" for stage, status in stages.items() if stage != "input"):
-            raise ValueError
-        return
-    if mode == "publication":
-        currency, authority = stages["currency"], stages["authority"]
-        if currency in {"warning", "failure"} or (
-            currency == "unevaluated" and authority not in {"unevaluated", "incomplete"}
-        ):
-            raise ValueError
-        if stages["publication"] in {"pass", "warning", "failure"} and (
-            currency != "pass"
-            or (authority not in {"pass", "warning"} and "authority" not in truncated)
-        ):
-            raise ValueError
+    return {stage: _execution(fields[stage], stage) for stage in STAGES[mode]}
 
 
 def _finding_prefix(text: object) -> str:
@@ -98,12 +176,7 @@ def _finding_prefix(text: object) -> str:
     return text
 
 
-def _finding_line(finding: Finding, mode: str) -> str:
-    prefix = f" (`{finding.prefix}`)" if finding.prefix is not None else ""
-    return f"- `{mode}/{finding.stage}`: `{finding.code}`{prefix} ({finding.severity})"
-
-
-def _finding(value: object, stages: dict[ReportStage, StageStatus]) -> Finding:
+def _finding(value: object, stages: dict[ReportStage, Execution]) -> Finding:
     item = object_fields(value)
     if set(item) - {"stage", "severity", "code", "prefix"}:
         raise ValueError
@@ -117,67 +190,85 @@ def _finding(value: object, stages: dict[ReportStage, StageStatus]) -> Finding:
         or not CODE.fullmatch(code)
     ):
         raise ValueError
-    checked_severity = cast("ReportSeverity", severity)
-    if checked_severity != "info" and SEVERITY[checked_severity] > SEVERITY[stages[stage]]:
-        raise ValueError
     prefix = _finding_prefix(item["prefix"]) if "prefix" in item else None
-    return Finding(stage, checked_severity, code, prefix)
+    return Finding(stage, cast("ReportSeverity", severity), code, prefix)
 
 
-def _check_reserved_finding(finding: Finding, mode: ReportMode) -> None:
-    identity = (finding.stage, finding.severity, finding.prefix)
-    if finding.severity == "info":
-        # Only these producer notes are non-actionable; an arbitrary code could hide a failure.
-        valid = finding.stage == "authority" and finding.code in _AUTHORITY_INFO
-    elif finding.code == _SUPERSEDED:
-        valid = mode == "publication" and identity == ("currency", "superseded", None)
-    elif finding.code == _EMPTY_BGP:
-        valid = mode == "audit" and identity == ("bgp", "warning", None)
-    elif finding.code == RPKI_EVIDENCE_MISSING:
-        valid = mode == "audit" and identity == ("rpki", "incomplete", None)
-    elif finding.code == _SIZE_LIMIT:
-        evaluated_stage = "bgp" if mode == "audit" else "publication"
-        valid = (
-            finding.stage in {"input", evaluated_stage}
-            and finding.severity == "incomplete"
-            and finding.prefix is None
+def _ordinary_finding(finding: Finding, execution: Execution) -> bool:
+    stage, severity = finding.stage, finding.severity
+    state, work = execution.state, execution.work
+    if severity == "incomplete":
+        return state == StageState.INCOMPLETE
+    if state not in {StageState.COMPLETE, StageState.INCOMPLETE}:
+        return False
+    scope_mismatch = execution.reason == StageReason.WORK_SCOPE_MISMATCH
+    if severity == "failure":
+        progress = work.attempted if stage == "authority" else work.evaluated
+        return stage not in {"bgp", "currency"} and (scope_mismatch or progress > 0)
+    return (
+        severity == "warning"
+        and stage not in {"rpki", "currency"}
+        and (scope_mismatch or work.attempted > 0)
+    )
+
+
+def _check_finding(finding: Finding, mode: ReportMode, execution: Execution) -> None:
+    stage, severity, code, prefix = finding.stage, finding.severity, finding.code, finding.prefix
+    identity = (stage, severity, prefix)
+    state, work = execution.state, execution.work
+    if code in _AUTHORITY_INFO or severity == "info":
+        valid = stage == "authority" and severity == "info" and code in _AUTHORITY_INFO
+        valid &= state in {StageState.COMPLETE, StageState.INCOMPLETE}
+    elif code == _SUPERSEDED:
+        valid = identity == ("currency", "superseded", None) and state == StageState.SUPERSEDED
+    elif code == EMPTY_BGP:
+        valid = identity == ("bgp", "warning", None) and _accounted(execution)
+    elif code == NO_MANAGED:
+        valid = identity == ("publication", "warning", None) and (
+            state == StageState.SKIPPED and execution.reason == StageReason.NO_MANAGED_URLS
         )
-    elif finding.code == _OVERFLOW:
-        valid = finding.severity == "incomplete" and finding.prefix is None
+    elif code == RPKI_EVIDENCE_MISSING:
+        valid = (
+            identity == ("rpki", "incomplete", None)
+            and state == StageState.INCOMPLETE
+            and work.expected is not None
+            and work.expected > 0
+            and work.attempted == 0
+        )
+    elif code == SIZE_LIMIT:
+        evaluated_stage = "bgp" if mode == "audit" else "publication"
+        valid = stage in {"input", evaluated_stage} and severity == "incomplete" and prefix is None
+    elif code == FINDING_LIMIT:
+        valid = severity == "incomplete" and prefix is None
     else:
-        valid = finding.severity != "superseded"
+        valid = _ordinary_finding(finding, execution)
     if not valid:
         raise ValueError
 
 
 def _report_findings(
-    value: object, mode: ReportMode, stages: dict[ReportStage, StageStatus]
-) -> list[Finding]:
+    value: object, mode: ReportMode, stages: dict[ReportStage, Execution]
+) -> dict[ReportStage, list[Finding]]:
     if not isinstance(value, list) or len(value) > MAX_FINDINGS:
         raise ValueError
-    findings = [_finding(item, stages) for item in value]
-    for finding in findings:
-        _check_reserved_finding(finding, mode)
-    rpki_findings = [finding for finding in findings if finding.stage == "rpki"]
-    if len(rpki_findings) > 1 and any(
-        finding.code == RPKI_EVIDENCE_MISSING for finding in rpki_findings
-    ):
+    findings: dict[ReportStage, list[Finding]] = {stage: [] for stage in stages}
+    seen: set[Finding] = set()
+    for item in value:
+        finding = _finding(item, stages)
+        if finding not in seen:
+            _check_finding(finding, mode, stages[finding.stage])
+            seen.add(finding)
+            findings[finding.stage].append(finding)
+    rpki = {finding.code for finding in findings.get("rpki", [])}
+    if RPKI_EVIDENCE_MISSING in rpki and rpki - {RPKI_EVIDENCE_MISSING, FINDING_LIMIT}:
         raise ValueError
-    witnessed = {(finding.stage, finding.severity) for finding in findings}
-    for stage, status in stages.items():
-        # Each affected stage has its own overflow marker if its details were dropped.
-        if status not in {"pass", "unevaluated"} and (stage, status) not in witnessed:
-            raise ValueError
     return findings
 
 
-def _count(value: object) -> int:
-    if type(value) is not int or value < 0:
-        raise ValueError
-    return value
-
-
-def _observation_prefixes(observations: dict[str, object]) -> int:
+def _observation_prefixes(value: object) -> int | None:
+    observations = object_fields(value)
+    if not observations:
+        return None
     if set(observations) != _OBSERVATION_FIELDS or observations["scope"] != "ripe-ris-bgp-state":
         raise ValueError
     when = observations["timestamp"]
@@ -192,69 +283,260 @@ def _observation_prefixes(observations: dict[str, object]) -> int:
     return prefixes
 
 
-def _check_observations(
-    value: object, mode: ReportMode, stages: dict[ReportStage, StageStatus], findings: list[Finding]
+def _discovery_counts(value: object, authority: Execution) -> DiscoveryCounts | None:
+    if value is None:
+        if authority.state == StageState.COMPLETE:
+            raise ValueError
+        return None
+    fields = object_fields(value)
+    if set(fields) != {"selected_urls", "managed_urls"}:
+        raise ValueError
+    selected, managed = _count(fields["selected_urls"]), _count(fields["managed_urls"])
+    if not managed <= selected <= MAX_SELECTIONS or not (
+        _accounted(authority)
+        or (
+            authority.state == StageState.INCOMPLETE
+            and authority.work.evaluated
+            and (selected or authority.reason == StageReason.WORK_SCOPE_MISMATCH)
+        )
+    ):
+        raise ValueError
+    return DiscoveryCounts(selected, managed)
+
+
+def _skip(execution: Execution, reason: StageReason) -> bool:
+    return execution.state == StageState.SKIPPED and execution.reason == reason
+
+
+def _unstarted(execution: Execution) -> bool:
+    return execution.state == StageState.INCOMPLETE and execution.work == Work(None, 0, 0)
+
+
+def _accounted(execution: Execution) -> bool:
+    return execution.state == StageState.COMPLETE or execution.reason == StageReason.WORK_UNFINISHED
+
+
+def _check_route_work(
+    bgp: Execution,
+    rpki: Execution,
+    findings: list[Finding],
+    prefixes: int | None,
+    size_fallback: bool,
 ) -> None:
-    observations = object_fields(value)
-    size_fallback = any(finding.code == _SIZE_LIMIT for finding in findings)
-    if mode == "publication" or size_fallback:
-        if observations:
-            raise ValueError
-        # Size fallback explicitly removes metadata, even after successful routing checks.
-        return
-    bgp, rpki = stages["bgp"], stages["rpki"]
-    empty_warning = any(finding.code == _EMPTY_BGP for finding in findings)
-    bgp_truncated = any(
-        finding.code == _OVERFLOW and finding.stage == "bgp" for finding in findings
+    empty = any(finding.code == EMPTY_BGP for finding in findings)
+    truncated = any(finding.code == FINDING_LIMIT for finding in findings)
+    interrupted = (
+        bgp.reason == StageReason.WORK_UNFINISHED and not size_fallback and prefixes is None
     )
-    if not observations:
-        if empty_warning or bgp not in {"incomplete", "unevaluated"} or rpki != "unevaluated":
+    if interrupted:
+        if empty or not _unstarted(rpki):
             raise ValueError
-        return
-    prefixes = _observation_prefixes(observations)
-    # A bounded report may omit the original warning, but can never use truncation as recovery.
-    if prefixes:
-        if (
-            rpki == "unevaluated"
-            or empty_warning
-            or (bgp not in {"pass", "warning"} and not bgp_truncated)
-            or any(
-                finding.stage == "rpki" and finding.severity == "warning" for finding in findings
-            )
+    elif _accounted(bgp):
+        if prefixes is None and not size_fallback:
+            raise ValueError
+        if prefixes == 0 or (
+            size_fallback and prefixes is None and _skip(rpki, StageReason.NO_OBSERVED_ROUTES)
+        ):
+            if not (
+                ((empty or truncated) and _skip(rpki, StageReason.NO_OBSERVED_ROUTES))
+                or (rpki.reason == StageReason.WORK_SCOPE_MISMATCH and _unstarted(rpki))
+            ):
+                raise ValueError
+        elif (
+            empty
+            or rpki.state == StageState.SKIPPED
+            or rpki.work.expected in {None, 0}
+            or (prefixes is not None and rpki.work.expected != prefixes)
         ):
             raise ValueError
     elif (
-        rpki != "unevaluated"
-        or (bgp != "warning" and not bgp_truncated)
-        or not (empty_warning or bgp_truncated)
+        prefixes is not None
+        or empty
+        or not (
+            _unstarted(rpki)
+            or (
+                _skip(rpki, StageReason.BGP_UNAVAILABLE)
+                and bgp.state == StageState.INCOMPLETE
+                and bgp.work.attempted == 1
+                and any(finding.severity == "incomplete" for finding in findings)
+            )
+        )
     ):
+        raise ValueError
+
+
+def _check_audit(
+    stages: dict[ReportStage, Execution],
+    findings: dict[ReportStage, list[Finding]],
+    prefixes: int | None,
+    counts: DiscoveryCounts | None,
+    size_fallback: bool,
+) -> None:
+    bgp, rpki, authority, feeds = (stages[key] for key in ("bgp", "rpki", "authority", "feeds"))
+    _check_route_work(bgp, rpki, findings["bgp"], prefixes, size_fallback)
+    if counts is None:
+        valid = _unstarted(feeds) or (
+            authority.state == StageState.INCOMPLETE and _skip(feeds, StageReason.AUTHORITY_BLOCKED)
+        )
+    elif counts.selected_urls == 0:
+        valid = _skip(feeds, StageReason.NO_SELECTED_URLS) or (
+            feeds.reason == StageReason.WORK_SCOPE_MISMATCH and _unstarted(feeds)
+        )
+    else:
+        valid = (
+            feeds.state in {StageState.COMPLETE, StageState.INCOMPLETE}
+            and feeds.work.expected == counts.selected_urls
+        )
+    if bgp.state == StageState.SKIPPED or authority.state == StageState.SKIPPED or not valid:
+        raise ValueError
+
+
+def _check_publication(
+    stages: dict[ReportStage, Execution],
+    findings: dict[ReportStage, list[Finding]],
+    counts: DiscoveryCounts | None,
+) -> None:
+    currency, authority, publication = (
+        stages[key] for key in ("currency", "authority", "publication")
+    )
+    stale = any(finding.code == _SUPERSEDED for finding in findings["currency"])
+    if currency.state == StageState.SUPERSEDED:
+        stopped = _skip(publication, StageReason.STALE_REVISION) or (
+            publication.state == StageState.SUPERSEDED
+            and counts is not None
+            and _accounted(authority)
+            and publication.work.expected == counts.managed_urls
+        )
+        if (
+            not stale
+            or not stopped
+            or (
+                authority.state == StageState.SKIPPED
+                and not _skip(authority, StageReason.STALE_REVISION)
+            )
+        ):
+            raise ValueError
+        return
+    if currency.state == StageState.SKIPPED or authority.state == StageState.SKIPPED:
+        raise ValueError
+    if currency.work.expected is None and (
+        authority.work.expected is not None or counts is not None or publication.work.attempted
+    ):
+        raise ValueError
+    blocked = (
+        not _accounted(authority)
+        or counts is None
+        or any(finding.severity == "failure" for finding in findings["authority"])
+    )
+    if blocked:
+        valid = _unstarted(publication) or _skip(publication, StageReason.AUTHORITY_BLOCKED)
+    elif counts is None:
+        valid = False
+    elif counts.managed_urls == 0:
+        valid = (
+            _accounted(currency)
+            and _skip(publication, StageReason.NO_MANAGED_URLS)
+            and any(
+                finding.code in {NO_MANAGED, FINDING_LIMIT} for finding in findings["publication"]
+            )
+        ) or (
+            _unstarted(publication)
+            and (
+                currency.state == StageState.INCOMPLETE
+                or publication.reason == StageReason.WORK_SCOPE_MISMATCH
+            )
+        )
+    else:
+        valid = (
+            publication.state in {StageState.COMPLETE, StageState.INCOMPLETE}
+            and publication.work.expected == counts.managed_urls
+            and (_accounted(currency) or publication.work.evaluated == 0)
+        )
+    if not valid:
+        raise ValueError
+
+
+def _check_dependencies(
+    mode: ReportMode,
+    stages: dict[ReportStage, Execution],
+    findings: dict[ReportStage, list[Finding]],
+    observations: object,
+    counts: DiscoveryCounts | None,
+) -> None:
+    prefixes = _observation_prefixes(observations)
+    size_fallback = any(
+        finding.code == SIZE_LIMIT for rows in findings.values() for finding in rows
+    )
+    if prefixes is not None and (mode != "audit" or size_fallback):
+        raise ValueError
+    candidate = stages["input"]
+    input_findings = findings["input"]
+    downstream = [execution for stage, execution in stages.items() if stage != "input"]
+    if candidate.state == StageState.SKIPPED:
+        raise ValueError
+    if any(finding.severity == "failure" for finding in input_findings):
+        allowed = _accounted(candidate) and all(
+            _skip(stage, StageReason.INVALID_INPUT) for stage in downstream
+        )
+    elif not _accounted(candidate):
+        unreadable = any(
+            finding.severity == "incomplete" and finding.code in _UNREADABLE
+            for finding in input_findings
+        )
+        allowed = (
+            unreadable and all(_skip(stage, StageReason.UNREADABLE_INPUT) for stage in downstream)
+        ) or all(_unstarted(stage) for stage in downstream)
+    else:
+        if (
+            counts is not None
+            and counts.selected_urls == 0
+            and stages["authority"].reason != StageReason.WORK_SCOPE_MISMATCH
+            and not any(
+                finding.severity == "failure"
+                or (finding.severity == "warning" and finding.code == OWNED_UNDISCOVERABLE)
+                or finding.code == FINDING_LIMIT
+                for finding in findings["authority"]
+            )
+        ):
+            raise ValueError
+        if mode == "audit":
+            _check_audit(stages, findings, prefixes, counts, size_fallback)
+        else:
+            _check_publication(stages, findings, counts)
+        return
+    if not allowed or prefixes is not None or counts is not None:
         raise ValueError
 
 
 def _parse_report(
     raw: str, mode: str, revision: str
-) -> tuple[ReportOutcome, dict[ReportStage, StageStatus], list[Finding]]:
+) -> tuple[ReportOutcome, dict[ReportStage, Execution], list[Finding]]:
     try:
         if mode not in STAGES:
             raise ValueError
         report = _report_envelope(raw, mode, revision)
         stages = _report_stages(report["stages"], mode)
-        outcome = stage_outcome(stages)
+        findings = _report_findings(report["findings"], mode, stages)
+        counts = _discovery_counts(report["discovery"], stages["authority"])
+        _check_dependencies(mode, stages, findings, report["observations"], counts)
+        rows = [finding for members in findings.values() for finding in members]
+        outcomes: list[ReportOutcome] = ["pass"]
+        for execution in stages.values():
+            if execution.state == StageState.INCOMPLETE:
+                outcomes.append("incomplete")
+            elif execution.state == StageState.SUPERSEDED:
+                outcomes.append("superseded")
+        outcomes.extend(finding.severity for finding in rows if finding.severity != "info")
+        outcome = max(outcomes, key=SEVERITY.__getitem__)
         if report["outcome"] != outcome:
             raise ValueError
-        findings = _report_findings(report["findings"], mode, stages)
-        truncated = {
-            finding.stage for finding in findings if finding.code in {_OVERFLOW, _SIZE_LIMIT}
-        }
-        _check_stage_order(mode, stages, truncated)
-        _check_observations(report["observations"], mode, stages, findings)
     except KeyError, ValueError, OverflowError, RecursionError:
         raise ValueError("missing or invalid report") from None
-    return outcome, stages, findings
+    return outcome, stages, rows
 
 
 def validate_report(raw: str, mode: str, revision: str) -> ReportOutcome:
-    """Return the verified report outcome, or raise ValueError for invalid evidence."""
+    """Return the independently verified outcome or reject inconsistent evidence."""
     outcome, _, _ = _parse_report(raw, mode, revision)
     return outcome
 
@@ -269,8 +551,29 @@ def issue_lines(raw: str, mode: str, revision: str) -> tuple[bool, list[str]]:
         return False, [f"- `{mode}`: **incomplete** (missing or invalid report)"]
     if outcome == "superseded":
         return False, []
-    lines = [
-        f"- `{mode}/{stage}`: **{status}**" for stage, status in stages.items() if status != "pass"
-    ]
-    lines.extend(_finding_line(finding, mode) for finding in findings if finding.severity != "info")
-    return outcome == "pass", sorted(set(lines))
+    return outcome == "pass", _render_lines(mode, outcome, stages, findings)
+
+
+def _render_lines(
+    mode: str, outcome: ReportOutcome, stages: dict[ReportStage, Execution], findings: list[Finding]
+) -> list[str]:
+    lines = []
+    statuses: dict[ReportStage, ReportOutcome] = {}
+    for stage, execution in stages.items():
+        statuses[stage] = "incomplete" if execution.state == StageState.INCOMPLETE else "pass"
+        if outcome != "pass" and execution.state == StageState.SKIPPED:
+            lines.append(f"- `{mode}/{stage}`: **skipped** (`{execution.reason}`)")
+    for finding in findings:
+        if finding.severity != "info":
+            if SEVERITY[finding.severity] > SEVERITY[statuses[finding.stage]]:
+                statuses[finding.stage] = finding.severity
+            prefix = f" (`{finding.prefix}`)" if finding.prefix is not None else ""
+            lines.append(
+                f"- `{mode}/{finding.stage}`: `{finding.code}`{prefix} ({finding.severity})"
+            )
+    lines.extend(
+        f"- `{mode}/{stage}`: **{status}**"
+        for stage, status in statuses.items()
+        if status != "pass"
+    )
+    return sorted(set(lines))

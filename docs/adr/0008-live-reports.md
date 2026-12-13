@@ -5,6 +5,9 @@ Date: 2026-12-13
 Status: Accepted. Extends [ADR 0002](0002-independent-validation-and-publication.md)
 and [ADR 0003](0003-issue-reconciliation.md). Replaces report-file delivery,
 not the version 1 report format or the [comparison policy](0007-independent-comparison.md).
+[ADR 0009](0009-execution-evidence.md) supersedes the v1 stage model,
+missing-work markers and recovery validation below. The stdout handoff,
+budgets, limits, exit codes and prohibition on stale recovery still apply.
 
 ## Decision
 

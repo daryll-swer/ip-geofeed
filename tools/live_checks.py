@@ -28,7 +28,7 @@ def _report(raw: bytes, mode: Mode, revision: str, status: int) -> str:
     if not 1 < len(raw) <= MAX_REPORT_CHARS + 1 or not raw.endswith(b"\n"):
         raise ValueError
     line = raw[:-1].decode("ascii")
-    # The v1 producer emits compact JSON with no spaces in its field values.
+    # The producer emits compact JSON with no spaces in its field values.
     if not line.isprintable() or " " in line:
         raise ValueError
     if EXIT[validate_report(line, mode, revision)] != status:

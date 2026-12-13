@@ -16,7 +16,7 @@ from ip_geofeed.github.reporting import issue_lines
 from ip_geofeed.networking.deadlines import FetchError
 from ip_geofeed.networking.transport import Response
 from ip_geofeed.operations.audit import audit
-from tests.support import Timer, response
+from tests.support import Timer, complete_work, response
 
 ASN = 149794
 REVISION = "a" * 40
@@ -75,7 +75,7 @@ def audit_route(timer: Timer, route: Network, validation_reply: Response) -> Rep
     registration = Registration(Span.of(route), "ORG-OWNER", (URL,))
     evidence.ranges.return_value = ([registration], registration)
     report = Report("audit", REVISION)
-    report.done("input")
+    complete_work(report, "input")
     audit(
         Feed({route: ("", "", "", "")}, ()),
         Policy((), frozenset()),
@@ -184,7 +184,8 @@ class RoutingCorroborationTests(unittest.TestCase):
                     vrps = (foreign, too_long) if label == "invalid_asn" else (too_long, foreign)
                     report = audit_route(self.timer, route, validation(route, label, *vrps))
                     self.assertEqual(report.outcome, "failure")
-                    self.assertEqual(report.stages["rpki"], "failure")
+                    self.assertEqual(report.stages["rpki"].state, "complete")
+                    self.assertEqual(report.stages["rpki"].work.evaluated, 1)
                     self.assertEqual(
                         [
                             (row["code"], row["prefix"])
@@ -208,7 +209,7 @@ class RoutingCorroborationTests(unittest.TestCase):
             supporting_route(V4, Span.of(V4), (V4,), self.evidence, self.timer.deadline)
         self.assertNotIn(V4, self.evidence.rpki_cache)
         report = audit_route(self.timer, V4, bad)
-        self.assertEqual(report.stages["rpki"], "incomplete")
+        self.assertEqual(report.stages["rpki"].state, "incomplete")
         self.assertIn(
             {
                 "stage": "rpki",

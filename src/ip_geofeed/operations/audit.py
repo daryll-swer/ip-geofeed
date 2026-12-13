@@ -6,7 +6,7 @@ from ip_geofeed.authority.routing import RpkiState
 from ip_geofeed.domain.common import InputError
 from ip_geofeed.domain.networks import Network, Span
 from ip_geofeed.domain.policy import Policy
-from ip_geofeed.domain.reports import Report
+from ip_geofeed.domain.reports import Report, StageReason, StageState
 from ip_geofeed.geofeed.parser import Feed, parse_feed
 from ip_geofeed.networking.deadlines import Deadline, FetchError
 from ip_geofeed.networking.transport import Transport
@@ -56,47 +56,74 @@ def audit_feeds(
 ) -> None:
     """Validate selected remote feeds independently of proposed rows."""
     if not discovery.selected:
+        reason = (
+            StageReason.NO_SELECTED_URLS
+            if report.execution("authority").state == StageState.COMPLETE
+            else StageReason.AUTHORITY_BLOCKED
+        )
+        report.skip("feeds", reason)
         return
     grouped: dict[str, list[Selection]] = {}
     for choice in discovery.selected:
         grouped.setdefault(choice.url, []).append(choice)
-    for choices in grouped.values():
+    report.start("feeds", grouped)
+    for url, choices in grouped.items():
+        if deadline.clock.now() >= deadline.end:
+            break
+        report.attempt("feeds", url)
         try:
             _audit_feed(choices, transport, deadline, report)
         except InputError as exc:
             report.add("feeds", exc.severity, "fetched-" + exc.code, choices[0].prefix)
+            if exc.severity == "failure":
+                report.evaluate("feeds", url)
         except FetchError as exc:
             report.add("feeds", "incomplete", exc.code, choices[0].prefix)
             if deadline.clock.now() >= deadline.end:
                 break
-    report.done("feeds")
+        else:
+            report.evaluate("feeds", url)
+    report.finish("feeds")
 
 
 def _audit_observations(
     evidence: Evidence, deadline: Deadline, report: Report
 ) -> tuple[Network, ...] | None:
+    report.start("bgp", ("snapshot",))
+    if deadline.clock.now() >= deadline.end:
+        return None
+    report.attempt("bgp", "snapshot")
     try:
         observed = evidence.observations(deadline)
     except FetchError as exc:
         report.add("bgp", "incomplete", exc.code)
+        report.skip("rpki", StageReason.BGP_UNAVAILABLE)
         return None
+    origins = tuple(dict.fromkeys(observed.prefixes))
     report.observations = {
         "scope": "ripe-ris-bgp-state",
         "timestamp": observed.timestamp,
         "collectors": observed.collectors,
         "matching_paths": observed.matching_paths,
-        "prefixes": len(observed.prefixes),
+        "prefixes": len(origins),
     }
-    if not observed.prefixes:
+    report.evaluate("bgp", "snapshot")
+    report.finish("bgp")
+    if not origins:
         report.add("bgp", "warning", "no-observed-origin-routes")
-    report.done("bgp")
-    return observed.prefixes
+        report.skip("rpki", StageReason.NO_OBSERVED_ROUTES)
+    return origins
 
 
 def _audit_rpki(
     origins: tuple[Network, ...], evidence: Evidence, deadline: Deadline, report: Report
 ) -> None:
-    for route in origins:
+    distinct = tuple(dict.fromkeys(origins))
+    report.start("rpki", distinct)
+    for route in distinct:
+        if deadline.clock.now() >= deadline.end:
+            break
+        report.attempt("rpki", route)
         try:
             state = evidence.rpki(route, deadline)
             for code in _RPKI_FAILURE_CODES[state]:
@@ -105,7 +132,9 @@ def _audit_rpki(
             report.add("rpki", "incomplete", exc.code, route)
             if deadline.clock.now() >= deadline.end:
                 break
-    report.done("rpki")
+        else:
+            report.evaluate("rpki", route)
+    report.finish("rpki")
 
 
 def audit(

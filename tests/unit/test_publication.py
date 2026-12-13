@@ -18,6 +18,7 @@ from ip_geofeed.domain.reports import (
     Report,
     ReportSeverity,
     ReportStage,
+    Work,
 )
 from ip_geofeed.geofeed.parser import parse_feed
 from ip_geofeed.github.client import GitHubAPI
@@ -39,7 +40,15 @@ from ip_geofeed.operations.audit import audit
 from ip_geofeed.operations.publication import main as run_live_check
 from ip_geofeed.publication.verification import WINDOW, _Poll, verify_publication
 from ip_geofeed.runtime import ROOT, STRICT_FLAGS
-from tests.support import Timer, report_fixture, report_json, response
+from tests.support import (
+    Timer,
+    complete_discovery,
+    complete_work,
+    report_fixture,
+    report_json,
+    response,
+    stale_currency,
+)
 
 REVISION = "a" * 40
 URL = "https://managed.example/feed"
@@ -50,7 +59,7 @@ STALE = b"8.8.8.0/24,US,,Example,0002\r\n"
 
 
 def discover_url(url: str, report: Report) -> Discovery:
-    report.done("authority")
+    complete_discovery(report, 2, 1)
     prefix = network("8.8.8.0/24")
     span = Span.of(prefix)
     return Discovery(
@@ -65,7 +74,7 @@ class PublicationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.timer = Timer(WINDOW)
         self.report = Report("publication", REVISION)
-        self.report.done("input")
+        complete_work(self.report, "input")
         self.transport = Mock()
 
     def test_poll_wait_uses_one_clock_sample_to_decide_and_bound_sleep(self) -> None:
@@ -112,6 +121,7 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(issue_lines(self.report.serialise(), "publication", REVISION), (True, []))
         self.assertEqual(validate_report(self.report.serialise(), "publication", REVISION), "pass")
         self.assertEqual(self.transport.get.call_count, 2)
+        self.assertEqual(self.report.stages["publication"].work, Work(1, 1, 1))
         self.assertIsNone(self.transport.get.call_args_list[0].kwargs["cached"])
         self.assertEqual(
             self.transport.get.call_args_list[1].kwargs["cached"].headers["etag"], '"old"'
@@ -124,7 +134,17 @@ class PublicationTests(unittest.TestCase):
 
         def discover(_deadline: Deadline, report: Report) -> Discovery:
             discovery_times.append(self.timer.tick)
-            return discover_url(URL if len(discovery_times) == 1 else NEW_URL, report)
+            if len(discovery_times) != 1:
+                return discover_url(NEW_URL, report)
+            complete_discovery(report, 2, 2)
+            prefix = network("8.8.8.0/24")
+            span = Span.of(prefix)
+            return Discovery(
+                (
+                    Selection(prefix, span, span, URL, False),
+                    Selection(prefix, span, span, URL + "/extra", False),
+                )
+            )
 
         def fetch(url: str, _deadline: Deadline, *, cached: Response | None) -> Response:
             return Response(
@@ -144,8 +164,13 @@ class PublicationTests(unittest.TestCase):
         self.assertGreaterEqual(self.timer.tick, WINDOW - 60)
         self.assertLess(self.timer.tick, WINDOW)
         self.assertTrue(
-            all(call.args[0] in {URL, NEW_URL} for call in self.transport.get.call_args_list)
+            all(
+                call.args[0] in {URL, URL + "/extra", NEW_URL}
+                for call in self.transport.get.call_args_list
+            )
         )
+        self.assertIn(URL + "/extra", {call.args[0] for call in self.transport.get.call_args_list})
+        self.assertEqual(self.report.stages["publication"].work, Work(1, 1, 1))
         first_new = next(
             call for call in self.transport.get.call_args_list if call.args[0] == NEW_URL
         )
@@ -164,6 +189,7 @@ class PublicationTests(unittest.TestCase):
         self.transport.get.assert_not_called()
         self.timer = Timer(WINDOW)
         self.report = Report("publication", REVISION)
+        complete_work(self.report, "input")
 
         def fetch(url: str, deadline: Deadline, *, cached: Response | None) -> Response:
             if self.timer.tick >= WINDOW - 600:
@@ -194,6 +220,8 @@ class PublicationTests(unittest.TestCase):
             self.report,
         )
         self.assertEqual(self.report.outcome, "superseded")
+        self.assertEqual(self.report.stages["publication"].state, "superseded")
+        self.assertEqual(self.report.stages["publication"].work, Work(1, 1, 0))
         self.assertEqual(issue_lines(self.report.serialise(), "publication", REVISION), (False, []))
         self.assertEqual(
             validate_report(self.report.serialise(), "publication", REVISION), "superseded"
@@ -220,7 +248,64 @@ class PublicationTests(unittest.TestCase):
             self.report,
         )
         self.assertEqual(self.report.outcome, "incomplete")
-        self.assertEqual(self.report.stages["publication"], "unevaluated")
+        self.assertEqual(self.report.stages["publication"].work, Work(1, 1, 0))
+        self.assertEqual(self.report.stages["currency"].work, Work(1, 1, 0))
+        self.assertEqual(
+            validate_report(self.report.serialise(), "publication", REVISION), "incomplete"
+        )
+        document = json.loads(self.report.serialise())
+        document["stages"]["currency"].update(
+            reason="work-unknown", work={"expected": None, "attempted": 0, "evaluated": 0}
+        )
+        with self.assertRaises(ValueError):
+            validate_report(json.dumps(document), "publication", REVISION)
+
+    def test_stale_final_currency_at_deadline_retains_attempted_publication(self) -> None:
+        self.transport.get.return_value = Response(200, EXPECTED, {}, URL)
+        checks = 0
+
+        def current(deadline: Deadline) -> bool:
+            nonlocal checks
+            checks += 1
+            if checks == 3:
+                self.timer.sleep(deadline.remaining())
+                return False
+            return True
+
+        verify_publication(
+            EXPECTED,
+            lambda _, report: discover_url(URL, report),
+            current,
+            self.transport,
+            self.timer.deadline,
+            self.report,
+        )
+
+        self.assertEqual(self.timer.tick, WINDOW)
+        self.assertEqual(self.report.stages["currency"].work, Work(1, 1, 1))
+        self.assertEqual(self.report.stages["publication"].work, Work(1, 1, 0))
+        self.assertEqual(
+            validate_report(self.report.serialise(), "publication", REVISION), "superseded"
+        )
+
+    def test_discovery_at_deadline_cannot_claim_no_managed_warning(self) -> None:
+        def discover(deadline: Deadline, report: Report) -> Discovery:
+            prefix = network("8.8.8.0/24")
+            span = Span.of(prefix)
+            self.timer.sleep(deadline.remaining())
+            complete_discovery(report, 1, 0)
+            return Discovery((Selection(prefix, span, span, DELEGATED_URL, True),))
+
+        verify_publication(
+            EXPECTED, discover, lambda _: True, self.transport, self.timer.deadline, self.report
+        )
+
+        self.transport.get.assert_not_called()
+        self.assertEqual(self.report.stages["publication"].state, "incomplete")
+        self.assertNotIn("no-managed-publications", {row["code"] for row in self.report.findings})
+        self.assertEqual(
+            validate_report(self.report.serialise(), "publication", REVISION), "incomplete"
+        )
 
 
 class IssuesTests(unittest.TestCase):
@@ -472,8 +557,8 @@ class IssuesTests(unittest.TestCase):
 
     def test_superseded_and_injected_report_never_publish_unsafe_text(self) -> None:
         report = Report("publication", REVISION)
-        report.done("input")
-        report.add("currency", "superseded", "main-revision-superseded")
+        complete_work(report, "input")
+        stale_currency(report)
         current = Mock(return_value=True)
         self.assertEqual(
             update(self.issues, current, self.audit, report.serialise(), REVISION),
@@ -519,9 +604,12 @@ class IssuesTests(unittest.TestCase):
             with self.subTest(severity=severity):
                 base = report_fixture("audit", REVISION)
                 base.add("authority", severity, "test-authority")
-                raw = json.dumps(
-                    dict(base.document(), stages=base.stages | {"rpki": "unevaluated"})
-                )
+                document = json.loads(base.serialise())
+                document["stages"]["rpki"]["work"]["expected"] = None
+                document["stages"]["rpki"]["work"]["attempted"] = 0
+                document["stages"]["rpki"]["work"]["evaluated"] = 0
+                document["stages"]["rpki"].update(state="incomplete", reason="work-unknown")
+                raw = json.dumps(document)
                 self.assertEqual(
                     update(self.issues, lambda: True, raw, self.publication, REVISION), "updated"
                 )
@@ -572,7 +660,11 @@ class IssuesTests(unittest.TestCase):
                     key: value for key, value in base.observations.items() if key != "collectors"
                 },
             ),
-            dict(audit_document, stages=base.stages | {"bgp": "warning"}, outcome="warning"),
+            dict(
+                audit_document,
+                stages=json.loads(base.serialise())["stages"] | {"bgp": "warning"},
+                outcome="warning",
+            ),
             dict(audit_document, findings=[{"stage": "rpki", "severity": "failure", "code": "x"}]),
             dict(
                 audit_document,
@@ -596,7 +688,7 @@ class IssuesTests(unittest.TestCase):
         self.issues.find.return_value = TrackingIssue(123, TITLE, MARKER + "\nold", "open", None)
         for collectors in (0, 2):
             report = Report("audit", REVISION)
-            report.done("input")
+            complete_work(report, "input")
             evidence = Mock()
             evidence.observations.return_value = Observation(
                 (), "2026-11-21T16:00:00+00:00", collectors, 0
@@ -616,7 +708,7 @@ class IssuesTests(unittest.TestCase):
                     report,
                 )
             evidence.rpki.assert_not_called()
-            self.assertEqual(report.stages["rpki"], "unevaluated")
+            self.assertEqual(report.stages["rpki"].reason, "no-observed-routes")
             self.issues.write.reset_mock()
             self.assertEqual(
                 update(self.issues, lambda: True, report.serialise(), self.publication, REVISION),
@@ -625,10 +717,24 @@ class IssuesTests(unittest.TestCase):
             payload = self.issues.write.call_args.args[1]
             self.assertEqual(payload["state"], "open")
             self.assertIn("no-observed-origin-routes", payload["body"])
-            self.assertIn("`audit/rpki`: **unevaluated**", payload["body"])
+            self.assertIn("`audit/rpki`: **skipped** (`no-observed-routes`)", payload["body"])
             for altered in (
                 dict(report.document(), findings=[]),
-                dict(report.document(), stages=report.stages | {"rpki": "pass"}),
+                dict(
+                    report.document(),
+                    stages=json.loads(report.serialise())["stages"]
+                    | {
+                        "rpki": {
+                            "state": "complete",
+                            "reason": None,
+                            "work": {
+                                "expected": 1,
+                                "attempted": 1,
+                                "evaluated": 1,
+                            },
+                        },
+                    },
+                ),
                 dict(report.document(), observations=report.observations | {"matching_paths": 1}),
             ):
                 self.assertIn(
@@ -637,8 +743,8 @@ class IssuesTests(unittest.TestCase):
 
     def test_uncorroborated_supersession_is_invalid_not_a_noop(self) -> None:
         report = Report("publication", REVISION)
-        report.done("input")
-        report.add("currency", "superseded", "main-revision-superseded")
+        complete_work(report, "input")
+        stale_currency(report)
         document = report.document()
         for altered in (
             dict(document, findings=[]),
@@ -646,7 +752,21 @@ class IssuesTests(unittest.TestCase):
                 document, findings=[{"stage": "currency", "severity": "superseded", "code": "fake"}]
             ),
             dict(document, observations={"scope": "ripe-ris-bgp-state"}),
-            dict(document, stages=report.stages | {"input": "unevaluated"}),
+            dict(
+                document,
+                stages=json.loads(report.serialise())["stages"]
+                | {
+                    "input": {
+                        "state": "incomplete",
+                        "reason": "work-unknown",
+                        "work": {
+                            "expected": None,
+                            "attempted": 0,
+                            "evaluated": 0,
+                        },
+                    },
+                },
+            ),
         ):
             with self.subTest(altered=altered):
                 complete, lines = issue_lines(json.dumps(altered), "publication", REVISION)
@@ -669,7 +789,7 @@ class IssuesTests(unittest.TestCase):
             complete, lines = issue_lines(output.getvalue().removesuffix("\n"), mode, REVISION)
             self.assertFalse(complete)
             self.assertIn(f"- `{mode}/input`: **failure**", lines)
-            self.assertTrue(any("**unevaluated**" in line for line in lines))
+            self.assertTrue(any("**skipped** (`invalid-input`)" in line for line in lines))
             self.assertTrue(all("invalid report" not in line for line in lines))
 
     def test_finding_overflow_handoff_remains_incomplete(self) -> None:
@@ -698,7 +818,7 @@ class IssuesTests(unittest.TestCase):
     def test_size_fallback_marker_survives_a_full_set_of_actionable_findings(self) -> None:
         report = report_fixture("audit", REVISION)
         for i in range(MAX_FINDINGS):
-            report.add("authority", "incomplete", f"fixture-incomplete-{i}")
+            report.add("authority", "warning", f"fixture-incomplete-{i}")
         report.observations["oversized"] = "x" * MAX_REPORT_CHARS
         self.assertEqual(len(report.findings), MAX_FINDINGS)
         complete, lines = issue_lines(report.serialise(), "audit", REVISION)
@@ -711,7 +831,6 @@ class IssuesTests(unittest.TestCase):
         report = report_fixture("publication", REVISION)
         document = dict(
             report.document(),
-            stages=report.stages | {"input": "incomplete"},
             outcome="incomplete",
             findings=[{"stage": "input", "severity": "incomplete", "code": "report-size-limit"}],
         )
@@ -734,7 +853,7 @@ class IssuesTests(unittest.TestCase):
             ("{", "audit"),
             ("null", "audit"),
             ("[" * 2000 + "]" * 2000, "audit"),
-            (self.audit.replace('"version":1', '"version":1,"version":1'), "audit"),
+            (self.audit.replace('"version":2', '"version":2,"version":2'), "audit"),
             (self.audit, "wrong-mode"),
         ):
             with (

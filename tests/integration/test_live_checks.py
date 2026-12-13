@@ -20,6 +20,7 @@ from ip_geofeed.domain.reports import (
 from ip_geofeed.operations.publication import AUDIT_SECONDS, EXIT
 from ip_geofeed.publication.verification import WINDOW
 from ip_geofeed.runtime import STRICT_FLAGS
+from tests.support import report_fixture
 from tools import live_checks
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -40,28 +41,9 @@ PUBLICATION_ARGV = [
 def make_report(
     mode: ReportMode = "audit", outcome: ReportOutcome = "pass", *, skip_rpki: bool = False
 ) -> Report:
-    report = Report(mode, REVISION)
-    if outcome in {"failure", "incomplete"}:
-        report.add("input", outcome, "test-finding")
-        return report
-    report.done("input")
-    if outcome == "superseded":
-        report.add("currency", "superseded", "main-revision-superseded")
-        return report
-    for stage in report.stages:
-        if stage != "rpki" or not skip_rpki:
-            report.done(stage)
-    if mode == "audit":
-        report.observations = {
-            "scope": "ripe-ris-bgp-state",
-            "timestamp": "2026-12-13T00:00:00+00:00",
-            "collectors": 1,
-            "matching_paths": 2,
-            "prefixes": 1,
-        }
-    if outcome == "warning":
-        report.add("feeds", outcome, "test-finding")
-    return report
+    return report_fixture(
+        mode, REVISION, None if outcome == "pass" else outcome, rpki=not skip_rpki
+    )
 
 
 def report_fields(mode: ReportMode = "audit", outcome: ReportOutcome = "pass") -> dict[str, object]:
@@ -210,7 +192,13 @@ class LiveChecksTests(unittest.TestCase):
 
     def test_adapter_rejects_warning_exit_with_positive_bgp_and_unevaluated_rpki(self) -> None:
         report = make_report(outcome="warning")
-        audit = line(dict(report.document(), stages=report.stages | {"rpki": "unevaluated"}))
+        document = json.loads(report.serialise())
+        document["stages"]["rpki"] = {
+            "state": "incomplete",
+            "reason": "work-unknown",
+            "work": {"expected": None, "attempted": 0, "evaluated": 0},
+        }
+        audit = line(document)
         self.reply("audit", audit, status=0)
         publication = line(report_fields("publication"))
         self.reply("verify-publication", publication)
@@ -334,7 +322,7 @@ class LiveChecksTests(unittest.TestCase):
             "non-compact": (b" " + valid, 0),
             "interior space": (valid.replace(b'":', b'": ', 1), 0),
             "invalid JSON": (b"{untrusted\n", 0),
-            "duplicate top key": (b'{"version":1,' + valid[1:], 0),
+            "duplicate top key": (b'{"version":2,' + valid[1:], 0),
             "duplicate nested key": (
                 line(regular | {"observations": {}}).replace(
                     b'"observations":{}', b'"observations":{"a":1,"a":2}'

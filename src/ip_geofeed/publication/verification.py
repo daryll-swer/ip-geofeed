@@ -6,7 +6,7 @@ from typing import Final
 
 from ip_geofeed.authority.discovery import Discovery
 from ip_geofeed.domain.common import InputError
-from ip_geofeed.domain.reports import Report, ReportOutcome
+from ip_geofeed.domain.reports import Report, ReportOutcome, StageReason, StageState
 from ip_geofeed.geofeed.parser import parse_feed
 from ip_geofeed.networking.deadlines import Deadline, FetchError
 from ip_geofeed.networking.transport import Transport
@@ -41,23 +41,33 @@ class _Poll:
     results: dict[str, _PollResult] = field(default_factory=dict)
 
     def guard(self) -> bool:
+        # Every guard replaces the prior currency proof, including a failed final check.
+        self.report.reset("currency")
+        self.report.start("currency", ("head",))
         try:
             self.deadline.remaining()
-            if not self.current(self.deadline):
-                self.report.add("currency", "superseded", "main-revision-superseded")
-                return False
-            self.deadline.remaining()
+            self.report.attempt("currency", "head")
+            current = self.current(self.deadline)
+            if current:
+                self.deadline.remaining()
         except FetchError as exc:
             self.report.add("currency", "incomplete", exc.code)
             return False
-        self.report.done("currency")
+        self.report.evaluate("currency", "head")
+        if not current:
+            self.report.supersede()
+            if self.report.execution("authority").work.expected is None:
+                self.report.skip("authority", StageReason.STALE_REVISION)
+            return False
+        self.report.finish("currency")
         return True
 
     def discover(self) -> set[str]:
-        self.report.reset_authority()
+        self.report.reset("authority")
+        self.results.clear()
         try:
-            selected = self.discovery(self.deadline, self.report)
             self.deadline.remaining()
+            selected = self.discovery(self.deadline, self.report)
         except FetchError as exc:
             self.report.add("authority", "incomplete", exc.code)
             selected = Discovery(())
@@ -97,6 +107,7 @@ class _Poll:
                 return False
             if self.deadline.clock.now() >= self.deadline.end:
                 break
+            self.report.attempt(_STAGE, url)
             self.results[url] = self.fetch(url)
         return True
 
@@ -104,7 +115,9 @@ class _Poll:
         if not all(url in self.results and self.results[url].outcome == "pass" for url in urls):
             return False
         if self.guard():
-            self.report.done(_STAGE)
+            for url in urls:
+                self.report.evaluate(_STAGE, url)
+            self.report.finish(_STAGE)
         return True
 
     def wait(self, now: float, backoff: int, refresh_at: float | None) -> bool:
@@ -122,8 +135,10 @@ class _Poll:
         return True
 
     def finish(self, urls: set[str], *, refreshed: bool) -> None:
-        if not refreshed or not self.guard():
+        if not refreshed:
             self.report.add(_STAGE, "incomplete", "publication-final-check-unavailable")
+            return
+        if not self.guard():
             return
         # Record exact-byte evidence first so it survives if other findings fill the report.
         if any(self.results[url].byte_mismatch for url in urls if url in self.results):
@@ -132,12 +147,33 @@ class _Poll:
             verdict = self.results.get(url)
             if verdict is None:
                 self.report.add(_STAGE, "incomplete", "publication-final-check-unavailable")
-            elif verdict.outcome != "pass":
+                continue
+            if verdict.outcome != "incomplete" or verdict.byte_mismatch:
+                self.report.evaluate(_STAGE, url)
+            if verdict.outcome != "pass":
                 # Once complete bytes prove divergence, the optional parse cannot
                 # invalidate that evidence. Missing bodies still remain incomplete.
                 severity = "warning" if verdict.byte_mismatch else verdict.outcome
                 self.report.add(_STAGE, severity, verdict.code)
-        self.report.done(_STAGE)
+        self.report.finish(_STAGE)
+
+    def plan(self, urls: set[str]) -> bool:
+        # Check expiry after discovery, even if it returned no URLs.
+        if self.deadline.clock.now() >= self.deadline.end:
+            self.guard()
+            return False
+        if self.report.execution(
+            "authority"
+        ).state != StageState.COMPLETE or self.report.has_failure("authority"):
+            self.report.skip(_STAGE, StageReason.AUTHORITY_BLOCKED)
+            return False
+        if not urls:
+            if self.guard():
+                self.report.skip(_STAGE, StageReason.NO_MANAGED_URLS)
+                self.report.add(_STAGE, "warning", "no-managed-publications")
+            return False
+        self.report.start(_STAGE, urls)
+        return True
 
 
 def verify_publication(
@@ -158,12 +194,9 @@ def verify_publication(
         return
     urls = poll.discover()
     backoff = 60
+    if not poll.plan(urls):
+        return
     while True:
-        if report.stages["authority"] in {"incomplete", "failure", "unevaluated"}:
-            return
-        if not urls:
-            report.add(_STAGE, "warning", "no-managed-publications")
-            return
         if not poll.poll(urls) or poll.matched(urls):
             return
         now = deadline.clock.now()
@@ -173,7 +206,8 @@ def verify_publication(
             urls = poll.discover()
             refreshed = True
             poll.cache.retain(urls)
-            poll.results.clear()  # A final mismatch must follow refreshed discovery.
+            if not poll.plan(urls):
+                return
             continue
         if refreshed and deadline.end - now <= 60:
             break

@@ -19,14 +19,14 @@ from ip_geofeed.authority.routing import Observation, Rpki, Vrp
 from ip_geofeed.domain.common import InputError, timestamp
 from ip_geofeed.domain.networks import Network, Span, network
 from ip_geofeed.domain.policy import Policy
-from ip_geofeed.domain.reports import Report, ReportMode
+from ip_geofeed.domain.reports import Report, ReportMode, Work
 from ip_geofeed.geofeed.parser import Feed
 from ip_geofeed.github.reporting import validate_report
 from ip_geofeed.networking.deadlines import Deadline, FetchError
 from ip_geofeed.networking.transport import Response
 from ip_geofeed.operations.audit import audit, audit_feeds
 from ip_geofeed.operations.publication import main
-from tests.support import Timer, response
+from tests.support import Timer, complete_discovery, complete_work, response, stale_currency
 
 MANAGED = "https://managed.example/feed"
 CHILD = "https://child.example/feed"
@@ -217,7 +217,7 @@ class RegistryTests(unittest.TestCase):
         selection = discover(feed, NO_POLICY, evidence, Timer().deadline, report, lambda: ())
         self.assertEqual(selection.managed, {CHILD})
         evidence.corroborate.assert_not_called()
-        self.assertEqual(report.stages["authority"], "pass")
+        self.assertEqual(report.stages["authority"].state, "complete")
 
     def test_child_without_reference_inherits_and_owned_need_no_routing(self) -> None:
         parent = reg("8.8.8.0/24", (MANAGED,))
@@ -235,7 +235,8 @@ class RegistryTests(unittest.TestCase):
         evidence.ranges.return_value = ([child], child)
         report = Report("audit")
         discover(feed, NO_POLICY, evidence, Timer().deadline, report, lambda: None)
-        self.assertEqual(report.stages["authority"], "warning")
+        self.assertEqual(report.stages["authority"].state, "complete")
+        self.assertEqual(report.findings[-1]["code"], "owned-reference-undiscoverable")
 
     def test_delegation_wins_inside_aggregate_and_conflicts_with_explicit_row(self) -> None:
         parent, child = reg("8.8.8.0/24", (MANAGED,)), reg("8.8.8.128/25", (CHILD,), "ORG-LESSEE")
@@ -252,10 +253,11 @@ class RegistryTests(unittest.TestCase):
         )
         self.assertEqual(result.managed, {MANAGED})
         self.assertTrue(any(item.url == CHILD and item.delegated for item in result.selected))
-        self.assertEqual(report.stages["authority"], "pass")
+        self.assertEqual(report.stages["authority"].state, "complete")
         candidates[policy.delegations[0]] = ("", "", "", "")
         report = Report("audit")
         discover(Feed(candidates, ()), policy, evidence, Timer().deadline, report, lambda: ())
+        self.assertEqual(report.stages["authority"].work, Work(2, 2, 2))
         self.assertIn(
             "explicit-row-in-independent-delegation", {f["code"] for f in report.findings}
         )
@@ -273,7 +275,7 @@ class RegistryTests(unittest.TestCase):
             report,
             lambda: (),
         )
-        self.assertEqual(report.stages["authority"], "incomplete")
+        self.assertEqual(report.stages["authority"].state, "incomplete")
 
     def test_eligible_dormant_roa_and_ineligible_parent_or_sibling(self) -> None:
         for geo, block, parent, sibling in (
@@ -352,6 +354,7 @@ class RegistryTests(unittest.TestCase):
             with self.subTest(delegated=delegated, ending=ending):
                 transport.get.return_value = Response(200, b"8.8.8.0/24,,,," + ending, {}, MANAGED)
                 report = Report("audit")
+                complete_discovery(report, 1, int(not delegated))
                 audit_feeds(
                     Discovery(
                         (Selection(candidate, Span.of(candidate), parent, MANAGED, delegated),)
@@ -360,7 +363,11 @@ class RegistryTests(unittest.TestCase):
                     Timer().deadline,
                     report,
                 )
-                self.assertEqual(report.stages["feeds"], wanted)
+                self.assertEqual(report.stages["feeds"].state, "complete")
+                self.assertEqual(
+                    [item["severity"] for item in report.findings if item["stage"] == "feeds"],
+                    [] if wanted == "pass" else [wanted],
+                )
                 if not delegated and ending == b"\n":
                     self.assertIn(
                         "fetched-publication-requires-crlf",
@@ -382,9 +389,39 @@ class RegistryTests(unittest.TestCase):
                 patch("ip_geofeed.operations.audit.parse_feed", side_effect=error),
             ):
                 report = Report("audit")
+                complete_discovery(report)
                 audit_feeds(selection, transport, Timer().deadline, report)
-            self.assertEqual(report.stages["feeds"], error.severity)
+            self.assertEqual(
+                report.stages["feeds"].work.evaluated, int(error.severity == "failure")
+            )
+            self.assertEqual(report.findings[0]["severity"], error.severity)
             self.assertEqual(report.findings[0]["code"], f"fetched-{error.code}")
+
+    def test_audit_checks_completed_prefix_urls_when_bgp_and_later_registry_cell_fail(self) -> None:
+        revision = "a" * 40
+        prefixes = ("8.8.8.0/24", "8.8.9.0/24")
+        first = reg(prefixes[0], (MANAGED,))
+        second = reg(prefixes[1], (CHILD,))
+        child = reg("8.8.9.128/25")
+        evidence = fake_evidence()
+        evidence.observations.side_effect = FetchError("bgp-unavailable")
+        evidence.ranges.side_effect = [([first], first), ([second, child], second)]
+        evidence.corroborate.side_effect = FetchError("registry-unavailable")
+        evidence.transport.get.return_value = Response(200, b"8.8.8.0/24,,,,\r\n", {}, MANAGED)
+        report = Report("audit", revision)
+        complete_work(report, "input")
+        feed = Feed(dict.fromkeys(map(network, prefixes), ("", "", "", "")), ())
+
+        timer = Timer()
+        audit(feed, NO_POLICY, evidence, timer.deadline, report)
+
+        evidence.rpki.assert_not_called()
+        evidence.transport.get.assert_called_once_with(MANAGED, timer.deadline)
+        self.assertEqual(report.stages["rpki"].work, Work(None, 0, 0))
+        self.assertEqual(report.stages["authority"].work, Work(2, 2, 1))
+        self.assertEqual(report.stages["feeds"].work, Work(1, 1, 1))
+        self.assertEqual(report.document()["discovery"], {"selected_urls": 1, "managed_urls": 1})
+        self.assertEqual(validate_report(report.serialise(), "audit", revision), "incomplete")
 
 
 class RoutingTests(unittest.TestCase):
@@ -419,8 +456,38 @@ class RoutingTests(unittest.TestCase):
             self.timer.deadline,
             report,
         )
-        self.assertEqual(report.stages["bgp"], "warning")
-        self.assertEqual(report.stages["rpki"], "unevaluated")
+        self.assertEqual(report.stages["bgp"].state, "complete")
+        self.assertEqual(report.stages["rpki"].reason, "no-observed-routes")
+        self.assertIn("no-observed-origin-routes", {item["code"] for item in report.findings})
+
+    def test_distinct_route_plan_keeps_failure_and_unattempted_route_at_deadline(self) -> None:
+        revision = "a" * 40
+        first, second, third = map(network, ("8.8.8.0/24", "8.8.9.0/24", "8.8.10.0/24"))
+        evidence = fake_evidence()
+        evidence.observations.return_value = Observation(
+            (first, first, second, third), self.time, 2, 4
+        )
+
+        def rpki(prefix: Network, deadline: Deadline) -> str:
+            if prefix == first:
+                return "invalid-asn"
+            self.timer.sleep(deadline.remaining())
+            deadline.remaining()
+            raise AssertionError("deadline crossing did not interrupt lookup")
+
+        evidence.rpki.side_effect = rpki
+        report = Report("audit", revision)
+        complete_work(report, "input")
+        audit(Feed({first: ("", "", "", "")}, ()), NO_POLICY, evidence, self.timer.deadline, report)
+
+        self.assertEqual(report.observations["prefixes"], 3)
+        self.assertEqual(report.stages["rpki"].work, Work(3, 2, 1))
+        self.assertEqual(report.stages["authority"].work, Work(1, 0, 0))
+        self.assertEqual(
+            [row["code"] for row in report.findings if row["stage"] == "rpki"],
+            ["rpki-invalid-asn", "deadline-exceeded"],
+        )
+        self.assertEqual(validate_report(report.serialise(), "audit", revision), "incomplete")
 
     def test_bgp_filters_terminal_as_and_validates_freshness_and_entire_path(self) -> None:
         valid = {"target_prefix": "8.8.8.0/24", "source_id": "00-8.8.4.4", "path": [210, 149794]}
@@ -487,7 +554,7 @@ class AuthorityCommandTests(unittest.TestCase):
                 "matching_paths": 1,
                 "prefixes": 1,
             }
-            report.done("bgp")
+            complete_work(report, "bgp")
             report.add("input", "warning", "input-warning")
 
         with (
@@ -501,8 +568,8 @@ class AuthorityCommandTests(unittest.TestCase):
         self.assertEqual(status, 2)
         raw = output.call_args.args[0]
         document = json.loads(raw)
-        self.assertEqual(document["version"], 1)
-        self.assertEqual(document["stages"]["rpki"], "incomplete")
+        self.assertEqual(document["version"], 2)
+        self.assertEqual(document["stages"]["rpki"]["state"], "incomplete")
         self.assertIn(
             {"stage": "input", "severity": "warning", "code": "input-warning"}, document["findings"]
         )
@@ -520,9 +587,9 @@ class AuthorityCommandTests(unittest.TestCase):
         self.assertEqual(audit_call.call_args.args[2].asn, 149794)
         document = json.loads(output.call_args.args[0])
         self.assertEqual(
-            (document["version"], document["mode"], document["outcome"]), (1, "audit", "incomplete")
+            (document["version"], document["mode"], document["outcome"]), (2, "audit", "incomplete")
         )
-        self.assertEqual(document["stages"]["input"], "pass")
+        self.assertEqual(document["stages"]["input"]["state"], "complete")
 
     def test_publication_defaults_and_forwards_superseded_outcome(self) -> None:
         def verify(
@@ -536,7 +603,7 @@ class AuthorityCommandTests(unittest.TestCase):
             self.assertEqual(raw, self.raw)
             self.assertIs(transport, client.return_value)
             self.assertFalse(current(deadline))
-            report.add("currency", "superseded", "main-revision-superseded")
+            stale_currency(report)
 
         with (
             patch(f"{self.command}.load_policy", return_value=NO_POLICY),
@@ -614,7 +681,7 @@ class AuthorityCommandTests(unittest.TestCase):
         output.assert_called_once()
         document = json.loads(output.call_args.args[0])
         self.assertEqual(document["outcome"], "incomplete")
-        self.assertEqual(document["stages"]["currency"], "unevaluated")
+        self.assertEqual(document["stages"]["currency"]["reason"], "unreadable-input")
 
     def test_publication_byte_mismatch_fails_locally_before_transport(self) -> None:
         with (
@@ -627,5 +694,5 @@ class AuthorityCommandTests(unittest.TestCase):
             self.assertEqual(main("publication", ["--revision", self.revision]), 1)
         client.assert_not_called()
         document = json.loads(output.call_args.args[0])
-        self.assertEqual(document["stages"]["input"], "failure")
+        self.assertEqual(document["stages"]["input"]["state"], "complete")
         self.assertEqual(document["findings"][0]["code"], "candidate-not-accepted-revision")
