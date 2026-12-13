@@ -1,7 +1,10 @@
 """Bound local policy, file and Git reads separately from feed parsing."""
 
+import errno
 import json
+import os
 import re
+import stat
 import subprocess
 from pathlib import Path
 
@@ -14,9 +17,20 @@ POLICY_PATH = Path(__file__).resolve().parents[3] / "geofeed-policy.json"
 
 
 def read_bounded(path: Path, limit: int = BODY_LIMIT) -> bytes:
-    """Read a complete file or raise instead of returning truncated bytes."""
-    with path.open("rb") as handle:
-        raw = handle.read(limit + 1)
+    """Read a complete regular file; do not follow a symlink at the input name."""
+    # A FIFO must not block open before the descriptor's type can be checked.
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_NOCTTY)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", path)
+        if info.st_size > limit:
+            raise InputError("input-size-limit", severity="incomplete")
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            raw = handle.read(limit + 1)
+    finally:
+        os.close(fd)
+    # The descriptor's reported size is not authoritative for a growing file.
     if len(raw) > limit:
         raise InputError("input-size-limit", severity="incomplete")
     return raw

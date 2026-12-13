@@ -1,4 +1,5 @@
 import gzip
+import json
 import os
 import socket
 import ssl
@@ -7,11 +8,50 @@ import unittest
 from collections.abc import Callable
 from unittest.mock import MagicMock, Mock, patch
 
+from ip_geofeed.authority.discovery import Discovery, Selection
+from ip_geofeed.domain.networks import Span, network
+from ip_geofeed.domain.reports import Report, ReportMode, ReportStage, Work
+from ip_geofeed.github.reporting import validate_report
 from ip_geofeed.networking.addresses import dial, resolve, url_target
 from ip_geofeed.networking.deadlines import Clock, Deadline, FetchError
 from ip_geofeed.networking.http import Reader, headers, read_body
 from ip_geofeed.networking.transport import GITHUB_TOKEN_LIMIT, GitHubWireError, Response, Transport
-from tests.support import Timer
+from ip_geofeed.operations.audit import audit_feeds
+from ip_geofeed.operations.publication import EXIT
+from ip_geofeed.publication.verification import verify_publication
+from tests.support import Timer, complete_discovery, complete_work, report_fixture
+
+REVISION = "a" * 40
+A_FEED = "https://first.example/feed"
+B_FEED = "https://second.example/feed"
+FEED = b"8.8.8.0/24,,,,\r\n"
+MALFORMED_LOCATION = "https://[bad-ipv6/diagnostic-marker"
+EMPTY_AUTHORITY = "https:///moved"
+
+
+def _http_wire(raw: bytes) -> MagicMock:
+    wire = MagicMock()
+    wire.__enter__.return_value = wire
+    wire.recv.return_value = raw
+    return wire
+
+
+def _redirect_wire(location: str) -> MagicMock:
+    return _http_wire(
+        f"HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n".encode("ascii")
+    )
+
+
+def _feed_wire(body: bytes = FEED) -> MagicMock:
+    return _http_wire(
+        f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n\r\n".encode("ascii") + body
+    )
+
+
+def _selected_feeds() -> Discovery:
+    prefix = network("8.8.8.0/24")
+    span = Span.of(prefix)
+    return Discovery(tuple(Selection(prefix, span, span, url, False) for url in (A_FEED, B_FEED)))
 
 
 class Wire:
@@ -148,6 +188,201 @@ class TransportTests(unittest.TestCase):
                 with self.subTest(redirect=redirect), self.assertRaisesRegex(FetchError, code):
                     client.get(cached.url, Timer().deadline)
                 request.assert_called_once()
+
+    def test_invalid_ipv6_location_is_permanent_but_fixed_redirect_has_priority(self) -> None:
+        client = Transport()
+        for location, fixed, code in (
+            (MALFORMED_LOCATION, False, "unsafe-https-url"),
+            ("//[not-ipv6]/feed", False, "unsafe-https-url"),
+            ("https://[::1]/", False, "non-public-address"),
+            (MALFORMED_LOCATION, True, "redirect-not-allowed"),
+        ):
+            with (
+                self.subTest(location=location, fixed=fixed),
+                patch(
+                    "ip_geofeed.networking.transport.dial", return_value=_redirect_wire(location)
+                ) as connect,
+            ):
+                timer = Timer()
+                with self.assertRaises(FetchError) as caught:
+                    client.get(A_FEED, timer.deadline, fixed=fixed)
+                self.assertEqual(caught.exception.code, code)
+                self.assertFalse(caught.exception.transient)
+                self.assertEqual(timer.tick, 0)
+                connect.assert_called_once()
+
+    def test_explicit_redirect_authority_must_not_be_repaired(self) -> None:
+        client = Transport()
+        for location in (
+            "https:/",
+            "https:/moved",
+            "https://",
+            "https:bare",
+            EMPTY_AUTHORITY,
+            "HTTPS:///moved",
+            "///path",
+            "//?x",
+            "//#fragment",
+        ):
+            with (
+                self.subTest(location=location),
+                patch(
+                    "ip_geofeed.networking.transport.dial",
+                    side_effect=[_redirect_wire(location), _feed_wire()],
+                ) as connect,
+            ):
+                with self.assertRaisesRegex(FetchError, "^unsafe-https-url$"):
+                    client.get(A_FEED, Timer().deadline)
+                connect.assert_called_once()
+
+    def test_valid_relative_network_path_and_absolute_redirects_are_followed(self) -> None:
+        client = Transport()
+        for location, host in (
+            ("moved", "first.example"),
+            ("//second.example/moved", "second.example"),
+            ("https://second.example/moved", "second.example"),
+        ):
+            wire = _feed_wire()
+            with (
+                self.subTest(location=location),
+                patch(
+                    "ip_geofeed.networking.transport.dial",
+                    side_effect=[_redirect_wire(location), wire],
+                ) as connect,
+            ):
+                result = client.get(A_FEED, Timer().deadline)
+            self.assertEqual(result.url, f"https://{host}/moved")
+            self.assertEqual(result.body, FEED)
+            self.assertEqual(
+                [request.args[0] for request in connect.call_args_list], ["first.example", host]
+            )
+            self.assertTrue(wire.sendall.call_args.args[0].startswith(b"GET /moved HTTP/1.1\r\n"))
+
+    def test_audit_reports_malformed_redirect_and_checks_the_next_url(self) -> None:
+        report = report_fixture("audit", REVISION)
+        report.reset("authority")
+        complete_discovery(report, 2, 2)
+        first, redirect, second = (
+            _redirect_wire(MALFORMED_LOCATION),
+            _redirect_wire("/moved"),
+            _feed_wire(),
+        )
+        client = Transport()
+        with patch(
+            "ip_geofeed.networking.transport.dial", side_effect=[first, redirect, second]
+        ) as connect:
+            audit_feeds(_selected_feeds(), client, Timer().deadline, report)
+
+        self.assertEqual(
+            [request.args[0] for request in connect.call_args_list],
+            ["first.example", "second.example", "second.example"],
+        )
+        self.assertTrue(second.sendall.call_args.args[0].startswith(b"GET /moved HTTP/1.1\r\n"))
+        self.assertEqual(report.execution("feeds").work, Work(2, 2, 1))
+        raw = report.serialise()
+        self.assertEqual(json.loads(raw)["version"], 3)
+        self.assertEqual(validate_report(raw, "audit", REVISION), "incomplete")
+        self.assertEqual(EXIT[report.outcome], 2)
+        self.assertEqual(report.findings[0]["code"], "unsafe-https-url")
+        self.assertNotIn("diagnostic-marker", raw)
+
+    def test_publication_preserves_malformed_redirect_as_incomplete_after_rediscovery(self) -> None:
+        report = Report("publication", REVISION)
+        complete_work(report, "input")
+        timer = Timer(120)
+        discovery_times: list[float] = []
+
+        def discover(_deadline: Deadline, status: Report) -> Discovery:
+            discovery_times.append(timer.tick)
+            complete_discovery(status, 2, 2)
+            return _selected_feeds()
+
+        client = Transport()
+        connections = {
+            "first.example": _redirect_wire(MALFORMED_LOCATION),
+            "second.example": _feed_wire(),
+        }
+        with patch(
+            "ip_geofeed.networking.transport.dial", side_effect=lambda host, *_: connections[host]
+        ) as connect:
+            verify_publication(FEED, discover, lambda _: True, client, timer.deadline, report)
+
+        self.assertGreaterEqual(connect.call_count, 4)
+        self.assertEqual(discovery_times, [0, 90])
+        self.assertEqual(
+            [request.args[0] for request in connect.call_args_list[-2:]],
+            ["first.example", "second.example"],
+        )
+        self.assertEqual(report.execution("publication").work, Work(2, 2, 1))
+        raw = report.serialise()
+        self.assertEqual(json.loads(raw)["version"], 3)
+        self.assertEqual(validate_report(raw, "publication", REVISION), "incomplete")
+        self.assertEqual(EXIT[report.outcome], 2)
+        self.assertEqual(
+            report.findings,
+            ({"stage": "publication", "severity": "incomplete", "code": "unsafe-https-url"},),
+        )
+        self.assertNotIn("diagnostic-marker", raw)
+
+    def test_empty_redirect_authority_does_not_hide_independent_conclusive_findings(self) -> None:
+        cases: tuple[tuple[ReportMode, ReportStage, bytes, str | None], ...] = (
+            ("audit", "feeds", b"bad-prefix,,,,\r\n", "fetched-invalid-prefix"),
+            ("publication", "publication", b"8.8.8.0/24,US,,,\r\n", "publication-byte-mismatch"),
+            ("publication", "publication", FEED, None),
+        )
+        for mode, stage, body, failure in cases:
+            with self.subTest(mode=mode, failure=failure):
+                client = Transport()
+                timer = Timer(120)
+                requested: list[str] = []
+
+                def discover(_deadline: Deadline, status: Report) -> Discovery:
+                    complete_discovery(status, 2, 2)
+                    return _selected_feeds()
+
+                def connect(
+                    host: str,
+                    *_args: object,
+                    visits: list[str] = requested,
+                    second_body: bytes = body,
+                ) -> MagicMock:
+                    repaired = visits[-1:] == [host]
+                    visits.append(host)
+                    if host == "first.example":
+                        # The old join would make a second request at the original host.
+                        return _feed_wire() if repaired else _redirect_wire(EMPTY_AUTHORITY)
+                    self.assertEqual(host, "second.example")
+                    return _feed_wire(second_body)
+
+                with patch("ip_geofeed.networking.transport.dial", side_effect=connect):
+                    if mode == "audit":
+                        report = report_fixture("audit", REVISION)
+                        report.reset("authority")
+                        audit_feeds(
+                            discover(timer.deadline, report), client, timer.deadline, report
+                        )
+                    else:
+                        report = Report(mode, REVISION)
+                        complete_work(report, "input")
+                        verify_publication(
+                            FEED, discover, lambda _: True, client, timer.deadline, report
+                        )
+
+                self.assertGreaterEqual(len(requested), 2)
+                self.assertEqual(
+                    requested, ["first.example", "second.example"] * (len(requested) // 2)
+                )
+                self.assertEqual(report.execution(stage).work, Work(2, 2, 1))
+                raw = report.serialise()
+                expected = {("unsafe-https-url", "incomplete")}
+                if failure is not None:
+                    expected.add((failure, "failure"))
+                self.assertEqual(
+                    {(row["code"], row["severity"]) for row in json.loads(raw)["findings"]},
+                    expected,
+                )
+                self.assertEqual(validate_report(raw, mode, REVISION), "incomplete")
+                self.assertEqual(EXIT[report.outcome], 2)
 
     def test_conditional_hit_and_transient_retry_budget(self) -> None:
         client = Transport()

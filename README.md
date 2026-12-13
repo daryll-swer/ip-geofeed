@@ -24,6 +24,8 @@ The required check validates the proposed feed even when the previous version ca
 
 ## Local Validation
 
+Use regular files for the candidate, policy and optional comparison. Do not supply a pipe or a symlink. An unavailable historical file affects comparison only.
+
 Use Git and the exact final CPython release in [`.python-version`](.python-version) as `python3` with pip. From the repository root on macOS arm64 or glibc Linux x86-64:
 
 ```bash
