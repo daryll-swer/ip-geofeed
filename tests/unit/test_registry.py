@@ -6,6 +6,7 @@ from ip_geofeed.authority.authorisation import supporting_route
 from ip_geofeed.authority.discovery import Discovery, Selection, discover
 from ip_geofeed.authority.evidence import Evidence
 from ip_geofeed.authority.registration import (
+    child_ranges,
     merge_reference,
     parse_rdap,
     whois_ranges,
@@ -31,6 +32,26 @@ from tests.support.fixtures import (
 
 
 class RegistryTests(unittest.TestCase):
+    def test_typed_child_queries_never_treat_untyped_apnic_objects_as_empty(self) -> None:
+        for parent, record in (
+            ("8.8.8.0/24", "inetnum: 8.8.8.0 - 8.8.8.63"),
+            ("2001:4860:11::/48", "inet6num: 2001:4860:11::/49"),
+        ):
+            with self.subTest(parent=parent):
+                transport = Mock()
+                envelope = Span.of(network(parent))
+                budget = Timer().deadline
+                transport.whois.return_value = "% APNIC\n%ERROR:101: no entries found\n"
+                self.assertEqual(child_ranges(envelope, transport, budget), [])
+                valid = f"% APNIC\n\n{record}\nsource: APNIC\n"
+                transport.whois.return_value = valid
+                self.assertEqual(len(child_ranges(envelope, transport, budget)), 1)
+                for body in ("% APNIC\n", valid):
+                    for source in ("APNIC", "", " ", "# comment"):
+                        transport.whois.return_value = f"{body}\nsource: {source}\n"
+                        with self.assertRaisesRegex(FetchError, "malformed-whois-registration"):
+                            child_ranges(envelope, transport, budget)
+
     def test_equal_range_whois_withdrawal_is_not_filtered_before_timestamp_ordering(self) -> None:
         prefix = "8.8.8.0/24"
         older = datetime(2026, 1, 1, tzinfo=UTC)

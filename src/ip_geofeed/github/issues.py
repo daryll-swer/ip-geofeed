@@ -316,6 +316,17 @@ def _issue_body(
     return MARKER + "\n\nCurrent geofeed checks require attention.\n\n" + "\n".join(lines) + "\n"
 
 
+def _write_reselected(
+    issues: Issues, existing: TrackingIssue | None, payload: dict[str, str], pauses: int
+) -> None:
+    # Recheck the marker and exact selected state (or absence) after currency.
+    if issues.find() != existing:
+        raise FetchError("issue-selection-changed")
+    if issues.api.pauses != pauses:
+        raise FetchError("issue-reconciliation-interrupted")
+    issues.write(existing, payload)
+
+
 def update(
     issues: Issues,
     current: Current,
@@ -356,7 +367,7 @@ def update(
             # The issue selector is no fresher than the main/run evidence after a wait.
             continue
         if payload is not None:
-            issues.write(existing, payload)
+            _write_reselected(issues, existing, payload, pauses)
         return action
     raise FetchError("issue-reconciliation-interrupted")
 

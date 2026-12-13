@@ -121,7 +121,7 @@ def _audit_observations(
     origins = tuple(dict.fromkeys(observed.prefixes))
     report.record_origins(origins)
     report.observations = observed.evidence.document()
-    report.evaluate("bgp", "snapshot")
+    report.evaluate("bgp", "snapshot", Disposition.COMPLETE if origins else Disposition.WARNING)
     report.finish("bgp")
     if not origins:
         report.add("bgp", "warning", "no-observed-origin-routes")

@@ -14,6 +14,7 @@ from ip_geofeed.github.client import (
     GitHubAPI,
     Operation,
     Receipt,
+    Reply,
     positive_int,
 )
 from ip_geofeed.networking.deadlines import Deadline, FetchError
@@ -220,9 +221,9 @@ def _listed_current(api: GitHubAPI, root: str, selection: _RunSelection, created
     raise reply.receipt.error("workflow-currency-unavailable")
 
 
-def _attempt_start(
+def _attempt_listing(
     api: GitHubAPI, repository: str, revision: str, run_id: int, attempt: int
-) -> datetime | None:
+) -> tuple[datetime, Callable[[], bool]] | None:
     root = f"/repos/{repository_name(repository)}/actions"
     reply = api.get(Operation.RUN, f"{root}/runs/{run_id}")
     try:
@@ -236,19 +237,33 @@ def _attempt_start(
         started = source_time(origin["run_started_at"])
         if created - started > timedelta(seconds=2):
             raise ValueError
-        selection = _RunSelection(repository, revision, (number, attempt, run_id), origin["event"])
+        event = origin["event"]
     except KeyError, ValueError, OverflowError:
         raise reply.receipt.error("workflow-currency-unavailable") from None
     # Reruns can report created_at a little later than run_started_at.
     lower = min(created, started).isoformat(timespec="seconds")
-    if not _listed_current(api, root, selection, lower):
-        return None
-    return started
+
+    def listed() -> bool:
+        selection = _RunSelection(repository, revision, (number, attempt, run_id), event)
+        return _listed_current(api, root, selection, lower)
+
+    return started, listed
 
 
 def current_run(api: GitHubAPI, repository: str, revision: str, run_id: int, attempt: int) -> bool:
     """Establish run currency from a complete, consistent workflow listing."""
-    return _attempt_start(api, repository, revision, run_id, attempt) is not None
+    attempt_listing = _attempt_listing(api, repository, revision, run_id, attempt)
+    return attempt_listing is not None and attempt_listing[1]()
+
+
+def _checked_window(started: datetime, deadline: Deadline, reply: Reply) -> EvaluationWindow:
+    try:
+        checked = datetime.fromtimestamp(deadline.clock.wall(), UTC)
+        if started > checked:
+            raise ValueError
+    except ValueError, OverflowError, OSError:
+        raise reply.receipt.error("workflow-currency-unavailable") from None
+    return EvaluationWindow(started, checked)
 
 
 def publisher_current(
@@ -258,8 +273,11 @@ def publisher_current(
     for _ in range(READ_ATTEMPTS):
         api.wait()
         pauses = api.pauses
-        started = _attempt_start(api, repository, revision, run_id, attempt)
-        if started is None:
+        attempt_listing = _attempt_listing(api, repository, revision, run_id, attempt)
+        if attempt_listing is None:
+            return None
+        started, listed = attempt_listing
+        if not listed():
             return None
         reply = api.get(Operation.MAIN_REF, f"/repos/{repository}/git/ref/heads/main")
         try:
@@ -269,11 +287,10 @@ def publisher_current(
             raise reply.receipt.error("malformed-main-reference") from None
         # A retried late read cannot certify the earlier reads from before the wait.
         if api.pauses == pauses and api.ready:
-            try:
-                checked = datetime.fromtimestamp(api.deadline.clock.wall(), UTC)
-                if started > checked:
-                    raise ValueError
-            except ValueError, OverflowError, OSError:
-                raise reply.receipt.error("workflow-currency-unavailable") from None
-            return EvaluationWindow(started, checked)
+            # Main can stay on this SHA while a newer workflow run starts.
+            if not listed():
+                return None
+            if api.pauses != pauses or not api.ready:
+                continue
+            return _checked_window(started, api.deadline, reply)
     raise reply.receipt.error("workflow-currency-interrupted")

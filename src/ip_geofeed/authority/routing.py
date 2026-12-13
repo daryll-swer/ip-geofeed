@@ -75,8 +75,10 @@ def fetch_irr_routes(
     result: set[Network] = set()
     try:
         for obj in objects:
-            if kind not in obj or not apnic_source(obj):
+            if not apnic_source(obj):
                 continue
+            if "route" in obj and "route6" in obj:
+                raise ValueError
             route = network(scalar(obj, kind))
             if not Span.of(route).covers(area):
                 raise ValueError

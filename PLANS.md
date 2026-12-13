@@ -18,14 +18,65 @@ Do not infer authorisation from this file.
    Independent model, generated tests, inventory and test ID migration.
 4. Verified: [PR #26](https://github.com/daryll-swer/ip-geofeed/pull/26#issuecomment-7676559192) at `65ff2fa`. Typed transitions, bounded
    receipts, atomic migration of both producers and receivers.
-5. Locally verified: `refactor/publication-state-machine`. Scheduling
-   decisions separated from I/O. Hosted verification and final review
-   belong on the [scheduler PR](https://github.com/daryll-swer/ip-geofeed/pulls?q=is%3Apr+head%3Arefactor%2Fpublication-state-machine).
+5. Verified: [PR #27](https://github.com/daryll-swer/ip-geofeed/pull/27#issuecomment-7676968454) at `1328ca7`.
+   Scheduling decisions separated from I/O. Both hosted workflows passed;
+   the reviewed tree matched main. Both reports matched the handoff.
+   Seven observed origin prefixes were RPKI valid, the publication
+   matched and the publisher made no issue change.
 
-Next: check the scheduler PR for the reviewed tree, protected CI, accepted
-main runs, actual report handoff, issue state and independent re-audit.
-Complete missing [release checks](#release-sequence) in order. If the
-evidence is complete and consistent, no further change is planned.
+### Post-release review
+
+The independent review of accepted main `1328ca7` covered the five
+stages above. Corrections are in the
+[review follow-up](https://github.com/daryll-swer/ip-geofeed/pulls?q=is%3Apr+head%3Afix%2Findependent-audit-findings).
+Keep the hosted evidence on that PR, including its merge SHA: it
+cannot be recorded in the commit that creates it. Next: verify the
+[release checks](#release-sequence) and [deployment gates](#deployment-gates)
+there. Stop on missing or conflicting
+evidence. Once verified, no further rollout is planned.
+
+Offline reproductions on `1328ca7`:
+
+- Explicit failed input or currency work without a finding could
+  project as a pass via the domain API. Production callers were not
+  observed doing so. A finding limit in another stage could conceal
+  a missing failure detail. One route evaluation could claim two
+  failing prefixes. A fully selected /32 could also claim a missing
+  managed reference.
+- Ambiguous framing was checked only when reading a body. Repeated
+  retry fields could combine into a date. An empty query was lost.
+  A short synthetic sleep allowed a retry at 1 rather than 30 seconds.
+- A source-only WHOIS object could imply an empty result. In both
+  families a less-specific IRR route could obscure a contradiction
+  between an observed route's NotFound and a covering VRP.
+- Simulated removal of the issue marker during currency checks did
+  not stop a close. A newer same-SHA run introduced during the ref
+  read went unnoticed. No live issue mutation was used for testing.
+- Direct invocation accepted optimisation. Independent test review
+  found non-discriminating mutations and model-only negative cases.
+  Check decision and retained detail separately from issue action.
+
+Local corrections verified: the original counterexamples no longer
+pass. Supported neighbouring controls still do. Tests check complete
+and partial route labels, unrelated invalid partitions, interrupted
+waits, repeated headers, rejected responses with cooldowns, typed
+registry objects, both address families and changed run or issue
+identity. The trace rules reject a repeated guard even across a wait.
+The generated discovery cases now exercise both receivers. Replaying
+the accepted PR #27 reports rejected 2,401 altered inputs.
+
+539 tests passed, including all 518 previous IDs. Statement coverage
+4,027/4,484 (89.8%). Ruff, formatting, strict mypy (126 files),
+actionlint, limited scan, comparison, validation and whitespace
+checks passed. Advisory production Any diagnostics remain at 23.
+Independent architecture and security reviews cleared the corrected
+code. V4, feed, policy, workflows, pins and protections are unchanged.
+The [trust limits](ARCHITECTURE.md#offline-verification) still apply.
+Separate GitHub reads and writes are not atomic.
+
+Do not change the comment rule based on generic CSV quoting:
+[RFC 8805 section 2.1](https://www.rfc-editor.org/rfc/rfc8805.html#section-2.1)
+does not exempt quoted fields from the hash comment rule.
 
 ### Publication scheduling
 

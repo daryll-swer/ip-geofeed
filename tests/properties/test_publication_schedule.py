@@ -254,6 +254,18 @@ def _script_trace(scenario: _Scenario) -> tuple[Step, ...]:
 
 
 class SchedulingOracleTests(unittest.TestCase):
+    def test_oracle_rejects_a_duplicate_pending_guard_after_an_intervening_wait(self) -> None:
+        control = _script_trace(_Scenario(discovery_ready=2, initial_match=True))
+        self.assertEqual(trace_error(control, 120), "")
+        guard = next(i for i, step in enumerate(control) if step.kind == "read guard")
+        duplicate = (
+            *control[: guard + 1],
+            Step("wait", 3),
+            replace(control[guard], time=4),
+            *(replace(step, time=4) for step in control[guard + 1 :]),
+        )
+        self.assertEqual(trace_error(duplicate, 120), "duplicate pending read guard")
+
     def test_generated_legal_traces_and_interruptions_agree_with_independent_oracle(self) -> None:
         scenarios: list[_Scenario] = []
         for ready, match, lag, interruption in product(
@@ -308,6 +320,9 @@ class SchedulingOracleTests(unittest.TestCase):
             for step in retries
         )
         self.assertEqual(trace_error(duplicate, 7200), "read guard reuses or skips a sweep")
+        guard = next(i for i, step in enumerate(trace) if step.kind == "read guard")
+        pending = (*trace[:guard], trace[guard], *trace[guard:])
+        self.assertEqual(trace_error(pending, 120), "duplicate pending read guard")
 
 
 class PublicationScheduleTests(unittest.TestCase):

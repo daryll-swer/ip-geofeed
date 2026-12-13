@@ -8,6 +8,7 @@ from ip_geofeed.authority.asn import as_number
 from ip_geofeed.authority.authorisation import supporting_route
 from ip_geofeed.authority.evidence import Evidence
 from ip_geofeed.authority.registration import Registration
+from ip_geofeed.authority.routing import fetch_irr_routes
 from ip_geofeed.domain.networks import Network, Span, network
 from ip_geofeed.domain.policy import Policy
 from ip_geofeed.domain.reports import Report
@@ -49,6 +50,56 @@ def validation(route: Network, status: object, *vrps: dict[str, object]) -> Resp
 def irr_object(route: Network) -> str:
     kind = "route" if route.version == 4 else "route6"
     return f"% APNIC\n\n{kind}: {route}\norigin: AS{ASN}\nsource: APNIC\n"
+
+
+class RegistryRouteEdgeTests(unittest.TestCase):
+    def test_typed_route_queries_require_a_route_key_in_apnic_objects(self) -> None:
+        for route in (V4, V6):
+            with self.subTest(route=route):
+                transport = Mock()
+                budget = Timer().deadline
+                transport.whois.return_value = "% APNIC\n%ERROR:101: no entries found\n"
+                self.assertEqual(fetch_irr_routes(route, ASN, transport, budget), set())
+                valid = irr_object(route)
+                transport.whois.return_value = valid
+                self.assertEqual(fetch_irr_routes(route, ASN, transport, budget), {route})
+                for body in ("% APNIC\n", valid):
+                    for source in ("APNIC", "", " ", "# comment"):
+                        transport.whois.return_value = f"{body}\nsource: {source}\n"
+                        with self.assertRaisesRegex(FetchError, "malformed-whois-route"):
+                            fetch_irr_routes(route, ASN, transport, budget)
+
+    def test_less_specific_irr_cannot_cure_conflicting_not_found_observation(self) -> None:
+        for parent, observed, row in (
+            (V4, network("8.8.8.0/25"), network("8.8.8.0/26")),
+            (V6, network("2001:4860:11::/49"), network("2001:4860:11::/50")),
+        ):
+            for conflict in (False, True):
+                with self.subTest(observed=observed, conflict=conflict):
+                    transport = Mock()
+                    transport.whois.return_value = irr_object(parent)
+                    # The foreign VRP revealed by the row lookup conflicts with
+                    # the earlier observation only when it also covers its prefix.
+                    cover = observed if conflict else row
+                    transport.get.side_effect = [
+                        validation(observed, "unknown"),
+                        validation(row, "invalid_asn", roa(str(cover), "AS0", cover.prefixlen)),
+                        validation(parent, "unknown"),
+                    ]
+                    evidence = Evidence(transport, ASN)
+                    timer = Timer()
+                    if conflict:
+                        with self.assertRaisesRegex(FetchError, "lease-evidence-unavailable"):
+                            supporting_route(
+                                row, Span.of(parent), (observed,), evidence, timer.deadline
+                            )
+                    else:
+                        self.assertEqual(
+                            supporting_route(
+                                row, Span.of(parent), (observed,), evidence, timer.deadline
+                            ),
+                            "irr",
+                        )
 
 
 def audit_route(timer: Timer, route: Network, validation_reply: Response) -> Report:

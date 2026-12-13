@@ -105,7 +105,7 @@ def url_target(url: str, ports: frozenset[tuple[str, int]] = frozenset()) -> Tar
                 raise FetchError("unapproved-https-port")
             authority += f":{port}"
         path = urllib.parse.quote(parsed.path or "/", safe="/%:@!$&'()*+,;=-._~")
-        if parsed.query:
+        if "?" in url.partition("#")[0]:
             path += "?" + urllib.parse.quote(parsed.query, safe="/?%:@!$&'()*+,;=-._~")
         return Target(f"https://{authority}{path}", host, port, authority, path)
     except UnicodeError, ValueError:

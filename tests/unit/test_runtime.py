@@ -79,7 +79,28 @@ def row(version: str, *, latest: bool = False) -> dict[str, object]:
     }
 
 
+def _strict_child(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(  # noqa: S603 - pinned interpreter, fixed offline test entry point.
+        [sys.executable, *runtime_pin.STRICT_FLAGS, *args],
+        env={},
+        capture_output=True,
+        encoding="ascii",
+        check=False,
+        timeout=10,
+    )
+
+
 class RuntimePinTests(unittest.TestCase):
+    def test_direct_checkout_invocation_rejects_optimisation_flags(self) -> None:
+        entry = str(runtime_pin.ROOT / "src")
+        self.assertEqual(_strict_child(entry, "--help").returncode, 0)
+        for option in ("-O", "-OO"):
+            with self.subTest(option=option):
+                child = _strict_child(option, entry, "--help")
+                self.assertEqual(child.returncode, 1)
+                self.assertEqual(child.stdout, "")
+                self.assertIn("use the strict geofeed launcher", child.stderr)
+
     def test_fresh_runtime_uses_checkout_pin_and_actual_interpreter_flags(self) -> None:
         # The launcher imports runtime before coverage starts. Load it afresh to
         # exercise initialisation without replacing the module other commands use.
@@ -288,14 +309,7 @@ class VerificationTests(unittest.TestCase):
         self,
     ) -> None:
         # Audit hooks are permanent in a process. Exercise registration in an isolated child.
-        result = subprocess.run(  # noqa: S603 - fixed synthetic probe; never constructs a socket.
-            [sys.executable, *runtime_pin.STRICT_FLAGS, "-c", _AUDIT_PROBE, str(runtime_pin.ROOT)],
-            env={},
-            capture_output=True,
-            encoding="ascii",
-            check=False,
-            timeout=10,
-        )
+        result = _strict_child("-c", _AUDIT_PROBE, str(runtime_pin.ROOT))
         self.assertEqual(
             (result.returncode, result.stdout, result.stderr),
             (0, "", "offline tests: socket.getaddrinfo\n"),

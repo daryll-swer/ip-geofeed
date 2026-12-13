@@ -1,6 +1,6 @@
 """Independently verify untrusted execution evidence and accepted scope."""
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Literal, Self, cast
@@ -38,7 +38,12 @@ from ip_geofeed.domain.reports import (
     StageState,
     Work,
 )
-from ip_geofeed.evidence.encoding import EMPTY_SHA256, absence_commitment, decode_receipts
+from ip_geofeed.evidence.encoding import (
+    EMPTY_SHA256,
+    absence_commitment,
+    decode_receipts,
+    prefix_commitment,
+)
 from ip_geofeed.evidence.receipts import Receipts
 
 _REPORT_FIELDS = {
@@ -436,6 +441,14 @@ def _check_route_work(
         raise ValueError
 
 
+def _rpki_failure_labels(findings: Iterable[Finding]) -> set[str]:
+    return {
+        f.prefix
+        for f in findings
+        if f.stage == "rpki" and f.severity == "failure" and f.prefix is not None
+    }
+
+
 def _check_audit(
     stages: dict[ReportStage, Execution],
     findings: dict[ReportStage, list[Finding]],
@@ -444,6 +457,8 @@ def _check_audit(
 ) -> None:
     bgp, rpki, authority, feeds = (stages[key] for key in ("bgp", "rpki", "authority", "feeds"))
     _check_route_work(bgp, rpki, findings["bgp"], prefixes)
+    if len(_rpki_failure_labels(findings["rpki"])) > rpki.work.evaluated:
+        raise ValueError
     if counts is None:
         valid = _unstarted(feeds) or (
             authority.state == StageState.INCOMPLETE and _skip(feeds, StageReason.AUTHORITY_BLOCKED)
@@ -643,7 +658,7 @@ def _read_execution_receipts(
     stage: ReportStage = "feeds" if mode == "audit" else "publication"
     eligible = _read_group_work(value, stages[stage], findings, mode, counts)
     _check_dispositions(value, eligible, stage, findings)
-    _check_route_commitments(value, stages, observations)
+    _check_route_commitments(value, stages, observations, findings)
     return value
 
 
@@ -683,39 +698,28 @@ def _check_dispositions(
     stage: ReportStage,
     findings: tuple[Finding, ...],
 ) -> None:
-    severities = {finding.severity for finding in findings if finding.stage == stage}
-    lost = any(finding.code in {FINDING_LIMIT, SIZE_LIMIT} for finding in findings)
-    authority_severities = {
-        finding.severity for finding in findings if finding.stage == "authority"
-    }
-    if (
-        (Disposition.FAILURE in eligible and "failure" not in severities and not lost)
-        or ("failure" in severities and Disposition.FAILURE not in eligible)
-        or (Disposition.WARNING in eligible and "warning" not in severities and not lost)
-        or (
-            Disposition.FAILURE in value.authority
-            and "failure" not in authority_severities
-            and not lost
-        )
-        or (
-            Disposition.WARNING in value.authority
-            and "warning" not in authority_severities
-            and not lost
-        )
-    ):
-        raise ValueError
+    for owner, states in (("authority", value.authority), (stage, eligible)):
+        severities = {finding.severity for finding in findings if finding.stage == owner}
+        if (
+            (Disposition.FAILURE in states and "failure" not in severities)
+            or (Disposition.WARNING in states and "warning" not in severities)
+            or (owner == stage and "failure" in severities and Disposition.FAILURE not in states)
+        ):
+            raise ValueError
 
 
 def _check_route_commitments(
     value: Receipts,
     stages: Mapping[ReportStage, Execution],
     observations: ObservationEvidence | None,
+    findings: tuple[Finding, ...],
 ) -> None:
     if observations is None:
         if value.observed_sha256 is not None or value.rpki_sha256 is not None:
             raise ValueError
     else:
         routing = stages["rpki"]
+        labels = _rpki_failure_labels(findings)
         if (
             value.observed_sha256 is None
             or value.rpki_sha256 is None
@@ -723,6 +727,11 @@ def _check_route_commitments(
             or (value.rpki_sha256 == EMPTY_SHA256) != (routing.work.evaluated == 0)
             or (value.rpki_sha256 == value.observed_sha256)
             != (routing.work.evaluated == observations.prefixes)
+            or (
+                bool(labels)
+                and len(labels) == routing.work.evaluated
+                and value.rpki_sha256 != prefix_commitment(map(network, labels))
+            )
         ):
             raise ValueError
 
@@ -958,8 +967,8 @@ def _receipt_scope_fits(report: DecodedReport, obligations: InputObligations) ->
     ):
         return False
     partitions = tuple(part.ordered() for part in obligations.partitions)
-    selected = _receipt_selection_counts(receipts, partitions)
-    if selected is None:
+    selected, invalid = _receipt_selection_counts(receipts, partitions)
+    if invalid:
         return False
     labels = _scope_labels(obligations)
     return _selection_findings_fit(report.findings, labels, receipts) and _receipt_absence_fits(
@@ -970,18 +979,20 @@ def _receipt_scope_fits(report: DecodedReport, obligations: InputObligations) ->
 def _receipt_selection_counts(
     receipts: Receipts,
     partitions: tuple[tuple[tuple[Span, bool], ...], ...],
-) -> dict[tuple[int, int], int] | None:
+) -> tuple[dict[tuple[int, int], int], set[int]]:
     selected: dict[tuple[int, int], int] = {}
+    invalid: set[int] = set()
     for record in receipts.selections:
         spans = partitions[record.prefix]
         if record.partition >= len(spans):
-            return None
+            invalid.add(record.prefix)
+            continue
         span, delegated = spans[record.partition]
         key = (record.prefix, record.partition)
         selected[key] = selected.get(key, 0) + 1
         if record.delegated != delegated or selected[key] > span.last - span.first + 1:
-            return None
-    return selected
+            invalid.add(record.prefix)
+    return selected, invalid
 
 
 def _selection_findings_fit(
@@ -1030,21 +1041,46 @@ def verified_findings(
     if obligations is None:
         return frozenset(report.findings)
     scope = _PolicyScope.derive(obligations)
-    missing = _MissingCells.from_findings(report.findings)
     labels = _scope_labels(obligations)
     receipts = report.receipts
-    compatible = receipts is not None and len(receipts.authority) == len(
-        obligations.required_prefixes
-    )
-    return frozenset(
-        finding
-        for finding in report.findings
-        if scope.allows(finding, missing)
-        and (
-            receipts is None
-            or not compatible
-            or _selection_findings_fit((finding,), labels, receipts)
+    findings = report.findings
+    if (
+        receipts is not None
+        and len(receipts.authority) == len(obligations.required_prefixes)
+        and tuple(part.prefix for part in obligations.partitions) == obligations.required_prefixes
+    ):
+        partitions = tuple(part.ordered() for part in obligations.partitions)
+        selected, invalid = _receipt_selection_counts(receipts, partitions)
+        findings = tuple(
+            finding
+            for finding in findings
+            if _selection_findings_fit((finding,), labels, receipts)
+            and not (
+                finding.stage in {"authority", "feeds", "publication"}
+                and labels.get(finding.prefix) in invalid
+            )
+            and _missing_reference_fits(finding, partitions, selected, labels)
         )
+    # A contradicted absence cannot disqualify a sibling that used that cell's reference.
+    missing = _MissingCells.from_findings(findings)
+    return frozenset(finding for finding in findings if scope.allows(finding, missing))
+
+
+def _missing_reference_fits(
+    finding: Finding,
+    partitions: tuple[tuple[tuple[Span, bool], ...], ...],
+    selected: Mapping[tuple[int, int], int],
+    labels: Mapping[str | None, int],
+) -> bool:
+    if finding.prefix is None or finding.code not in _MANAGED_MISSES | _DELEGATED_MISSES:
+        return True  # No unique cell can be consumed by an opaque label.
+    index = labels.get(finding.prefix)
+    if index is None:
+        return False
+    delegated = finding.code in _DELEGATED_MISSES
+    return any(
+        kind == delegated and selected.get((index, j), 0) < span.last - span.first + 1
+        for j, (span, kind) in enumerate(partitions[index])
     )
 
 
@@ -1068,13 +1104,9 @@ def _receipt_absence_fits(
         for finding in report.findings
     )
     conflicts = obligations.explicit_delegation_conflicts
-    if any(
-        index is not None
-        and not any(
-            not part[1] and selected.get((index, j), 0) < part[0].last - part[0].first + 1
-            for j, part in enumerate(partitions[index])
-        )
-        for index in (labels.get(label) for label in conclusive if label is not None)
+    if not all(
+        _missing_reference_fits(finding, partitions, selected, labels)
+        for finding in report.findings
     ):
         return False
     for i, state in enumerate(receipts.authority):

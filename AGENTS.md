@@ -94,6 +94,11 @@ trusting discovery counts. With no delegations, every selected URL must be manag
 Test aggregate and child partitions separately. Neither receiver may
 use a count-only fallback, even if both reports agree.
 
+For a typed APNIC query, distinguish an explicit no-entry reply
+from missing object keys or a blank source. A less-specific IRR
+route cannot cure a NotFound observation contradicted by a covering
+VRP. Check the evidence for every route considered for fallback.
+
 For [revision checkpoints](docs/adr/0021-execution-receipts.md#revision-checkpoints),
 compare the final sweep with the correct discovery generation. A
 successful earlier sweep cannot supply later guards or bodies. A
@@ -112,6 +117,11 @@ CSV data. Distinguish missing accepted bytes from confirmed drift. An
 unexpected 304 is incomplete, never a match. Check early download
 deadlines separately from revision confirmation and the outer deadline.
 For any 5xx issue mutation inspect read-back before taking further action.
+
+For `issue-selection-changed`, inspect the marked bot issue and the
+latest trusted workflow. The proposed write was stopped; do not
+reapply an old issue body. A changed run can supersede another on
+the same SHA. See [publisher checks](docs/adr/0003-issue-reconciliation.md).
 
 See [ADR 0017](docs/adr/0017-final-evidence-and-http.md) for late
 downloads, registry conflicts and HTTP delays. Check equal-range
@@ -229,6 +239,10 @@ Read the **Python maintenance** job summary as well as its conclusion. A newer s
 Use `./geofeed test` for all suites or select one or more of `unit`, `properties`, `integration` and `contracts`. Run `./geofeed check` before submission. This adds pinned Ruff lint and format checks, strict mypy over production, tooling and tests, actionlint and a limited pattern scan. It does not replace `./geofeed validate`, reviewing the staged diff or checking for sensitive data manually.
 
 Keep `-I -B -bb -X dev -X warn_default_encoding -W error` on project Python entry points, plus `-S` for the CI parent, publisher and release discovery. The audit and publication children still need site packages. Do not suppress warnings or reduce coverage floors to get a pass. See [ADR 0005](docs/adr/0005-strict-verification.md).
+
+Leave interpreter optimisation off. Both `-O` and `-OO` strip assertions
+and fail the runtime check. The candidate supplies the verifier: review
+the harness and test inventory independently of its green status.
 
 Both `test` and `check` require a Git checkout. For discovery failures, compare `git ls-files -- tests` with the working tree. Check regular package initialisers, suite placement, unique case IDs and import errors. Review deleted methods and staged removals against the previous revision. Keep fixtures offline. Do not add the checkout root to `sys.path`, follow a symlink to find tests or use a custom `load_tests` hook to replace cases.
 

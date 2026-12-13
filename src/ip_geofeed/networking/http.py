@@ -92,7 +92,12 @@ def headers(reader: Reader, budget: HeaderBudget | None = None) -> dict[str, str
         name, text = key.decode("ascii").lower(), value.strip(b" \t").decode("latin-1")
         if name in result and name in SINGLE_HEADERS:
             raise FetchError("ambiguous-http-header")
-        result[name] = result[name] + ", " + text if name in result else text
+        if name == "retry-after" and name in result:
+            # This field is not a list. Joining repeats could fabricate a
+            # valid HTTP date. Keep a present but malformed value for callers.
+            result[name] = ""
+        else:
+            result[name] = result[name] + ", " + text if name in result else text
     raise FetchError("http-header-limit")
 
 
@@ -182,8 +187,8 @@ def _consume_chunks(reader: Reader, body: _Body) -> None:
             raise FetchError("invalid-http-chunk")
 
 
-def read_body(reader: Reader, fields: dict[str, str], limit: int) -> bytes:
-    """Return decoded bytes within separate transferred and decoded size limits."""
+def body_framing(fields: dict[str, str]) -> tuple[bool, int | None]:
+    """Validate message framing independently of whether the body is consumed."""
     transfer = fields.get("transfer-encoding", "").lower()
     length = fields.get("content-length")
     if ("transfer-encoding" in fields and transfer != "chunked") or (
@@ -192,12 +197,18 @@ def read_body(reader: Reader, fields: dict[str, str], limit: int) -> bytes:
         raise FetchError("invalid-http-framing")
     if length is not None and not re.fullmatch(r"[0-9]{1,12}", length):
         raise FetchError("invalid-http-framing")
+    return transfer == "chunked", int(length) if length is not None else None
+
+
+def read_body(reader: Reader, fields: dict[str, str], limit: int) -> bytes:
+    """Return decoded bytes within separate transferred and decoded size limits."""
+    chunked, length = body_framing(fields)
     encoding = fields.get("content-encoding", "identity").lower()
     if encoding not in {"identity", "gzip"}:
         raise FetchError("unsupported-content-encoding")
     body = _Body(reader, limit, encoding)
-    if transfer:
+    if chunked:
         _consume_chunks(reader, body)
     else:
-        body.consume(int(length) if length is not None else None)
+        body.consume(length)
     return body.finish()

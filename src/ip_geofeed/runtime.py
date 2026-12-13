@@ -63,6 +63,7 @@ def require_runtime(*, no_site: bool | None = None) -> None:
             flags.bytes_warning == 2,
             flags.dev_mode,
             flags.warn_default_encoding,
+            __debug__,
             sys.warnoptions == STRICT_WARNING_OPTIONS,
         )
     ):

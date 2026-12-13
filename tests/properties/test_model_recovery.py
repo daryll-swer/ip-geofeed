@@ -99,15 +99,28 @@ class ModelRecoveryTests(unittest.TestCase):
         exits = {"pass": 0, "warning": 0, "failure": 1, "incomplete": 2}
         for left, right, issue in product(STATES, STATES, ISSUES):
             with self.subTest(audit=left, publication=right, issue=issue):
-                expected = recovery.action(
-                    recovery.decision(
-                        recovery.Evidence(left, 2, True), recovery.Evidence(right, 2, True), 2
-                    ),
-                    issue,
+                want = recovery.decision(
+                    recovery.Evidence(left, 2, True), recovery.Evidence(right, 2, True), 2
                 )
+                expected = recovery.action(want, issue)
+                raw_audit = self.forward("audit", report("audit", left), exits[left])
+                raw_publication = self.forward(
+                    "publication", report("publication", right), exits[right]
+                )
+                checked = [
+                    reporting.decode_report(raw, mode, wire.REVISION, run=wire.BINDING)
+                    for raw, mode in ((raw_audit, "audit"), (raw_publication, "publication"))
+                ]
+                self.assertEqual(tuple(entry.outcome for entry in checked), (left, right))
+                actual = issues.decide_recovery(
+                    *checked, obligations=revision_obligations(wire.REVISION), window=wire.ATTEMPT
+                )
+                self.assertEqual(actual.decision, want)
+                self.assertIsNone(actual.audit_problem)
+                self.assertIsNone(actual.publication_problem)
                 action, client = self.publisher(
-                    self.forward("audit", report("audit", left), exits[left]),
-                    self.forward("publication", report("publication", right), exits[right]),
+                    raw_audit,
+                    raw_publication,
                     issue,
                 )
                 self.assertEqual(action, expected)
@@ -118,6 +131,14 @@ class ModelRecoveryTests(unittest.TestCase):
                 else:
                     client.write.assert_called_once()
                     self.assertNotEqual(client.write.call_args.args[1].get("state"), "closed")
+                    body = client.write.call_args.args[1]["body"]
+                    self.assertNotIn("missing or invalid report", body)
+                    for outcome, code in (
+                        (left, "feed-http-status"),
+                        (right, "publication-http-status"),
+                    ):
+                        if outcome == "failure":
+                            self.assertIn(code, body)
 
     def test_correlated_delegation_omission_is_rejected_by_adapter_and_publisher(self) -> None:
         good = {mode: report(mode) for mode in MODES}

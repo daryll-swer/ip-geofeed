@@ -12,7 +12,14 @@ from dataclasses import dataclass
 from ip_geofeed.domain.common import BODY_LIMIT, load_json, object_fields
 from ip_geofeed.networking.addresses import Target, dial, url_target
 from ip_geofeed.networking.deadlines import Deadline, FetchError
-from ip_geofeed.networking.http import HeaderBudget, Reader, headers, read_body, read_final_status
+from ip_geofeed.networking.http import (
+    HeaderBudget,
+    Reader,
+    body_framing,
+    headers,
+    read_body,
+    read_final_status,
+)
 from ip_geofeed.networking.protocol import parse_retry_after
 from ip_geofeed.networking.whois import encode_query, query_apnic
 
@@ -112,6 +119,7 @@ def _response_body(
     if github and status == 403:
         # GitHub can signal a secondary limit only in this error body.
         return read_body(reader, fields, 65536)
+    body_framing(fields)
     return b""
 
 
@@ -184,14 +192,22 @@ class Transport:
                 head = HeaderBudget()
                 status = read_final_status(reader, head)
                 fields = headers(reader, head)
-                if github_token is None and status in TRANSIENT:
-                    raise self._public_transient(target, fields, deadline)
                 response_body = _response_body(
                     reader, fields, status, limit, github=github_token is not None
                 )
+                if github_token is None and status in TRANSIENT:
+                    raise self._public_transient(target, fields, deadline)
                 deadline.remaining()
         except (FetchError, OSError) as exc:
             if isinstance(exc, FetchError) and github_token is None:
+                # A malformed head cannot yield a response, but a complete
+                # Retry-After field still constrains the responding URL.
+                if (
+                    exc.code == "invalid-http-framing"
+                    and (status in REDIRECT or status in TRANSIENT)
+                    and (not_before := _public_retry_at(fields, deadline)) is not None
+                ):
+                    self._remember_public_wait(target.url, not_before)
                 raise
             error = (
                 exc
@@ -226,9 +242,10 @@ class Transport:
                     raise _RetryAfter(not_before)
                 del self._public_not_before[target.url]
             return self._exchange(target, budget, limit, fields)
-        except _RetryAfter as exc:
+        except FetchError:
             # A refreshed redirect must not circumvent a wait from an earlier hop.
-            self._remember_public_wait(selected, exc.not_before)
+            if (not_before := self._public_not_before.get(target.url)) is not None:
+                self._remember_public_wait(selected, not_before)
             raise
 
     def _wait_redirect(

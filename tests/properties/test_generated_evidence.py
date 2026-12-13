@@ -2,11 +2,14 @@
 
 import os
 import unittest
+from base64 import b64decode
 from dataclasses import replace
 from datetime import datetime, timedelta
+from hashlib import sha256
 from ipaddress import ip_network
 from itertools import product
 from pathlib import Path
+from struct import iter_unpack, pack
 from unittest.mock import Mock, patch
 
 from hypothesis import strategies as st
@@ -63,6 +66,36 @@ def reference_cells(
                 else:
                     cells.append(obligations.Cell(prefix, interval, kind, "reference", group))
     return cells
+
+
+def _optimistic_report(
+    mode: wire.Mode, scope: obligations.Scope, changed: obligations.Discovery
+) -> wire.Object:
+    """Keep the altered incidence but falsely claim complete authority work."""
+    document = snapshot(mode, scope, changed)
+    receipt = object_fields(document["receipts"])
+    selected = {
+        (word >> 22, (word >> 13) & 511)
+        for (word,) in iter_unpack("!I", b64decode(str(receipt["selections"])))
+    }
+    missing = (
+        pack("!HH", i, j)
+        for i, prefix in enumerate(scope.ordered)
+        for j in range(sum(map(len, scope.partitions[prefix])))
+        if (i, j) not in selected
+    )
+    receipt["absent_sha256"] = sha256(b"".join(missing)).hexdigest()
+    if mode == "publication" and not changed.managed:
+        stages = object_fields(document["stages"])
+        stages["publication"] = wire.execution("skipped", "no-managed-urls", 0, 0, 0)
+        document.update(
+            stages=stages,
+            outcome="warning",
+            findings=[
+                {"stage": "publication", "severity": "warning", "code": "no-managed-publications"}
+            ],
+        )
+    return document | {"receipts": receipt}
 
 
 class GeneratedEvidenceTests(unittest.TestCase):
@@ -273,8 +306,24 @@ class GeneratedEvidenceTests(unittest.TestCase):
         machine.actor.attempt("feeds", "u1")
         machine.actor.evaluate("feeds", "u1")
         self.assertEqual(machine.actor.execution("feeds").reason, StageReason.WORK_ID_UNKNOWN)
+        attempt = Event("attempt", machine.generation, "u2")
         stale = Event("evaluate", 1, "u2")
-        self.assertIsNone(execution.replay(machine.required, machine.generation, (stale,)))
+        self.assertIsNone(execution.replay(machine.required, machine.generation, (attempt, stale)))
+        current = execution.replay(
+            machine.required,
+            machine.generation,
+            (attempt, replace(stale, generation=machine.generation)),
+        )
+        self.assertIsNotNone(current)
+        machine.attempt("u2")
+        machine.evaluate("u2")
+        self.assertEqual(machine.actor.execution("feeds").work.evaluated, 0)
+        # Start a clean generation for the production control; the unknown u1
+        # attempt above deliberately invalidated the preceding generation.
+        machine.rediscover(True)
+        machine.attempt("u2")
+        machine.evaluate("u2")
+        self.assertEqual(machine.actor.execution("feeds").work.evaluated, 1)
 
     def test_generated_discovery_cells_cannot_substitute_counts_for_evidence(self) -> None:
         examples(
@@ -311,6 +360,7 @@ class GeneratedEvidenceTests(unittest.TestCase):
         else:
             altered[managed] = replace(altered[managed], group=altered[delegated].group)
         claimed = obligations.classify(scope, altered)
+        self._check_discovery_receivers(scope, expected, claimed)
         self.assertFalse(
             recovery.selection_pass_witness(scope, raw, claimed, registry, "audit", urls, 1)
         )
@@ -327,6 +377,63 @@ class GeneratedEvidenceTests(unittest.TestCase):
         elif change == "zero-managed":
             self.assertEqual(claimed.managed, frozenset())
             self.assertEqual(claimed.evaluated, scope.required)
+
+    def _check_discovery_receivers(
+        self,
+        scope: obligations.Scope,
+        control: obligations.Discovery,
+        changed: obligations.Discovery,
+    ) -> None:
+        inputs = production_scope(scope)
+        original = {mode: snapshot(mode, scope, control) for mode in MODES}
+        for mode in MODES:
+            clean = wire.encode(original[mode])
+            mutated = _optimistic_report(mode, scope, changed)
+            self.assertEqual(
+                live_checks._report(
+                    wire.child_output(clean),
+                    mode,
+                    wire.REVISION,
+                    0,
+                    obligations=inputs,
+                    audit_window=wire.ATTEMPT,
+                ),
+                clean,
+            )
+            # These are well-formed lies about complete partition coverage;
+            # only a collision without its failure finding fails decoding.
+            error = ValueError if changed.collisions else live_checks._ScopeError
+            with self.assertRaises(error):
+                live_checks._report(
+                    wire.child_output(wire.encode(mutated)),
+                    mode,
+                    wire.REVISION,
+                    0,
+                    obligations=inputs,
+                    audit_window=wire.ATTEMPT,
+                )
+            raw = {**original, mode: mutated}
+            decoded = {
+                side: issues._decode(wire.forwarded(raw[side]), side, wire.REVISION, wire.BINDING)
+                for side in MODES
+            }
+            verdict = issues.decide_recovery(
+                decoded["audit"],
+                decoded["publication"],
+                obligations=inputs,
+                window=wire.ATTEMPT,
+            )
+            self.assertEqual(verdict.decision, "invalid-evidence")
+        verified = [
+            reporting.decode_report(
+                wire.forwarded(original[mode]), mode, wire.REVISION, run=wire.BINDING
+            )
+            for mode in MODES
+        ]
+        self.assertEqual(
+            issues.decide_recovery(*verified, obligations=inputs, window=wire.ATTEMPT).decision,
+            "recover",
+        )
 
 
 class ExecutionMachine(RuleBasedStateMachine):

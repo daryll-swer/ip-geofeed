@@ -7,6 +7,10 @@ Status: Accepted. Extends [ADR 0004](0004-source-package.md).
 
 ## Decision
 
+Require optimisation level zero in addition to the launcher flags.
+Direct invocation with `-O` or `-OO` can otherwise remove assertions
+even with warnings treated as errors.
+
 Read a single exact final CPython release from [the pin](../../.python-version). Enforce `-I -B -bb -X dev -X warn_default_encoding -W error` at runtime, not just in CI. Disable site initialisation with `-S` for the publisher and maintenance commands and, under [ADR 0016](0016-publication-integrity.md), the CI parent. The launcher supplies the flags; runtime checks reject drift. An unraisable exception is not necessarily a normal warning: the test runner also monitors unhandled exceptions.
 
 Use hash-verified wheels and actionlint in a new ignored `.tooling/` directory. Keep strict mypy including tests, Ruff lint and formatting, complexity checks and actionlint. Use narrow, explained exceptions for necessary subprocess calls. No editable installation or global tool writes. Weekly stable release discovery is a maintenance signal, never an automatic upgrade or geofeed failure.

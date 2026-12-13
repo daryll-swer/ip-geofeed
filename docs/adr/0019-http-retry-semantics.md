@@ -35,6 +35,10 @@ URL. A destination which itself returns a transient error can impose
 its own delay. Cooldowns are per transport, not host-wide or shared
 across workflow runs.
 
+Reject invalid response framing without dropping an already parsed
+delay on a public transient or redirect response. Retain that delay
+for the selected URL and responding hop, not an uncontacted target.
+
 For overlapping delays keep the latest expiry, even if an earlier
 request ran out of time. A decimal too large to schedule is still
 a valid instruction: retain the block, do not fall back to a retry.
@@ -42,7 +46,10 @@ Diagnose `http-retry-after-budget-exceeded` separately from
 `redirect-not-allowed` or a confirmed content mismatch.
 
 Absent and malformed fields are distinct parser results. Repeated
-values are not lists of valid delays. Public transient errors keep
+values are not lists of valid delays. Treat repeats as malformed
+before any [field combination](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.3):
+joining two lines with a comma could manufacture a valid date.
+Public transient errors keep
 ordinary backoff; a redirect without a usable delay may proceed
 after validation. Neither case treats invalid syntax as a valid zero.
 Bound each active attempt to 120 seconds. If the wait cannot fit
