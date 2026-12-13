@@ -2,8 +2,10 @@
 
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from typing import Literal
 
 from ip_geofeed.authority.evidence import Evidence
+from ip_geofeed.authority.routing import RpkiState, Vrp
 from ip_geofeed.domain.networks import Network, Span, net_key
 from ip_geofeed.networking.deadlines import Deadline, FetchError
 
@@ -14,9 +16,11 @@ class _RouteChecks:
     lease: Span
     evidence: Evidence
     deadline: Deadline
-    states: dict[Network, str | None] = field(default_factory=dict)
+    states: dict[Network, RpkiState | None] = field(default_factory=dict)
     unavailable: bool = False
     invalid: bool = False
+    vrp_cover: Span | None = None
+    irr_conflict: bool = False
 
     def eligible(self, routes: Iterable[Network]) -> list[Network]:
         candidates = set()
@@ -26,7 +30,7 @@ class _RouteChecks:
                 candidates.add(route)
         return sorted(candidates, key=net_key)
 
-    def state(self, route: Network) -> str | None:
+    def state(self, route: Network) -> RpkiState | None:
         if route not in self.states:
             try:
                 state = self.evidence.rpki(route, self.deadline)
@@ -34,8 +38,16 @@ class _RouteChecks:
                 self.unavailable = True
                 state = None
             self.states[route] = state
-            self.invalid |= state is not None and state.startswith("invalid-")
+            self.invalid |= state is not None and state not in {"valid", "not-found"}
         return self.states[route]
+
+    def _remember_vrps(self, vrps: tuple[Vrp, ...]) -> None:
+        # All relevant covering VRPs contain the row and are nested CIDRs, so
+        # the least-specific span subsumes the rest for NotFound comparisons.
+        for vrp in vrps:
+            span = Span.of(vrp.prefix)
+            if span.covers(self.area) and (self.vrp_cover is None or span.covers(self.vrp_cover)):
+                self.vrp_cover = span
 
     def has_valid_vrp(self, prefix: Network) -> bool:
         # The row lookup enumerates covering VRPs, not necessarily a real announcement.
@@ -44,6 +56,7 @@ class _RouteChecks:
         except FetchError:
             self.unavailable = True
             return False
+        self._remember_vrps(discovery.vrps)
         blocks = self.eligible(
             vrp.prefix for vrp in discovery.vrps if vrp.origin == self.evidence.asn
         )
@@ -53,11 +66,30 @@ class _RouteChecks:
             except FetchError:
                 self.unavailable = True
                 continue
+            self._remember_vrps(verified.vrps)
+            # This lookup is for the potential supporting block itself, not the geographic row.
+            # NotFound contradicts the matching VRP that prompted this exact re-check.
+            self.unavailable |= verified.state == "not-found"
+            self.invalid |= verified.state not in {"valid", "not-found"}
             if verified.state == "valid" and any(
                 vrp.prefix == block and vrp.origin == self.evidence.asn for vrp in verified.vrps
             ):
                 return True
         return False
+
+    def check_irr(self, prefix: Network) -> Literal["valid", "not-found"] | None:
+        not_found = False
+        for route in self.eligible(self.evidence.irr_routes(prefix, self.deadline)):
+            state = self.state(route)
+            if state == "valid":
+                return "valid"
+            if state == "not-found":
+                not_found = True
+                # Invalid and unavailable state-only checks already block fallback.
+                # NotFound can also conflict with a VRP from a row or block lookup.
+                cover = self.vrp_cover
+                self.irr_conflict |= cover is not None and cover.covers(Span.of(route))
+        return "not-found" if not_found else None
 
 
 def supporting_route(
@@ -76,17 +108,16 @@ def supporting_route(
     if checks.has_valid_vrp(prefix):
         return "valid"
 
-    irr_not_found = False
-    for route in checks.eligible(evidence.irr_routes(prefix, deadline)):
-        state = checks.state(route)
-        if state == "valid":
-            return "valid"
-        irr_not_found |= state == "not-found"
-    if irr_not_found and not (checks.unavailable or checks.invalid):
+    irr = checks.check_irr(prefix)
+    if irr == "valid":
+        return "valid"
+    if irr == "not-found" and not (checks.unavailable or checks.invalid or checks.irr_conflict):
         # A registered route cannot cure invalid or unavailable routing evidence.
         return "irr"
     if checks.unavailable or observed is None:
         raise FetchError("lease-evidence-unavailable")
     if checks.invalid:
         return "invalid"
+    if checks.irr_conflict:
+        raise FetchError("lease-evidence-unavailable")
     return "no-irr" if have_unknown else "no-route"

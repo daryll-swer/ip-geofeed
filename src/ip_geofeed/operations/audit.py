@@ -2,6 +2,7 @@
 
 from ip_geofeed.authority.discovery import Discovery, Selection, discover
 from ip_geofeed.authority.evidence import Evidence
+from ip_geofeed.authority.routing import RpkiState
 from ip_geofeed.domain.common import InputError
 from ip_geofeed.domain.networks import Network, Span
 from ip_geofeed.domain.policy import Policy
@@ -9,6 +10,14 @@ from ip_geofeed.domain.reports import Report
 from ip_geofeed.geofeed.parser import Feed, parse_feed
 from ip_geofeed.networking.deadlines import Deadline, FetchError
 from ip_geofeed.networking.transport import Transport
+
+_RPKI_FAILURE_CODES: dict[RpkiState, tuple[str, ...]] = {
+    "valid": (),
+    "not-found": ("rpki-not-found",),
+    "invalid-asn": ("rpki-invalid-asn",),
+    "invalid-length": ("rpki-invalid-length",),
+    "invalid-asn-and-length": ("rpki-invalid-asn", "rpki-invalid-length"),
+}
 
 
 def _has_in_scope_data(choice: Selection, feed: Feed, deadline: Deadline) -> bool:
@@ -90,8 +99,8 @@ def _audit_rpki(
     for route in origins:
         try:
             state = evidence.rpki(route, deadline)
-            if state != "valid":
-                report.add("rpki", "failure", "rpki-" + state, route)
+            for code in _RPKI_FAILURE_CODES[state]:
+                report.add("rpki", "failure", code, route)
         except FetchError as exc:
             report.add("rpki", "incomplete", exc.code, route)
             if deadline.clock.now() >= deadline.end:

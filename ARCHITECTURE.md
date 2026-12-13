@@ -25,6 +25,10 @@ The POSIX [launcher](geofeed) selects the interpreter and executes [src](src/__m
 3. Treat JSON reports as untrusted input. The trusted main publisher alone receives issue-write capability. It uses a fixed GitHub origin, 120 seconds overall, 30 seconds per exchange and at most three eligible read attempts. Recheck freshness before mutations, send once, reconcile uncertain outcomes by reading. There is no atomic transaction with GitHub branch state. See [ADR 0003](docs/adr/0003-issue-reconciliation.md).
 4. Release drift is a separate maintenance finding. Never classify it as a network incident.
 
+## Routing evidence
+
+[Routing](src/ip_geofeed/authority/routing.py) checks the RIPEstat envelope and all covering payloads before deriving one typed result per route. [Evidence](src/ip_geofeed/authority/evidence.py) caches only corroborated results for the exact network within one origin's audit or discovery. [Audit](src/ip_geofeed/operations/audit.py) translates that result into zero, one or two findings. [Lease authorisation](src/ip_geofeed/authority/authorisation.py) uses the same decision on eligible supporting routes, not a requirement to announce each geographic row. See the [decision table](docs/adr/0002-independent-validation-and-publication.md#clarification-corroborating-route-evidence).
+
 ## Report handoff
 
 The two live operations emit version 1 JSON on stdout. The unprivileged [workflow adapter](tools/live_checks.py) checks the current invocation before passing each result as a separate job output. It never reads a persisted report. The adapter and the privileged publisher each apply the [same report validator](src/ip_geofeed/github/reporting.py). Only the publisher receives issue credentials. A process exit of zero alone cannot establish recovery.

@@ -1,0 +1,329 @@
+"""Offline checks for corroborated RIPEstat routing decisions."""
+
+import unittest
+from datetime import UTC, datetime
+from unittest.mock import Mock
+
+from ip_geofeed.authority.asn import as_number
+from ip_geofeed.authority.authorisation import supporting_route
+from ip_geofeed.authority.evidence import Evidence
+from ip_geofeed.authority.registration import Registration
+from ip_geofeed.domain.networks import Network, Span, network
+from ip_geofeed.domain.policy import Policy
+from ip_geofeed.domain.reports import Report
+from ip_geofeed.geofeed.parser import Feed
+from ip_geofeed.github.reporting import issue_lines
+from ip_geofeed.networking.deadlines import FetchError
+from ip_geofeed.networking.transport import Response
+from ip_geofeed.operations.audit import audit
+from tests.support import Timer, response
+
+ASN = 149794
+REVISION = "a" * 40
+URL = "https://managed.example/feed"
+V4 = network("8.8.8.0/24")
+V6 = network("2001:4860:11::/48")
+
+
+def ripe(endpoint: str, data: dict[str, object], *, status_code: object = 200) -> Response:
+    return response(
+        {
+            "status": "ok",
+            "status_code": status_code,
+            "data_call_name": endpoint,
+            "data": {"resource": f"AS{ASN}", **data},
+        }
+    )
+
+
+def roa(prefix: str, origin: object, maximum: object) -> dict[str, object]:
+    return {"prefix": prefix, "origin": origin, "max_length": maximum}
+
+
+def validation(route: Network, status: object, *vrps: dict[str, object]) -> Response:
+    return ripe(
+        "rpki-validation",
+        {"prefix": str(route), "status": status, "validating_roas": list(vrps)},
+    )
+
+
+def irr_object(route: Network) -> str:
+    kind = "route" if route.version == 4 else "route6"
+    return f"% APNIC\n\n{kind}: {route}\norigin: AS{ASN}\nsource: APNIC\n"
+
+
+def audit_route(timer: Timer, route: Network, validation_reply: Response) -> Report:
+    transport = Mock()
+    transport.ports = frozenset()
+    transport.get.side_effect = [
+        ripe(
+            "bgp-state",
+            {
+                "timestamp": datetime.fromtimestamp(timer.clock.wall(), UTC).isoformat(),
+                "nr_routes": 1,
+                "bgp_state": [
+                    {"target_prefix": str(route), "source_id": "01-8.8.4.4", "path": [210, ASN]}
+                ],
+            },
+        ),
+        validation_reply,
+        Response(200, f"{route},,,,\r\n".encode("ascii"), {}, URL),
+    ]
+    evidence = Mock(wraps=Evidence(transport, ASN))
+    evidence.transport = transport
+    evidence.as_registrant.return_value = "ORG-OWNER"
+    registration = Registration(Span.of(route), "ORG-OWNER", (URL,))
+    evidence.ranges.return_value = ([registration], registration)
+    report = Report("audit", REVISION)
+    report.done("input")
+    audit(
+        Feed({route: ("", "", "", "")}, ()),
+        Policy((), frozenset()),
+        evidence,
+        timer.deadline,
+        report,
+    )
+    return report
+
+
+class RoutingCorroborationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.timer = Timer()
+        self.transport = Mock()
+        self.evidence = Evidence(self.transport, ASN)
+
+    def test_asn_accepts_only_supported_nonzero_forms(self) -> None:
+        for value in (1, "AS1", "1", 4294967295, "AS4294967295"):
+            with self.subTest(value=value):
+                self.assertGreater(as_number(value), 0)
+        invalid = (True, False, 0, "0", "AS0", 149794.0, 4294967296, "4294967296", "AS 1", "\uff11")
+        for invalid_value in invalid:
+            with self.subTest(value=invalid_value), self.assertRaises(ValueError):
+                as_number(invalid_value)
+
+    def test_as0_is_accepted_only_as_an_exact_roa_origin(self) -> None:
+        for origin in (0, "0", "AS0"):
+            with self.subTest(origin=origin):
+                self.transport.get.return_value = validation(
+                    V4, "invalid_asn", roa(str(V4), origin, 24)
+                )
+                self.evidence.rpki_cache.clear()
+                evidence = self.evidence.rpki_evidence(V4, self.timer.deadline)
+                self.assertEqual(evidence.state, "invalid-asn")
+                self.assertEqual(evidence.vrps[0].origin, 0)
+        for invalid_origin in (False, True, 0.0, 149794.0, "AS00", "00"):
+            with self.subTest(origin=invalid_origin):
+                self.transport.get.return_value = validation(
+                    V4, "invalid_asn", roa(str(V4), invalid_origin, 24)
+                )
+                self.evidence.rpki_cache.clear()
+                with self.assertRaisesRegex(FetchError, "malformed-rpki-evidence"):
+                    self.evidence.rpki(V4, self.timer.deadline)
+                self.assertNotIn(V4, self.evidence.rpki_cache)
+
+    def test_envelope_and_counts_require_json_integers(self) -> None:
+        snapshot = {
+            "timestamp": datetime.fromtimestamp(self.timer.clock.wall(), UTC).isoformat(),
+            "nr_routes": 0,
+            "bgp_state": [],
+        }
+        for status_code in (200.0, "200", True):
+            with self.subTest(status_code=status_code):
+                self.transport.get.return_value = ripe(
+                    "bgp-state", snapshot, status_code=status_code
+                )
+                with self.assertRaisesRegex(FetchError, "malformed-ripestat-envelope"):
+                    self.evidence.observations(self.timer.deadline)
+        for count in (0.0, "0", False):
+            with self.subTest(count=count):
+                self.transport.get.return_value = ripe("bgp-state", dict(snapshot, nr_routes=count))
+                with self.assertRaisesRegex(FetchError, "malformed-bgp-observation"):
+                    self.evidence.observations(self.timer.deadline)
+        for maximum in (24.0, "24", False):
+            with self.subTest(maximum=maximum):
+                self.transport.get.return_value = validation(
+                    V4, "valid", roa(str(V4), ASN, maximum)
+                )
+                with self.assertRaisesRegex(FetchError, "malformed-rpki-evidence"):
+                    self.evidence.rpki(V4, self.timer.deadline)
+
+    def test_contradictory_reason_is_incomplete_and_never_cached(self) -> None:
+        foreign = roa("8.8.0.0/16", 15169, 16)
+        too_long = roa("8.8.0.0/16", ASN, 16)
+        valid = roa(str(V4), ASN, 24)
+        for status, vrps in (
+            ("invalid_length", (foreign,)),
+            ("invalid_asn", (too_long,)),
+            ("unknown", (foreign,)),
+            ("invalid_asn", ()),
+            ("valid", (foreign,)),
+            ("invalid_asn", (foreign, too_long, valid)),
+            ("valid", (valid, roa(str(V6), ASN, 48))),
+        ):
+            with self.subTest(status=status, vrps=vrps):
+                self.evidence.rpki_cache.clear()
+                self.transport.get.return_value = validation(V4, status, *vrps)
+                with self.assertRaisesRegex(FetchError, "malformed-rpki-evidence"):
+                    self.evidence.rpki(V4, self.timer.deadline)
+                self.assertNotIn(V4, self.evidence.rpki_cache)
+        self.transport.get.return_value = validation(
+            V4, "valid", foreign, too_long, roa(str(V4), "AS0", 24), valid
+        )
+        self.assertEqual(self.evidence.rpki(V4, self.timer.deadline), "valid")
+        calls = self.transport.get.call_count
+        self.assertEqual(self.evidence.rpki(V4, self.timer.deadline), "valid")
+        self.assertEqual(self.transport.get.call_count, calls)
+
+    def test_mixed_labels_produce_both_failures_in_audit_order(self) -> None:
+        for route, block in ((V4, "8.8.0.0/16"), (V6, "2001:4860::/32")):
+            for label in ("invalid_asn", "invalid_length"):
+                with self.subTest(route=route, label=label):
+                    maximum = network(block).prefixlen
+                    foreign = roa(block, "AS0", maximum)
+                    too_long = roa(block, ASN, maximum)
+                    vrps = (foreign, too_long) if label == "invalid_asn" else (too_long, foreign)
+                    report = audit_route(self.timer, route, validation(route, label, *vrps))
+                    self.assertEqual(report.outcome, "failure")
+                    self.assertEqual(report.stages["rpki"], "failure")
+                    self.assertEqual(
+                        [
+                            (row["code"], row["prefix"])
+                            for row in report.findings
+                            if row["stage"] == "rpki"
+                        ],
+                        [("rpki-invalid-asn", str(route)), ("rpki-invalid-length", str(route))],
+                    )
+                    complete, lines = issue_lines(report.serialise(), "audit", REVISION)
+                    self.assertFalse(complete)
+                    self.assertTrue(any("rpki-invalid-asn" in line for line in lines))
+                    self.assertTrue(any("rpki-invalid-length" in line for line in lines))
+
+    def test_bad_lease_evidence_does_not_fall_back_to_irr(self) -> None:
+        bad = validation(V4, "invalid_length", roa(str(V4), "AS0", 24))
+        self.transport.get.return_value = bad
+        self.transport.whois.return_value = (
+            "% APNIC\n\nroute: 8.8.8.0/24\norigin: AS149794\nsource: APNIC\n"
+        )
+        with self.assertRaisesRegex(FetchError, "lease-evidence-unavailable"):
+            supporting_route(V4, Span.of(V4), (V4,), self.evidence, self.timer.deadline)
+        self.assertNotIn(V4, self.evidence.rpki_cache)
+        report = audit_route(self.timer, V4, bad)
+        self.assertEqual(report.stages["rpki"], "incomplete")
+        self.assertIn(
+            {
+                "stage": "rpki",
+                "severity": "incomplete",
+                "code": "malformed-rpki-evidence",
+                "prefix": str(V4),
+            },
+            report.findings,
+        )
+
+    def test_invalid_supporting_block_beats_irr_only_but_not_independent_validity(self) -> None:
+        row = network("8.8.8.1")
+        route = network("8.8.8.0/25")
+        self.transport.whois.return_value = (
+            "% APNIC\n\nroute: 8.8.8.0/25\norigin: AS149794\nsource: APNIC\n"
+        )
+        for route_reply, expected in (
+            (validation(route, "unknown"), "invalid"),
+            (validation(route, "valid", roa(str(route), ASN, 25)), "valid"),
+        ):
+            with self.subTest(expected=expected):
+                self.evidence.rpki_cache.clear()
+                self.transport.get.side_effect = [
+                    validation(row, "invalid_length", roa(str(V4), ASN, 24)),
+                    validation(V4, "invalid_asn", roa(str(V4), "AS0", 24)),
+                    route_reply,
+                ]
+                self.assertEqual(
+                    supporting_route(row, Span.of(V4), (), self.evidence, self.timer.deadline),
+                    expected,
+                )
+
+    def test_irr_not_found_conflicts_with_covering_vrp_in_either_lookup_order(self) -> None:
+        for block, row in ((V4, network("8.8.8.0/25")), (V6, network("2001:4860:11::/49"))):
+            covering = validation(row, "invalid_length", roa(str(block), ASN, block.prefixlen))
+            not_found = validation(block, "unknown")
+            self.transport.whois.return_value = irr_object(block)
+            for observed in ((), (block,)):
+                with self.subTest(block=block, observed=observed):
+                    self.evidence.rpki_cache.clear()
+                    self.transport.get.reset_mock()
+                    self.transport.get.side_effect = (
+                        [not_found, covering] if observed else [covering, not_found]
+                    )
+                    with self.assertRaisesRegex(FetchError, "lease-evidence-unavailable"):
+                        supporting_route(
+                            row, Span.of(block), observed, self.evidence, self.timer.deadline
+                        )
+                    self.assertEqual(self.transport.get.call_count, 2)
+
+    def test_foreign_vrp_blocks_covered_not_found_but_not_a_parent(self) -> None:
+        row = network("8.8.8.0/25")
+        self.transport.whois.return_value = irr_object(V4)
+        for cover in (V4, row):
+            with self.subTest(cover=cover):
+                self.evidence.rpki_cache.clear()
+                self.transport.get.side_effect = [
+                    validation(row, "invalid_asn", roa(str(cover), "AS0", cover.prefixlen)),
+                    validation(V4, "unknown"),
+                ]
+                if cover == V4:
+                    with self.assertRaisesRegex(FetchError, "lease-evidence-unavailable"):
+                        supporting_route(row, Span.of(V4), (), self.evidence, self.timer.deadline)
+                else:
+                    self.assertEqual(
+                        supporting_route(row, Span.of(V4), (), self.evidence, self.timer.deadline),
+                        "irr",
+                    )
+
+    def test_covering_vrp_seen_on_supporting_recheck_also_blocks_not_found(self) -> None:
+        row = network("8.8.8.1")
+        block = network("8.8.8.0/25")
+        self.transport.whois.return_value = irr_object(V4)
+        self.transport.get.side_effect = [
+            validation(row, "invalid_length", roa(str(block), ASN, 25)),
+            validation(block, "valid", roa(str(V4), ASN, 25)),
+            validation(V4, "unknown"),
+        ]
+        with self.assertRaisesRegex(FetchError, "lease-evidence-unavailable"):
+            supporting_route(row, Span.of(V4), (), self.evidence, self.timer.deadline)
+
+    def test_missing_supporting_payload_requires_independently_valid_evidence(self) -> None:
+        row = network("8.8.8.0/30")
+        block = network("8.8.8.0/25")
+        for parent_status in (None, "unknown", "valid"):
+            with self.subTest(parent_status=parent_status):
+                self.evidence.rpki_cache.clear()
+                replies = [
+                    validation(row, "invalid_length", roa(str(block), ASN, 25)),
+                    validation(block, "unknown"),
+                ]
+                if parent_status is None:
+                    self.transport.whois.return_value = "% APNIC\n%ERROR:101: no entries found\n"
+                else:
+                    self.transport.whois.return_value = irr_object(V4)
+                    payloads = [roa(str(V4), ASN, 24)] if parent_status == "valid" else []
+                    replies.append(validation(V4, parent_status, *payloads))
+                self.transport.get.side_effect = replies
+                if parent_status == "valid":
+                    self.assertEqual(
+                        supporting_route(row, Span.of(V4), (), self.evidence, self.timer.deadline),
+                        "valid",
+                    )
+                else:
+                    with self.assertRaisesRegex(FetchError, "lease-evidence-unavailable"):
+                        supporting_route(row, Span.of(V4), (), self.evidence, self.timer.deadline)
+
+    def test_second_irr_not_found_cannot_mask_a_conflicting_candidate(self) -> None:
+        row = network("8.8.8.0/30")
+        block = network("8.8.8.0/25")
+        self.transport.whois.return_value = f"{irr_object(V4)}\n{irr_object(block)}"
+        self.transport.get.side_effect = [
+            validation(row, "invalid_asn", roa(str(block), "AS0", 25)),
+            validation(V4, "unknown"),
+            validation(block, "unknown"),
+        ]
+        with self.assertRaisesRegex(FetchError, "lease-evidence-unavailable"):
+            supporting_route(row, Span.of(V4), (), self.evidence, self.timer.deadline)
