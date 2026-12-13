@@ -27,5 +27,5 @@ jobs:
       - name: Check for newer stable Python
         shell: bash
         run: |
-          (python -B scripts/runtime_pin.py && python -B scripts/check_python_release.py) 2>&1 \
+          ./geofeed check-runtime 2>&1 \
             | tee -a "$GITHUB_STEP_SUMMARY"

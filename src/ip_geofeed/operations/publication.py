@@ -1,0 +1,163 @@
+"""Run a live authority audit or verify an accepted geofeed publication."""
+
+import argparse
+import json
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+from ip_geofeed import runtime
+from ip_geofeed.authority.asn import as_number
+from ip_geofeed.authority.discovery import Discovery, discover
+from ip_geofeed.authority.evidence import Evidence
+from ip_geofeed.domain.common import InputError
+from ip_geofeed.domain.networks import Network
+from ip_geofeed.domain.policy import Policy
+from ip_geofeed.domain.reports import SHA, Report
+from ip_geofeed.geofeed.files import POLICY_PATH, accepted_blob, load_policy, read_bounded
+from ip_geofeed.geofeed.parser import Feed, parse_feed
+from ip_geofeed.github.currency import current_main, repository_name
+from ip_geofeed.networking.deadlines import Clock, Deadline, FetchError
+from ip_geofeed.networking.transport import Transport
+from ip_geofeed.operations.audit import audit
+from ip_geofeed.publication.verification import WINDOW, verify_publication
+
+AUDIT_SECONDS = 15 * 60
+EXIT = {"pass": 0, "warning": 0, "failure": 1, "incomplete": 2, "superseded": 3}
+_REPOSITORY = "daryll-swer/ip-geofeed"
+_ASN = "149794"
+
+
+@dataclass(frozen=True)
+class _Arguments:
+    geofeed: Path
+    policy: Path
+    asn: int
+    repository: str
+    revision: str | None
+    json_report: Path | None
+
+
+def _arguments(mode: str, argv: list[str]) -> _Arguments:
+    command = "audit" if mode == "audit" else "verify-publication"
+    parser = argparse.ArgumentParser(prog=f"geofeed {command}", description=__doc__)
+    if mode not in {"audit", "publication"}:
+        parser.error("invalid operation mode")
+    parser.add_argument("--geofeed", type=Path, default=Path("geofeed.csv"))
+    parser.add_argument("--policy", type=Path, default=POLICY_PATH)
+    parser.add_argument("--asn", default=_ASN)
+    parser.add_argument("--repository", default=_REPOSITORY, help="GitHub owner/repository")
+    parser.add_argument("--revision", help="Accepted commit SHA, required for publication")
+    parser.add_argument("--json-report", type=Path, help="Write the versioned JSON report")
+    args = parser.parse_args(argv)
+    if args.revision is not None and not SHA.fullmatch(args.revision):
+        parser.error("--revision must be a full lowercase commit SHA")
+    if mode == "publication" and args.revision is None:
+        parser.error("publication requires --revision")
+    try:
+        asn = as_number(args.asn)
+        repository_name(args.repository)
+    except ValueError:
+        parser.error("invalid ASN or repository")
+    return _Arguments(
+        args.geofeed, args.policy, asn, args.repository, args.revision, args.json_report
+    )
+
+
+def _discover_publication(
+    feed: Feed, policy: Policy, transport: Transport, asn: int, budget: Deadline, status: Report
+) -> Discovery:
+    evidence = Evidence(transport, asn)
+    observed: tuple[Network, ...] | None = None
+    attempted = False
+
+    def origins() -> tuple[Network, ...] | None:
+        # Publication needs observations only for a lease and at most once per discovery.
+        nonlocal observed, attempted
+        if not attempted:
+            attempted = True
+            try:
+                observed = evidence.observations(budget).prefixes
+            except FetchError:
+                return None
+        return observed
+
+    return discover(feed, policy, evidence, budget, status, origins)
+
+
+def _local_input(
+    mode: str, args: _Arguments, deadline: Deadline, report: Report
+) -> tuple[Policy, bytes, Feed] | None:
+    try:
+        policy = load_policy(args.policy)
+        raw = read_bounded(args.geofeed)
+        feed = parse_feed(raw, own=True, check_budget=deadline.remaining)
+        if mode == "publication" and (args.revision is None or raw != accepted_blob(args.revision)):
+            raise InputError("candidate-not-accepted-revision")
+        for code, _ in feed.warnings:
+            report.add("input", "warning", code)
+        report.done("input")
+    except OSError:
+        report.add("input", "incomplete", "local-file-unavailable")
+    except InputError as exc:
+        severity = "incomplete" if exc.code.endswith("-limit") else "failure"
+        report.add("input", severity, exc.code)
+    except FetchError as exc:
+        report.add("input", "incomplete", exc.code)
+    else:
+        return policy, raw, feed
+    return None
+
+
+def _run_checks(
+    mode: str,
+    args: _Arguments,
+    candidate: tuple[Policy, bytes, Feed],
+    deadline: Deadline,
+    report: Report,
+) -> None:
+    policy, raw, feed = candidate
+    try:
+        deadline.remaining()
+        transport = Transport(policy.https_ports)
+        if mode == "audit":
+            audit(feed, policy, Evidence(transport, args.asn), deadline, report)
+        else:
+            revision = args.revision
+            if revision is None:
+                raise FetchError("accepted-feed-unavailable")
+            verify_publication(
+                raw,
+                lambda budget, status: _discover_publication(
+                    feed, policy, transport, args.asn, budget, status
+                ),
+                lambda budget: current_main(transport, args.repository, revision, budget),
+                transport,
+                deadline,
+                report,
+            )
+    except OSError:
+        report.add("authority", "incomplete", "transport-initialisation-unavailable")
+    except FetchError as exc:
+        report.add("authority", "incomplete", exc.code)
+
+
+def main(mode: str, argv: list[str]) -> int:
+    """Run audit or publication mode and emit the versioned report and status."""
+    runtime.require_runtime()
+    args = _arguments(mode, argv)
+    report = Report(mode, args.revision)
+    clock = Clock()
+    deadline = Deadline(clock, clock.now() + (AUDIT_SECONDS if mode == "audit" else WINDOW))
+    candidate = _local_input(mode, args, deadline, report)
+    if candidate is not None and report.stages["input"] in {"pass", "warning"}:
+        _run_checks(mode, args, candidate, deadline, report)
+    document = json.dumps(report.document(), ensure_ascii=True, separators=(",", ":"))
+    if args.json_report:
+        try:
+            args.json_report.write_text(document + "\n", encoding="ascii")
+        except OSError:
+            print("ERROR: report-file-unavailable", file=sys.stderr)
+            return EXIT["incomplete"]
+    print(document)
+    return EXIT[report.outcome]

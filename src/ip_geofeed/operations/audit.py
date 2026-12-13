@@ -1,0 +1,111 @@
+"""Orchestrate observed-route, registry authority and fetched-feed checks."""
+
+from ip_geofeed.authority.discovery import Discovery, Selection, discover
+from ip_geofeed.authority.evidence import Evidence
+from ip_geofeed.domain.common import InputError
+from ip_geofeed.domain.networks import Network, Span
+from ip_geofeed.domain.policy import Policy
+from ip_geofeed.domain.reports import Report
+from ip_geofeed.geofeed.parser import Feed, parse_feed
+from ip_geofeed.networking.deadlines import Deadline, FetchError
+from ip_geofeed.networking.transport import Transport
+
+
+def _has_in_scope_data(choice: Selection, feed: Feed, deadline: Deadline) -> bool:
+    for row in feed.rows:
+        deadline.remaining()
+        row_span = Span.of(row)
+        if choice.registration.covers(row_span) and choice.cell.overlaps(row_span):
+            return True
+    return False
+
+
+def _audit_feed(
+    choices: list[Selection], transport: Transport, deadline: Deadline, report: Report
+) -> None:
+    response = transport.get(choices[0].url, deadline)
+    if response.status != 200:
+        report.add("feeds", "failure", "feed-http-status", choices[0].prefix)
+        return
+    parsed = parse_feed(
+        response.body,
+        own=any(not choice.delegated for choice in choices),
+        check_budget=deadline.remaining,
+    )
+    deadline.remaining()
+    for code in sorted({code for code, _ in parsed.warnings}):
+        report.add("feeds", "warning", code, choices[0].prefix)
+    for choice in choices:
+        deadline.remaining()
+        # Ignore out-of-registration rows; never require candidate membership.
+        if choice.delegated and not _has_in_scope_data(choice, parsed, deadline):
+            report.add("feeds", "warning", "delegated-feed-has-no-in-scope-data", choice.prefix)
+
+
+def audit_feeds(
+    discovery: Discovery, transport: Transport, deadline: Deadline, report: Report
+) -> None:
+    """Validate selected remote feeds independently of proposed rows."""
+    if not discovery.selected:
+        return
+    grouped: dict[str, list[Selection]] = {}
+    for choice in discovery.selected:
+        grouped.setdefault(choice.url, []).append(choice)
+    for choices in grouped.values():
+        try:
+            _audit_feed(choices, transport, deadline, report)
+        except InputError as exc:
+            severity = "incomplete" if exc.code.endswith("-limit") else "failure"
+            report.add("feeds", severity, "fetched-" + exc.code, choices[0].prefix)
+        except FetchError as exc:
+            report.add("feeds", "incomplete", exc.code, choices[0].prefix)
+            if deadline.clock.now() >= deadline.end:
+                break
+    report.done("feeds")
+
+
+def _audit_observations(
+    evidence: Evidence, deadline: Deadline, report: Report
+) -> tuple[Network, ...] | None:
+    try:
+        observed = evidence.observations(deadline)
+    except FetchError as exc:
+        report.add("bgp", "incomplete", exc.code)
+        return None
+    report.observations = {
+        "scope": "ripe-ris-bgp-state",
+        "timestamp": observed.timestamp,
+        "collectors": observed.collectors,
+        "matching_paths": observed.matching_paths,
+        "prefixes": len(observed.prefixes),
+    }
+    if not observed.prefixes:
+        report.add("bgp", "warning", "no-observed-origin-routes")
+    report.done("bgp")
+    return observed.prefixes
+
+
+def _audit_rpki(
+    origins: tuple[Network, ...], evidence: Evidence, deadline: Deadline, report: Report
+) -> None:
+    for route in origins:
+        try:
+            state = evidence.rpki(route, deadline)
+            if state != "valid":
+                report.add("rpki", "failure", "rpki-" + state, route)
+        except FetchError as exc:
+            report.add("rpki", "incomplete", exc.code, route)
+            if deadline.clock.now() >= deadline.end:
+                break
+    report.done("rpki")
+
+
+def audit(
+    feed: Feed, policy: Policy, evidence: Evidence, deadline: Deadline, report: Report
+) -> None:
+    """Audit observed routes, registry authority and selected feeds within one budget."""
+    origins = _audit_observations(evidence, deadline, report)
+    if origins:
+        _audit_rpki(origins, evidence, deadline, report)
+    discovered = discover(feed, policy, evidence, deadline, report, lambda: origins)
+    audit_feeds(discovered, evidence.transport, deadline, report)

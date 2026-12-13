@@ -26,19 +26,15 @@ jobs:
           python-version-file: .python-version
 
       - name: Bootstrap pinned dependencies and tools
-        run: python -I -B scripts/bootstrap.py
+        run: ./geofeed bootstrap
 
-      - name: Validate candidate and show location changes
+      - name: Validate candidate and policy
+        run: ./geofeed validate
+
+      - name: Compare with the previous publication
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: .tooling/bin/python -B scripts/validate_geofeed.py geofeed.csv --base-revision="$BASE_SHA"
+        run: ./geofeed compare --base-revision="$BASE_SHA"
 
-      - name: Run offline tests
-        run: .tooling/bin/python -B -bb -X dev -X warn_default_encoding -W error -m unittest discover -s tests
-
-      - name: Check code and workflow quality
-        run: |
-          .tooling/bin/ruff check scripts tests
-          .tooling/bin/ruff format --check scripts tests
-          .tooling/bin/mypy scripts
-          .tooling/bin/actionlint -shellcheck= -pyflakes= .github/workflows/*.yml
+      - name: Run offline checks and report coverage
+        run: ./geofeed check

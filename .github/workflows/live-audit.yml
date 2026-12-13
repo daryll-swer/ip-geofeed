@@ -37,18 +37,19 @@ jobs:
 
       - name: Install pinned ISO data
         run: |
-          python -B scripts/runtime_pin.py
-          python -B -m venv .venv
-          .venv/bin/python -B -m pip install --require-hashes --only-binary=:all: --no-deps -r requirements.txt
+          python -I -B -bb -X dev -X warn_default_encoding -W error -m venv --without-pip .tooling
+          python -I -B -bb -X dev -X warn_default_encoding -W error -m pip --python .tooling/bin/python install \
+            --no-cache-dir --no-compile --require-hashes --only-binary=:all: --no-deps -r requirements.txt
 
       - name: Audit and verify accepted publication
         id: checks
         run: |
           run_check() {
-            local mode="$1" status=0
+            local mode="$1" command="$1" status=0
+            if [[ "$mode" == publication ]]; then command=verify-publication; fi
             local file="$RUNNER_TEMP/geofeed-$mode.json"
             shift
-            .venv/bin/python -B scripts/check_authority.py --mode "$mode" --asn 149794 \
+            ./geofeed "$command" --asn 149794 \
               --revision "$GITHUB_SHA" --json-report "$file" "$@" || status=$?
             if [[ -s "$file" ]]; then
               printf '%s=%s\n' "$mode" "$(<"$file")" >> "$GITHUB_OUTPUT"
@@ -88,12 +89,9 @@ jobs:
         with:
           python-version-file: .python-version
 
-      - name: Verify runtime
-        run: python -B scripts/runtime_pin.py
-
       - name: Reconcile tracking issue
         env:
           AUDIT_REPORT: ${{ needs.live.outputs.audit }}
           PUBLICATION_REPORT: ${{ needs.live.outputs.publication }}
           GH_ISSUE_TOKEN: ${{ github.token }}
-        run: python -B scripts/update_issue.py --apply
+        run: ./geofeed reconcile-issue --apply

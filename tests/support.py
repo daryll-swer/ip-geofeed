@@ -1,12 +1,10 @@
+"""Deterministic clocks, responses and reports shared by offline suites."""
+
 import json
-import sys
-from pathlib import Path
 
-# Direct execution and unittest discovery both import these flat script modules.
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-
-from report import Report
-from transport import Clock, Deadline, Response
+from ip_geofeed.domain.reports import Report
+from ip_geofeed.networking.deadlines import Clock, Deadline
+from ip_geofeed.networking.transport import Response
 
 
 class Timer:
@@ -20,7 +18,7 @@ class Timer:
 
 
 def response(value: object, *, status: int = 200, url: str = "https://data.example/") -> Response:
-    return Response(status, json.dumps(value).encode(), {}, url)
+    return Response(status, json.dumps(value).encode("utf-8"), {}, url)
 
 
 def report_json(mode: str, revision: str, severity: str | None = None) -> str:
