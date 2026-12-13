@@ -67,14 +67,18 @@ def _literal_import(node: ast.Call) -> str | None:
         if isinstance(func, ast.Attribute)
         else ""
     )
-    if name in {"__import__", "import_module"} and node.args:
-        argument = node.args[0]
+    if name in {"__import__", "import_module", "load_checkout_package"}:
+        argument = (
+            node.args[0]
+            if node.args
+            else next((keyword.value for keyword in node.keywords if keyword.arg == "name"), None)
+        )
         if isinstance(argument, ast.Constant) and isinstance(argument.value, str):
             return argument.value
     return None
 
 
-def imports(tree: ast.Module, known: set[str]) -> Iterator[tuple[int, str]]:
+def imports(tree: ast.AST, known: set[str]) -> Iterator[tuple[int, str]]:
     # Include local and type-checking imports: both can create a dependency cycle.
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -189,6 +193,58 @@ class ArchitectureTests(unittest.TestCase):
                 roots = {name.partition(".")[0] for name in reachable_imports(entry, deps)}
                 self.assertEqual(roots - sys.stdlib_module_names - {"ip_geofeed"}, set())
 
+    def test_offline_validation_and_comparison_do_not_reach_live_adapters(self) -> None:
+        deps = dependency_map(checkout_modules())
+        entry = "ip_geofeed.geofeed.comparison"
+        self.assertIn(entry, deps)
+        adapters = {"ip_geofeed.networking", "ip_geofeed.authority", "ip_geofeed.github"}
+        leaks = sorted(
+            name
+            for name in reachable_imports(entry, deps)
+            if ".".join(name.split(".", 2)[:2]) in adapters
+        )
+        self.assertEqual(leaks, [], "offline commands reach live adapters")
+
+    def test_unprivileged_live_commands_do_not_reach_issue_mutation(self) -> None:
+        deps = dependency_map(checkout_modules())
+        for entry in (
+            "ip_geofeed.operations.audit",
+            "ip_geofeed.operations.publication",
+            "tools.live_checks",
+        ):
+            with self.subTest(entry=entry):
+                self.assertIn(entry, deps)
+                self.assertNotIn("ip_geofeed.github.issues", reachable_imports(entry, deps))
+
+    def test_source_never_imports_developer_packages_outside_cli_dispatch(self) -> None:
+        modules = checkout_modules()
+        deps = dependency_map(modules)
+        cli = "ip_geofeed.cli"
+        cli_tree = ast.parse(modules[cli].read_bytes(), filename=str(modules[cli]))
+        known = set(deps)
+        # Only the lazy function body may load the explicit tools, not defaults,
+        # decorators, module scope, or the operational dispatch branch.
+        dispatch_imports = {
+            edge
+            for node in cli_tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "_developer"
+            for statement in node.body
+            for edge in imports(statement, known)
+        }
+        tools = {"tools", "tools.bootstrap", "tools.live_checks", "tools.verification"}
+        for source, path in modules.items():
+            if not path.is_relative_to(ROOT / "src"):
+                continue
+            for line, target in deps[source]:
+                if target.partition(".")[0] in {"tools", "tests"}:
+                    with self.subTest(module=source, line=line, target=target):
+                        self.assertTrue(
+                            source == cli
+                            and target in tools
+                            and (line, target) in dispatch_imports,
+                            "dependency on a developer package outside explicit CLI tooling dispatch",
+                        )
+
     def test_domain_does_not_depend_on_adapters_or_third_party_packages(self) -> None:
         deps = dependency_map(checkout_modules())
         domain = "ip_geofeed.domain"
@@ -209,6 +265,10 @@ class ArchitectureTests(unittest.TestCase):
             "def lazy():\n"
             "    import transport as old\n"
             "    from . import evidence\n"
+            "    load_checkout_package('tests')\n"
+            "    load_checkout_package(name='tests')\n"
+            "    importlib.import_module(name='ip_geofeed.github.issues')\n"
+            "    __import__(fromlist=(), name='ip_geofeed.github.issues')\n"
             "    return importlib.import_module('scripts.feed')\n"
         )
         self.assertEqual(
@@ -218,6 +278,10 @@ class ArchitectureTests(unittest.TestCase):
                 (1, "ip_geofeed.runtime"),
                 (3, "transport"),
                 (4, "."),
-                (5, "scripts.feed"),
+                (5, "tests"),
+                (6, "tests"),
+                (7, "ip_geofeed.github.issues"),
+                (8, "ip_geofeed.github.issues"),
+                (9, "scripts.feed"),
             },
         )
