@@ -16,7 +16,7 @@ The publication follows the repository's `main` branch. APNIC registration suppl
 | Live audit | Check APNIC authority, selected feeds and observed AS149794 route authorisation | Non-blocking |
 | Publication verification | Compare managed published feeds with accepted file bytes | Post-publication, non-blocking |
 
-New prefixes need not already be published or visible in BGP. Owned address space may be dormant or leased to another ASN. Third-party address space needs routing-authorisation evidence within the actual leased range.
+The live audit checks registry authority even for new prefixes that are not yet published or visible in BGP. Owned address space may be dormant or leased to another ASN. Third-party address space needs routing-authorisation evidence within the actual leased range.
 
 Blank location fields are intentional for some prefixes. Postal codes and nested, more-specific location entries are preserved. Actual geographic accuracy remains the operator's responsibility.
 
@@ -32,7 +32,7 @@ Use Git and the exact final CPython release in [`.python-version`](.python-versi
 ./geofeed check
 ```
 
-`bootstrap` downloads and installs hash-pinned wheels and actionlint into a new `.tooling/` directory without installing global packages. Skip it for an existing working environment. To rebuild, inspect and move the old directory aside first; setup refuses an existing path, including a partial installation.
+`bootstrap` downloads and installs hash-pinned wheels and actionlint into a new `.tooling/` directory without installing global packages. Rebuild after development dependency changes, including the [workflow parser](docs/adr/0010-workflow-contracts.md). Inspect and move the old directory aside first; setup refuses an existing path, including a partial installation.
 
 `validate` uses the pinned ISO dataset offline. Run `check` in a Git checkout. It runs offline, with Ruff and mypy caches under `.tooling/`. The statement coverage thresholds are mandatory; the bytecode branch figure is diagnostic. See [verification](docs/adr/0005-strict-verification.md#reading-the-measurements) and the [maintenance guide](AGENTS.md#maintenance) for individual test suites.
 
@@ -44,9 +44,11 @@ This separate check contacts external services. Run it only with approval for ne
 ./geofeed audit --asn 149794
 ```
 
-The audit and publication commands emit one JSON line on stdout. The former `--json-report` file option has been removed. Automation should capture stdout and the exit status separately. Treat missing output as incomplete, never as a pass.
+The audit and publication commands emit one **version 2** JSON line on stdout. Capture it with the exit status from the same invocation. Version 1 is no longer accepted. A warning and a pass both exit 0; only a pass establishes successful evaluation. Missing output or unfinished work is incomplete.
 
-A valid BGP snapshot with no observed routes produces a warning. It does not prove an outage or successful RPKI validation. When routes are observed, missing RPKI results make the audit incomplete, even if another check only warned. A confirmed invalid route can have both an origin and a length finding. See [routing outcomes](docs/adr/0002-independent-validation-and-publication.md#clarification-corroborating-route-evidence) and the [report contract](docs/adr/0008-live-reports.md).
+Each stage reports its execution state separately from findings. For example, evaluating six of seven observed prefixes is incomplete even if all six are valid. Check the expected, attempted and evaluated counts, and the reason for any skip. See the [report decision table](docs/adr/0009-execution-evidence.md#decision-table).
+
+A valid BGP snapshot with no observed routes produces a warning. It does not prove an outage or successful RPKI validation. A confirmed invalid route can have both an origin and a length finding. See [routing outcomes](docs/adr/0002-independent-validation-and-publication.md#clarification-corroborating-route-evidence).
 
 ## Publication and Limitations
 

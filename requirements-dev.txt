@@ -1,5 +1,8 @@
 -r requirements.txt
 
+# Pure-Python YAML parser for offline workflow contracts.
+ruamel.yaml==0.19.1 --hash=sha256:27592957fedf6e0b62f281e96effd28043345e0e66001f97683aa9a40c667c93
+
 # CPython 3.15 wheels for macOS arm64 and glibc Linux amd64.
 # Update pins from the corresponding release files on PyPI.
 ruff==0.17.7 \

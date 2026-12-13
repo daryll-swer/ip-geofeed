@@ -33,6 +33,7 @@ These are descriptive links, not validator inputs or fallback URLs. Discover app
 - `.github/workflows/live-audit.yml` (Live geofeed checks): audit on PRs; publication and reporting only on trusted main events.
 - `.github/workflows/python-maintenance.yml` (Python maintenance): weekly or manual interpreter check, independent of geofeed results.
 - `docs/adr/0003-issue-reconciliation.md`: reporting decisions, failure handling and race limits.
+- [ADR 0009](docs/adr/0009-execution-evidence.md): v2 report decision table, accounting and recovery. [ADR 0010](docs/adr/0010-workflow-contracts.md): offline workflow contracts.
 - `docs/adr/0002-independent-validation-and-publication.md`: current design, trust boundaries and accepted limitations.
 - `PLANS.md`: current implementation state, verification and next action.
 
@@ -58,7 +59,7 @@ A live audit checks discovered authority, selected feeds and observed routes. Pu
 
 Missing evidence is not a pass. Report warnings, failures, incomplete checks and supersession distinctly. A valid empty BGP response warns and records RPKI not evaluated. Owned space lacking all applicable geofeed references warns as undiscoverable; do not invent a URL.
 
-For positive observation counts, require RPKI evidence even when another stage warns. Check both the producer's JSON and exit code and the consumer's independent validation. Do not make every skipped stage incomplete: a failed input legitimately prevents later checks.
+Findings do not prove execution. Check the v2 stage state, reason and distinct expected, attempted and evaluated work. A warning cannot justify missing work. Corroborate RPKI against distinct observed prefixes, feeds against selected URLs and publication against managed URLs after rediscovery. Never count retries or paths as additional completed work. Verify skips against the [decision table](docs/adr/0009-execution-evidence.md#decision-table).
 
 Geographic truth remains operator-reviewed. Code membership and successful publication do not prove physical location. Signed-geofeed authentication and complete global BGP visibility are not provided.
 
@@ -70,7 +71,7 @@ Geographic truth remains operator-reviewed. Code membership and successful publi
 4. For third-party data, inspect the supporting authorised routing block and containment. A ROA length restriction on a hypothetical geographic more-specific is not itself a failed real route.
 5. Check RIPEstat timestamps, terminal origins and each actual route against the [routing evidence table](docs/adr/0002-independent-validation-and-publication.md#clarification-corroborating-route-evidence). Never combine the ASN of one payload with the maximum length of another. Inspect both findings for a mixed case. Contradictory evidence is incomplete, not NotFound. Do not change ROAs or routing to make checks pass.
 6. For publication mismatch, confirm the target revision has not been superseded, inspect cache evidence and respect the convergence deadline. Do not rewrite URLs, auto-publish a candidate or roll back.
-7. Inspect the separate audit and publication reports. Confirm the revision, stage outcomes and observation counts before diagnosing issue recovery. Treat a missing report or inconsistent process status as incomplete. Never copy raw contact records, credentials, private addresses or unchecked remote text into public diagnostics.
+7. Inspect the separate audit and publication reports. Check version 2, mode, revision, stage counts, skip reasons, findings and exit status together. Treat old, missing or contradictory evidence as incomplete. Only two current passes permit recovery. Never copy raw contact records, credentials, private addresses or unchecked remote text into public diagnostics.
 8. If `publish-issue` fails, check the separate `live` result. Use the operation, status, attempt and throttle classification to distinguish permissions, throttling and missing evidence. Inspect open and closed bot issues for the exact first-line marker. LF and CRLF are equivalent in issue text only. Follow [ADR 0003](docs/adr/0003-issue-reconciliation.md#consequences); never replay a write blindly.
 
 Report the failing stage, safe evidence, checks not reached and next action in PLANS.md. Do not weaken security limits, enable ambient credentials/proxies, bypass protections or reinterpret an unavailable lookup as NotFound.
@@ -104,7 +105,7 @@ Only with approval for external checks:
 
 Publication requires the accepted main commit and identical local CSV bytes. Never use it to claim an uncommitted candidate is published. Only the trusted publisher job runs `./geofeed reconcile-issue --apply`. Do not inject a token into other commands.
 
-For structured reports, exit codes are 0 for pass/warning, 1 for failure, 2 for incomplete and 3 for superseded. Inspect stages and findings too. Both evaluated commands produce one JSON line on stdout; diagnostics belong on stderr. Argument and runtime errors can occur before a report exists. Never reuse a previous report or redirect output over input files.
+For structured reports, exit codes are 0 for pass/warning, 1 for failure, 2 for incomplete and 3 for superseded. Inspect stages and findings too. Both evaluated commands produce one JSON line on stdout; diagnostics belong on stderr. Argument and runtime errors can occur before a report exists. Never reuse a previous report or redirect output over input files. Migrate or roll back producer, workflow adapter and publisher together.
 
 Unavailable accepted Git data and unreadable policy are incomplete. A proven byte mismatch or malformed policy is a failure. Neither condition changes advisory comparison behaviour. See [ADR 0008](docs/adr/0008-live-reports.md) for evidence and issue-closure rules.
 
@@ -113,6 +114,7 @@ Unavailable accepted Git data and unreadable policy are incomplete. A proven byt
 - Before material changes, define the expected result for valid, invalid, missing, contradictory and boundary inputs. Identify what must not happen on failure.
 - Reproduce defects with failing offline tests first. For each critical guarantee, introduce a controlled counterexample and check that the intended guard rejects it. Keep a valid control so unconditional rejection cannot pass.
 - Test both sides of a handoff independently. For reports, include inconsistent JSON and exit status, not just producer-generated successes. Assert that rejected evidence cannot cause recovery or an unintended write.
+- A new report stage, finding category or execution path must update its completion contract, legitimate skips, consumer validation and [independent negative tests](tests/properties/test_completeness.py) together. Start with an interrupted or missing-work counterexample and a positive control.
 - Compare discovered test IDs with the baseline. Each selected suite must execute at least one method. Check setup, teardown and cleanup failures as well as test bodies. Keep network and credential fixtures synthetic.
 - Prefer existing language and library facilities. Justify bespoke checks with a concrete failure a simpler alternative misses. Do not introduce a second runner or change enforcement just to improve a metric.
 - Before deployment, obtain independent review of architecture, security and correctness. Confirm a fresh reader can recover the decision, evidence, approval boundaries and next action from the repository.
@@ -131,4 +133,4 @@ If coverage cannot compile a source, inspect the reported file and line when ava
 
 On release drift, verify the final CPython version on Python.org, runner availability and compatible wheels. Update `.python-version` in a reviewed PR. Review Ruff's language target on minor upgrades. Refresh affected hashes from upstream, test clean setup on supported platforms and check the merged workflows. Bootstrap requires a new `.tooling/` path to prevent writes through stale environment files. Do not float the pin, auto-upgrade or classify missing release data as a geofeed fault.
 
-When changing workflows, check both permissions and token delivery. Preserve immutable action revisions, disabled persisted checkout credentials, isolated job outputs and the trusted publisher gate. Review the actual `main` SHA, not just a PR's synthetic merge. Revert through a protected PR if necessary; do not restore temporary write-capable workflows.
+When changing workflows, review the [semantic contracts](docs/adr/0010-workflow-contracts.md), permissions and token delivery. Preserve immutable action revisions, disabled persisted checkout credentials, isolated job outputs and the trusted publisher gate. Review the actual `main` SHA, not just a PR's synthetic merge. Revert through a protected PR if necessary; do not restore temporary write-capable workflows.
