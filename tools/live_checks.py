@@ -16,6 +16,7 @@ from pathlib import Path
 from types import FrameType
 from typing import Literal
 
+from ip_geofeed.domain.obligations import InputObligations
 from ip_geofeed.domain.observations import EvaluationWindow
 from ip_geofeed.domain.reports import (
     MAX_REPORT_CHARS,
@@ -25,7 +26,7 @@ from ip_geofeed.domain.reports import (
     RunBinding,
     StageState,
 )
-from ip_geofeed.geofeed.scope import revision_authority
+from ip_geofeed.geofeed.scope import matches_working_inputs, revision_obligations
 from ip_geofeed.github.client import ApiError, Operation, Receipt
 from ip_geofeed.github.currency import (
     PUBLICATION_REPOSITORY,
@@ -126,7 +127,7 @@ def _report(
     revision: str,
     status: int,
     *,
-    authority_count: int | None,
+    obligations: InputObligations | None,
     audit_window: EvaluationWindow | None = None,
     session: _ReferenceSession | None = None,
     run: RunBinding | None = None,
@@ -147,7 +148,7 @@ def _report(
         raise ValueError
     if session is not None:
         session.verify(status, report)
-    if problem := authority_scope_problem(report, authority_count):
+    if problem := authority_scope_problem(report, obligations):
         raise _ScopeError(problem, report)
     if run is not None:
         # Decode above already proved this is an unbound compact JSON object.
@@ -346,22 +347,21 @@ def _check(
         command.extend(("--repository", PUBLICATION_REPOSITORY))
     session = _ReferenceSession(reader) if reader is not None else None
     try:
-        authority = revision_authority(revision)
-        matched_before = authority is not None and authority.matches(ROOT)
+        obligations = revision_obligations(revision)
+        matched_before = obligations is not None and matches_working_inputs(obligations, ROOT)
         cancel.check()
         raw, status, window = _capture(command, CHECK_SECONDS[mode], cancel, session)
         cancel.check()
-        count = (
-            authority.count
-            if status == 0 and matched_before and authority is not None and authority.matches(ROOT)
-            else None
-        )
+        if status != 0 or not (
+            matched_before and obligations is not None and matches_working_inputs(obligations, ROOT)
+        ):
+            obligations = None
         report = _report(
             raw,
             mode,
             revision,
             status,
-            authority_count=count,
+            obligations=obligations,
             audit_window=window,
             session=session,
             run=run,
@@ -374,7 +374,7 @@ def _check(
     except _ScopeError as exc:
         cancel.check()
         print(f"ERROR: {mode} {exc.code}", file=sys.stderr)
-        for finding in render_issue_lines(exc.report, mode):
+        for finding in render_issue_lines(exc.report, mode, obligations=obligations):
             _stderr(finding)
         return 2
     except OSError, ValueError, RecursionError:

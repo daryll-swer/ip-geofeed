@@ -3,10 +3,11 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Literal, cast
+from typing import Literal, Self, cast
 
 from ip_geofeed.domain.common import load_json, object_fields
-from ip_geofeed.domain.networks import network, public_ip
+from ip_geofeed.domain.networks import Network, network, public_ip
+from ip_geofeed.domain.obligations import InputObligations
 from ip_geofeed.domain.observations import ObservationEvidence
 from ip_geofeed.domain.reports import (
     CODE,
@@ -48,6 +49,21 @@ _REPORT_FIELDS = {
     "discovery",
 }
 _SUPERSEDED = "main-revision-superseded"
+_DELEGATED_FEED_EMPTY = "delegated-feed-has-no-in-scope-data"
+_REFERENCE_COLLISION = "managed-and-delegated-reference-collision"
+_EXPLICIT_DELEGATION = "explicit-row-in-independent-delegation"
+_DELEGATED_MISSES = {"delegated-reference-missing", "delegation-inherits-external-reference"}
+_MANAGED_MISSES = {
+    OWNED_UNDISCOVERABLE,
+    "leased-reference-missing",
+    # These deny a cell conclusively; unavailable lease evidence does not.
+    "lease-does-not-cover-row",
+    "lease-invalid",
+    "lease-no-irr",
+    "lease-no-route",
+}
+_MANAGED_FINDINGS = _MANAGED_MISSES | {"lease-evidence-unavailable", "lease-supported-by-apnic-irr"}
+_SELECTION_FINDINGS = {"plaintext-whois-url-binding", "rdap-geofeed-media-type-missing"}
 _AUTHORITY_INFO = {
     "geofeed-signature-not-verified",
     "plaintext-whois-url-binding",
@@ -72,6 +88,25 @@ _REVISION_INPUT_CODES = {
 }
 _RESERVED_FINDINGS: dict[str, tuple[ReportStage, ReportSeverity]] = {
     OWNED_UNDISCOVERABLE: ("authority", "warning"),
+    _DELEGATED_FEED_EMPTY: ("feeds", "warning"),
+    _REFERENCE_COLLISION: ("authority", "failure"),
+    _EXPLICIT_DELEGATION: ("authority", "failure"),
+    "delegated-reference-missing": ("authority", "failure"),
+    "delegation-inherits-external-reference": ("authority", "failure"),
+    "leased-reference-missing": ("authority", "failure"),
+    "lease-does-not-cover-row": ("authority", "failure"),
+    "lease-invalid": ("authority", "failure"),
+    "lease-no-irr": ("authority", "failure"),
+    "lease-no-route": ("authority", "failure"),
+    "lease-evidence-unavailable": ("authority", "incomplete"),
+    "ambiguous-registry-boundaries": ("authority", "incomplete"),
+    "ambiguous-registry-reference": ("authority", "incomplete"),
+    "contradictory-rdap-registrants": ("authority", "incomplete"),
+    "rdap-whois-range-conflict": ("authority", "incomplete"),
+    "rdap-whois-reference-conflict": ("authority", "incomplete"),
+    "rdap-whois-registrant-conflict": ("authority", "incomplete"),
+    "whois-child-range-conflict": ("authority", "incomplete"),
+    "rdap-geofeed-media-type-missing": ("authority", "warning"),
     "rpki-not-found": ("rpki", "failure"),
     "rpki-invalid-asn": ("rpki", "failure"),
     "rpki-invalid-length": ("rpki", "failure"),
@@ -245,6 +280,8 @@ def _ordinary_finding(finding: Finding, execution: Execution) -> bool:
 
 def _finding_code_fits(finding: Finding, mode: ReportMode) -> bool:
     code = finding.code
+    if code == _REFERENCE_COLLISION and finding.prefix is not None:
+        return False
     if code in _REVISION_INPUT_CODES and (mode != "publication" or finding.prefix is not None):
         return False
     if code in _UNREADABLE:
@@ -576,24 +613,179 @@ type ScopeProblem = Literal["authority-scope-unavailable", "authority-scope-mism
 type EvidenceProblem = ScopeProblem | Literal["missing-or-invalid-report"]
 
 
-def authority_scope_problem(report: DecodedReport, expected: int | None) -> ScopeProblem | None:
+def _prefix_label(prefix: Network) -> str | None:
+    if public_ip(str(prefix.network_address)) and public_ip(str(prefix.broadcast_address)):
+        return str(prefix)
+    return None
+
+
+def _needs_selection(finding: Finding) -> bool:
+    return finding.code in _SELECTION_FINDINGS or (
+        finding.stage == "feeds" and finding.code != FINDING_LIMIT
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _MissingCells:
+    managed: frozenset[str | None]
+    delegated: frozenset[str | None]
+
+    @classmethod
+    def from_findings(cls, findings: tuple[Finding, ...]) -> Self:
+        # Different diagnostics (or opaque prefixes) can describe the same miss.
+        # Deduct at most one cell per label and policy class.
+        return cls(
+            frozenset(f.prefix for f in findings if f.code in _MANAGED_MISSES),
+            frozenset(f.prefix for f in findings if f.code in _DELEGATED_MISSES),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _PolicyScope:
+    cells: Mapping[str | None, tuple[int, int]]
+    managed_spans: Mapping[str | None, int]
+    delegated_spans: int
+    conflicts: frozenset[str | None]
+
+    @classmethod
+    def derive(cls, obligations: InputObligations) -> Self:
+        cells: dict[str | None, tuple[int, int]] = {}
+        managed_spans: dict[str | None, int] = {}
+        delegated_spans = 0
+        for part in obligations.partitions:
+            label = _prefix_label(part.prefix)
+            managed, delegated = part.address_capacity
+            old_managed, old_delegated = cells.get(label, (0, 0))
+            # Queries can disagree even when prefixes nest. Only opaque labels
+            # collapse together here; their address capacities still add up.
+            cells[label] = old_managed + managed, old_delegated + delegated
+            managed_spans[label] = managed_spans.get(label, 0) + len(part.managed)
+            delegated_spans += len(part.delegated)
+        return cls(
+            MappingProxyType(cells),
+            MappingProxyType(managed_spans),
+            delegated_spans,
+            frozenset(map(_prefix_label, obligations.explicit_delegation_conflicts)),
+        )
+
+    def minimum_selections(
+        self,
+        managed_urls: int,
+        delegated_urls: int,
+        missing: _MissingCells,
+        findings: tuple[Finding, ...],
+    ) -> int:
+        # A URL may serve several spans, but each span still needs a selection.
+        # A warning may cover multiple cells (or multiple opaque prefixes).
+        managed_spans = sum(
+            count for label, count in self.managed_spans.items() if label not in missing.managed
+        )
+        # A miss does not erase a verified selection for the same label.
+        # Count it once, and only if delegated work cannot explain the detail.
+        managed_spans += len(
+            {
+                finding.prefix
+                for finding in findings
+                if _needs_selection(finding)
+                and finding.prefix in missing.managed
+                and self.cells[finding.prefix][1] == 0
+            }
+        )
+        return max(managed_urls, managed_spans) + max(delegated_urls, self.delegated_spans)
+
+    def remaining_cells(self, label: str | None, missing: _MissingCells) -> tuple[int, int]:
+        managed, delegated = self.cells.get(label, (0, 0))
+        return (
+            max(0, managed - int(label in missing.managed)),
+            max(0, delegated - int(label in missing.delegated)),
+        )
+
+    def allows(self, finding: Finding, missing: _MissingCells) -> bool:
+        """Rule out detail that cannot describe the accepted policy scope."""
+        managed, delegated = self.cells.get(finding.prefix, (0, 0))
+        if finding.code in _MANAGED_FINDINGS:
+            return managed > 0
+        if finding.code in _DELEGATED_MISSES:
+            return delegated > 0
+        if finding.code == _DELEGATED_FEED_EMPTY:
+            return self.remaining_cells(finding.prefix, missing)[1] > 0
+        if finding.code == _EXPLICIT_DELEGATION:
+            return finding.prefix in self.conflicts
+        if finding.code == _REFERENCE_COLLISION:
+            return any(self.remaining_cells(label, missing)[0] for label in self.cells) and any(
+                self.remaining_cells(label, missing)[1] for label in self.cells
+            )
+        if _needs_selection(finding):
+            return any(self.remaining_cells(finding.prefix, missing))
+        return (
+            finding.stage not in {"authority", "feeds"}
+            or finding.prefix is None
+            or finding.prefix in self.cells
+        )
+
+
+def _policy_fits(
+    counts: DiscoveryCounts, findings: tuple[Finding, ...], obligations: InputObligations
+) -> bool:
+    scope = _PolicyScope.derive(obligations)
+    delegated_urls = counts.selected_urls - counts.managed_urls
+    if scope.conflicts or bool(delegated_urls) != bool(obligations.delegation_prefixes):
+        return False
+    missing = _MissingCells.from_findings(findings)
+    if not all(scope.allows(finding, missing) for finding in findings):
+        return False
+    # Each warning proves at least one cell lacked a reference. Multiple opaque
+    # misses deduplicate on the wire, so subtract at most one for that label.
+    if (
+        counts.managed_urls > sum(m for m, _ in scope.cells.values()) - len(missing.managed)
+        or delegated_urls > sum(d for _, d in scope.cells.values()) - len(missing.delegated)
+        or scope.minimum_selections(counts.managed_urls, delegated_urls, missing, findings)
+        > MAX_SELECTIONS
+    ):
+        return False
+    if not counts.managed_urls and missing.managed != {
+        label for label, (m, _) in scope.cells.items() if m
+    }:
+        return False
+    for finding in findings:
+        if _needs_selection(finding):
+            managed, delegated = scope.remaining_cells(finding.prefix, missing)
+            has_managed_cell = counts.managed_urls and managed > 0
+            has_delegated_cell = delegated_urls and delegated > 0
+            if not (has_managed_cell or has_delegated_cell):
+                return False
+    return True
+
+
+def authority_scope_problem(
+    report: DecodedReport, obligations: InputObligations | None
+) -> ScopeProblem | None:
     """Corroborate positive reports without discarding proven negative diagnostics."""
     if report.outcome not in {"pass", "warning"}:
         return None
-    if expected is None:
+    if obligations is None:
         return "authority-scope-unavailable"
-    if report.stages["authority"].work != Work(expected, expected, expected):
+    expected = len(obligations.required_prefixes)
+    if (
+        report.stages["authority"].work != Work(expected, expected, expected)
+        or report.discovery is None
+        or not _policy_fits(report.discovery, report.findings, obligations)
+    ):
         return "authority-scope-mismatch"
     return None
 
 
 def render_issue_lines(
-    report: DecodedReport | None, mode: str, *, problem: EvidenceProblem | None = None
+    report: DecodedReport | None,
+    mode: str,
+    *,
+    problem: EvidenceProblem | None = None,
+    obligations: InputObligations | None = None,
 ) -> list[str]:
     """Render already validated evidence, or a fixed safe message when unavailable."""
     if problem in {"authority-scope-unavailable", "authority-scope-mismatch"}:
         return [f"- `{mode}/authority`: **incomplete** (`{problem}`)"] + (
-            _render_lines(report) if report is not None else []
+            _render_lines(report, obligations) if report is not None else []
         )
     if report is None or problem is not None:
         if mode not in STAGES:
@@ -601,12 +793,14 @@ def render_issue_lines(
         return [f"- `{mode}`: **incomplete** (missing or invalid report)"]
     if report.outcome == "superseded":
         return []
-    return _render_lines(report)
+    return _render_lines(report, obligations)
 
 
-def _render_lines(report: DecodedReport) -> list[str]:
+def _render_lines(report: DecodedReport, obligations: InputObligations | None) -> list[str]:
     mode, outcome, stages, findings = report.mode, report.outcome, report.stages, report.findings
     lines = []
+    scope = None if obligations is None else _PolicyScope.derive(obligations)
+    missing = _MissingCells.from_findings(findings)
     statuses: dict[ReportStage, ReportOutcome] = {}
     for stage, execution in stages.items():
         statuses[stage] = "incomplete" if execution.state == StageState.INCOMPLETE else "pass"
@@ -614,6 +808,13 @@ def _render_lines(report: DecodedReport) -> list[str]:
             lines.append(f"- `{mode}/{stage}`: **skipped** (`{execution.reason}`)")
     for finding in findings:
         if finding.severity != "info":
+            # Negative reports can have partial discovery. Qualify impossible
+            # detail using static cells only, not live URL counts.
+            if scope is not None and not scope.allows(finding, missing):
+                lines.append(
+                    f"- `{mode}/{finding.stage}`: **unverified detail** (reported {finding.severity})"
+                )
+                continue
             if SEVERITY[finding.severity] > SEVERITY[statuses[finding.stage]]:
                 statuses[finding.stage] = finding.severity
             prefix = f" (`{finding.prefix}`)" if finding.prefix is not None else ""

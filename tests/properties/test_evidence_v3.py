@@ -16,12 +16,12 @@ from ip_geofeed.github.reporting import validate_report
 from ip_geofeed.networking.deadlines import FetchError
 from tests.wire import (
     ATTEMPT,
-    AUTHORITY_COUNT,
     BINDING,
     COUNTS,
     EVALUATED,
     EVALUATION_DAY,
     LEGACY_OBSERVED,
+    OBLIGATIONS,
     OBSERVED,
     POLICY,
     REVISION,
@@ -79,7 +79,7 @@ class EvidenceV3Tests(unittest.TestCase):
         frame = child_output(raw)
         self.assertEqual(
             live_checks._report(
-                frame, mode, REVISION, code, authority_count=AUTHORITY_COUNT, audit_window=window
+                frame, mode, REVISION, code, obligations=OBLIGATIONS, audit_window=window
             ),
             raw,
         )
@@ -89,7 +89,7 @@ class EvidenceV3Tests(unittest.TestCase):
                 mode,
                 REVISION,
                 0 if code else 2,
-                authority_count=AUTHORITY_COUNT,
+                obligations=OBLIGATIONS,
                 audit_window=window,
             )
 
@@ -104,7 +104,7 @@ class EvidenceV3Tests(unittest.TestCase):
                 mode,
                 REVISION,
                 status,
-                authority_count=AUTHORITY_COUNT,
+                obligations=OBLIGATIONS,
                 audit_window=window,
             )
 
@@ -432,7 +432,7 @@ class EvidenceV3Tests(unittest.TestCase):
                             mode,
                             REVISION,
                             0,
-                            authority_count=AUTHORITY_COUNT,
+                            obligations=OBLIGATIONS,
                             audit_window=ATTEMPT,
                             run=binding,
                         ),
@@ -445,7 +445,7 @@ class EvidenceV3Tests(unittest.TestCase):
                             mode,
                             REVISION,
                             0,
-                            authority_count=AUTHORITY_COUNT,
+                            obligations=OBLIGATIONS,
                             audit_window=ATTEMPT,
                             run=binding,
                         )
@@ -516,7 +516,7 @@ class EvidenceV3Tests(unittest.TestCase):
                             "audit",
                             REVISION,
                             0,
-                            authority_count=AUTHORITY_COUNT,
+                            obligations=OBLIGATIONS,
                             audit_window=window,
                         ),
                         raw,
@@ -528,6 +528,6 @@ class EvidenceV3Tests(unittest.TestCase):
                             "audit",
                             REVISION,
                             0,
-                            authority_count=AUTHORITY_COUNT,
+                            obligations=OBLIGATIONS,
                             audit_window=window,
                         )

@@ -63,7 +63,7 @@ class GuardSensitivityTests(unittest.TestCase):
                 "audit",
                 wire.REVISION,
                 0,
-                authority_count=wire.AUTHORITY_COUNT,
+                obligations=wire.OBLIGATIONS,
                 audit_window=wire.ATTEMPT,
             )
 
@@ -73,7 +73,7 @@ class GuardSensitivityTests(unittest.TestCase):
                 "audit",
                 wire.REVISION,
                 0,
-                authority_count=wire.AUTHORITY_COUNT,
+                obligations=wire.OBLIGATIONS,
                 audit_window=wire.ATTEMPT,
                 run=wire.BINDING,
             )
@@ -120,7 +120,7 @@ class GuardSensitivityTests(unittest.TestCase):
                 "audit",
                 wire.REVISION,
                 0,
-                authority_count=wire.AUTHORITY_COUNT,
+                obligations=wire.OBLIGATIONS,
                 audit_window=wire.ATTEMPT,
                 run=wire.BINDING,
             )
@@ -189,7 +189,7 @@ class GuardSensitivityTests(unittest.TestCase):
                 "publication",
                 wire.REVISION,
                 0,
-                authority_count=wire.AUTHORITY_COUNT,
+                obligations=wire.OBLIGATIONS,
                 session=session,
                 run=wire.BINDING,
             )

@@ -2,6 +2,98 @@
 
 Read [AGENTS.md](AGENTS.md), [architecture](ARCHITECTURE.md) and the applicable ADR before editing. Recheck the actual checkout, protection and current workflow results; recorded observations are not live health.
 
+## Evidence redesign
+
+Baseline: `ddf1658` (426 tests). Preserve the exact feed, policy, network
+limits, workflow permissions and required validation. Review and release
+each stage through a separate protected PR. Verify main before continuing.
+Do not infer authorisation from this file.
+
+1. Implemented: `fix/policy-bound-recovery`. Three impossible v3 claims
+   triggered a simulated closure despite zero policy delegations. Both
+   receivers now derive obligations and reject contradictions.
+2. Pending: `fix/http-retry-semantics`. Share protocol parsing, honour
+   redirect delays, keep authenticated operations isolated.
+3. Pending: `refactor/independent-verification-model`. Independent model,
+   generated tests, inventory and test identity migration.
+4. Pending: `refactor/evidence-contract-v4`. Typed transitions, bounded
+   receipts, atomic migration of both producers and receivers.
+5. Pending: `refactor/publication-state-machine`. Separate scheduling
+   decisions from I/O, then independently re-audit the merged tree.
+
+The offline policy matrix exercised the adapter and simulated issue
+writer with 840 pairs per address family. The baseline permitted all
+840 IPv4 closures. With the fix only 88 pairs per family allowed
+closure; the other 752 did not. V3 cannot prove individual selections.
+See [adapter](tests/integration/test_live_checks.py) and
+[publisher](tests/properties/test_authority_scope.py) regressions:
+without delegation, reject publication (2 selected, 1 managed),
+audit (1, 0) or both (2, 1). For the matrix, use an aggregate with
+no delegation (16 closures), a delegated half (36), a disjoint
+delegation (36), an equal delegation (0), a covering delegation (0)
+or both halves delegated (0). Cross S=1..4
+and M=0..S per mode, excluding M=0 in a passing publication.
+Apply the [decision table](docs/adr/0018-policy-obligations.md#v3-decision-table)
+separately, then require both passes.
+
+Review also reproduced 15 false simulated closures among 140 pairs
+for a single /32 with no delegations. Only one managed reference is
+possible. In contrast, synthetic discovery on adjacent delegated
+halves of IPv4 and IPv6 parents completed with one shared or two
+distinct delegated URLs and no managed URL.
+The revised bound agreed with all 980 synthetic pairs (16 closures):
+single /32 and /128 (one each), managed /31 (four), disjoint single
+addresses (one per family) and two-address parents with one delegated
+address (four per family). Offline replay of the accepted PR #22
+reports passed; 1,144 mutations blocked recovery. These checks do not
+repeat geographic validation; see [limits](docs/adr/0018-policy-obligations.md#consequences).
+All 120 missing-reference cases matched expectations (30 accepted,
+90 rejected), including duplicate, redacted and unrelated labels.
+
+At the raw selection limit the earlier count check allowed 1,018
+impossible pairs. The revised rule matched all 4,096 pairs: 3,078
+allowed and 1,018 blocked. Use a /16 with one interior /19, two
+adjacent or separated interior /19s, or a disjoint /16. Cross S
+from 4,093 to 4,096 with either class holding one to four URLs.
+The 64 negative diagnostic controls confirmed 16 unsupported details
+were qualified and 48 plausible details retained.
+
+Five offline handoffs used actual adapter output and a mocked issue
+writer. The adapter withheld each contradictory report (exit 2)
+without losing the other; rejecting both left no output. None
+closed the issue. A fully delegated warning kept it open and two
+current passes closed it. See the unchanged [workflow](.github/workflows/live-audit.yml)
+for the trusted job condition and independent outputs. These simulations
+do not establish GitHub's behaviour during a live failure.
+
+Three further handoffs used a mixed parent, S=1 and M=0. Both
+receivers accepted the missing managed reference warning and
+`no-managed-publications` skip. Relabelling either report as a pass
+caused the adapter to withhold it. All three kept the issue open.
+With the adapter bypassed in a simulation, a mixed audit claiming
+S=1, M=0 as a pass alongside valid publication produced
+`authority-scope-mismatch`, not closure.
+
+Local verification: all 426 baseline IDs retained; 447 tests passed.
+Statements 3,247/3,609 (90.0%), informational branch arms 63.6%.
+Validation, candidate comparison, whitespace, Ruff, strict mypy
+(85 files), actionlint and limited scan passed. Advisory expression
+diagnostics: 23 source, 9 tooling, 995 tests. No source increase.
+Independent architecture and security review cleared the corrections,
+including the managed selection minimum for warning reports. A fresh
+reader recovered the design, diagnostic boundaries and deployment gates.
+Feed, policy, workflows and dependencies are unchanged.
+
+Next: hosted verification pending at commit time. Check the
+[release PR](https://github.com/daryll-swer/ip-geofeed/pulls?q=is%3Apr+head%3Afix%2Fpolicy-bound-recovery)
+for reviewed tree, checks, approvals and deployment evidence.
+Confirm [deployment approvals](#deployment-gates) for branch push, PR
+and external checks. Check the tested tree, PR validation, read-only live
+report and skipped writer. Require approval of the reviewed revision
+before merge. After merge verify both main workflows, actual report
+handoff, publication bytes and issue state. Record evidence on each PR.
+Stop on discrepancies. Roll back via protected PR only.
+
 ## Final evidence and HTTP
 
 Branch: `codex/final-evidence-and-http`. Base: `03fa848`, 411 test IDs.

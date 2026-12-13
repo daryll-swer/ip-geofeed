@@ -56,7 +56,8 @@ A valid BGP snapshot with no observed routes produces a warning. It does not pro
 
 Only two passing reports from the same current workflow attempt can close
 the tracking issue. Both must account for the [prefixes required by that
-revision](docs/adr/0015-authority-scope.md), including delegations.
+revision](docs/adr/0018-policy-obligations.md). The reported URL totals
+must fit that policy, but cannot prove which reference served each range.
 Rerunning the publisher alone cannot reuse older
 evidence. See the [verification strategy](docs/adr/0014-verification-strategy.md)
 for what the automated checks can and cannot establish.

@@ -74,6 +74,11 @@ of feed and delegated prefixes. Matching reports can both be wrong.
 Preserve valid sibling diagnostics. Locate I/O failures at the failing
 operation; only transport construction is a transport setup failure.
 
+Check [policy obligations](docs/adr/0018-policy-obligations.md) before
+trusting discovery counts. With no delegations, every selected URL must be managed.
+Test aggregate and child partitions separately. Neither receiver may
+use a count-only fallback, even if both reports agree.
+
 For [publication](docs/adr/0016-publication-integrity.md), check both Git
 blobs. A policy-only change can block verification even with identical
 CSV data. Distinguish missing accepted bytes from confirmed drift. An
@@ -140,9 +145,13 @@ Unavailable accepted Git data and unreadable policy are incomplete. A proven byt
 
 ## Engineering checks
 
-For each completeness claim document the source of required work,
-attempts, conclusive results, independent receiver checks and remaining
-blind spots. Change legitimate skips, producer and consumer validation,
+For each new stage, skip, finding, policy relationship, path or wire
+field, record its trusted inputs, exact scope, attempts, conclusive
+evaluations, permitted skips, interruptions, receiver checks, handling
+of contradictions, independent counterexamples and remaining blind spots.
+Test actual issue decisions, not just rendered text.
+
+Change legitimate skips, producer and consumer validation,
 the evidence matrix and independent negative tests together. Include
 correlated omissions in both modes and equal-sized substitutions in the
 producer. Keep recovery independent of rendered text and never import
