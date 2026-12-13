@@ -55,8 +55,12 @@ def download_actionlint(asset: str, expected_hash: str, destination: Path) -> No
     url = f"https://github.com/rhysd/actionlint/releases/download/v{ACTIONLINT_VERSION}/{name}"
     opener = build_opener(ProxyHandler({}), ReleaseRedirect())
     with opener.open(url, timeout=30) as response:
-        archive = response.read(MAX_ARCHIVE + 1)
-    if len(archive) > MAX_ARCHIVE or hashlib.sha256(archive).hexdigest() != expected_hash:
+        archive: object = response.read(MAX_ARCHIVE + 1)
+    if (
+        not isinstance(archive, bytes)
+        or len(archive) > MAX_ARCHIVE
+        or hashlib.sha256(archive).hexdigest() != expected_hash
+    ):
         raise ValueError(f"actionlint archive SHA-256 verification failed: {name}")
     with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tar:
         member = tar.getmember("actionlint")

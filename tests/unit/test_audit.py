@@ -398,6 +398,7 @@ class RegistryTests(unittest.TestCase):
             with (
                 self.subTest(error=error),
                 patch("ip_geofeed.operations.audit.parse_feed", side_effect=error),
+                patch.object(InputError, "__str__", return_value="Line 1: cannot check record"),
             ):
                 report = Report("audit")
                 complete_discovery(report)

@@ -121,7 +121,8 @@ def _load_test_suite(name: str, file: Path, loader: unittest.TestLoader) -> unit
     if module.__file__ != str(file):
         raise ValueError(f"unexpected module for test file: {name}")
     # A load_tests hook can silently replace the cases the standard loader found.
-    if getattr(module, "load_tests", None) is not None:
+    load_tests: object = getattr(module, "load_tests", None)
+    if load_tests is not None:
         raise ValueError(f"custom load_tests is not supported: {name}")
     try:
         suite = loader.loadTestsFromModule(module)
@@ -320,15 +321,20 @@ def _attempt(name: str, operation: Callable[[], bool]) -> bool:
         return False
 
 
+class _Arguments(argparse.Namespace):
+    suites: Sequence[str] = ()
+
+
 def main(command: str, argv: Sequence[str]) -> int:
     """Run selected suites, or all offline suites and quality gates for check."""
     require_runtime()
     parser = argparse.ArgumentParser(prog=f"geofeed {command}", description=__doc__)
     if command == "test":
         parser.add_argument("suites", nargs="*", metavar="SUITE", help=", ".join(SUITES))
-    args = parser.parse_args(argv)
+    args = _Arguments()
+    parser.parse_args(argv, namespace=args)
     try:
-        selected = _suite_names(args.suites if command == "test" else ())
+        selected = _suite_names(args.suites)
     except ValueError as exc:
         parser.error(str(exc))
     passed = _attempt("offline tests", lambda: _run_tests(selected))

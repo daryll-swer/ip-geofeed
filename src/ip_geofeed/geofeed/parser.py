@@ -44,9 +44,9 @@ def _decode(raw: bytes, own: bool) -> tuple[str, bool]:
 
 def _fields(value: str, number: int, warnings: _Warnings) -> list[str]:
     if len(value) > 128 * 1024:
-        raise InputError(f"line {number}: record-size-limit", severity="incomplete")
+        raise InputError("record-size-limit", line=number, severity="incomplete")
     if any(unicodedata.category(char) == "Cc" for char in value):
-        raise InputError(f"line {number}: control-character")
+        raise InputError("control-character", line=number)
     try:
         # csv.reader accepts stray quotes inside unquoted fields.
         pos = 0
@@ -57,7 +57,7 @@ def _fields(value: str, number: int, warnings: _Warnings) -> list[str]:
             pos = field.end() + 1
         fields = next(csv.reader([value], strict=True))
     except csv.Error:
-        raise InputError(f"line {number}: invalid-csv") from None
+        raise InputError("invalid-csv", line=number) from None
     if len(fields) < 5:
         warnings.append(("omitted-fields", number))
     elif len(fields) > 5:
@@ -69,9 +69,9 @@ def _fields(value: str, number: int, warnings: _Warnings) -> list[str]:
 def _normalise_codes(country: str, region: str, number: int) -> tuple[str, str]:
     country, region = country.strip(), region.strip()
     if country and not re.fullmatch(r"[A-Za-z]{2}", country):
-        raise InputError(f"line {number}: invalid-country")
+        raise InputError("invalid-country", line=number)
     if region and not re.fullmatch(r"[A-Za-z]{2}-[A-Za-z0-9]{1,3}", region):
-        raise InputError(f"line {number}: invalid-subdivision")
+        raise InputError("invalid-subdivision", line=number)
     return country.upper(), region.upper()
 
 
@@ -82,11 +82,11 @@ def _location(location: Location, number: int, warnings: _Warnings) -> Location:
         warnings.append(("legacy-blank-country", number))
         country = ""
     elif country and not known_country(country):
-        raise InputError(f"line {number}: unknown-country")
+        raise InputError("unknown-country", line=number)
     if region and not known_subdivision(region):
-        raise InputError(f"line {number}: unknown-subdivision")
+        raise InputError("unknown-subdivision", line=number)
     if country and region and not region.startswith(country + "-"):
-        raise InputError(f"line {number}: inconsistent-subdivision")
+        raise InputError("inconsistent-subdivision", line=number)
     if "," in city or "," in postal:
         warnings.append(("comma-in-locality", number))
     return country, region, city, postal
@@ -98,9 +98,9 @@ def _prefix(
     try:
         key = network(prefix.strip())
     except ValueError:
-        raise InputError(f"line {number}: invalid-prefix") from None
+        raise InputError("invalid-prefix", line=number) from None
     if key in rows:
-        raise InputError(f"line {number}: duplicate-prefix")
+        raise InputError("duplicate-prefix", line=number)
     if len(rows) >= 500_000:
         raise InputError("row-count-limit", severity="incomplete")
     if prefix != str(key) and key.version == 6 and "/" in prefix:

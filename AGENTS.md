@@ -117,6 +117,18 @@ Unavailable accepted Git data and unreadable policy are incomplete. A proven byt
 
 ## Engineering checks
 
+Preserve structured input codes, severity and optional line numbers.
+Never parse rendered error text to decide a finding. Strict mypy includes
+`disallow_any_explicit`, `disallow_any_unimported` and `disallow_any_decorated`.
+For an advisory comparison, use the pinned tool on a consistent inventory:
+
+```bash
+.tooling/bin/mypy --strict --no-incremental --cache-dir=.tooling/mypy-review --disallow-any-expr src tools tests
+```
+
+Group diagnostics by their reported file, not by the command's target:
+mypy can also analyse imported modules. Do not treat counts as bug counts.
+
 - Before material changes, define the expected result for valid, invalid, missing, contradictory and boundary inputs. Identify what must not happen on failure.
 - Reproduce defects with failing offline tests first. For each critical guarantee, introduce a controlled counterexample and check that the intended guard rejects it. Keep a valid control so unconditional rejection cannot pass.
 - Test both sides of a handoff independently. For reports, include inconsistent JSON and exit status, not just producer-generated successes. Assert that rejected evidence cannot cause recovery or an unintended write.

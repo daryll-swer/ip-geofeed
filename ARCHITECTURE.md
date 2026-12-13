@@ -53,6 +53,6 @@ Observed prefix counts constrain RPKI work. [ADR 0012](docs/adr/0012-evidence-in
 
 ## Maintenance decisions
 
-The [engineering review](docs/reviews/2026-12-13-hardening.md) records the baseline findings. [ADR 0005](docs/adr/0005-strict-verification.md#verification-failure-modes) describes the verification rules. The additional mypy probes remain advisory.
+The [engineering review](docs/reviews/2026-12-13-hardening.md) records the baseline findings. [ADR 0005](docs/adr/0005-strict-verification.md#verification-failure-modes) describes the verification rules. [ADR 0013](docs/adr/0013-error-boundaries.md#structured-diagnostics-and-typing) records the stricter mypy gates and the advisory expression probe.
 
 [Source package](docs/adr/0004-source-package.md) · [Strict verification](docs/adr/0005-strict-verification.md) · [HTTP boundary](docs/adr/0006-http-boundary.md). The [original CI decision](docs/adr/0001-geofeed-ci.md) is historical. Change entry points, workflow callers, documentation and contract tests together.

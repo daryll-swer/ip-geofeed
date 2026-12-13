@@ -13,6 +13,16 @@ from tests.support import Timer
 
 
 class FeedTests(unittest.TestCase):
+    def test_input_code_does_not_depend_on_display_wording(self) -> None:
+        with self.assertRaisesRegex(InputError, "^line 2: invalid-prefix$") as caught:
+            parse_feed(b"# comment\r\ninvalid-prefix,,,,\r\n", own=True)
+        error = caught.exception
+        with patch.object(InputError, "__str__", return_value="Line 1: invalid prefix"):
+            self.assertEqual(str(error), "Line 1: invalid prefix")
+            self.assertEqual(error.code, "invalid-prefix")
+            self.assertEqual(error.severity, "failure")
+            self.assertEqual(error.line, 2)
+
     def test_optional_fields_comments_and_reserved_legacy_blank(self) -> None:
         feed = parse_feed(
             "8.8.8.0/24,,sg-05,北\u200d区,0007 # not part of the feed\r\n"
@@ -64,14 +74,18 @@ class FeedTests(unittest.TestCase):
         ):
             parse_feed(b"8.8.8.8,,,,\r\n", own=True)
         self.assertEqual(
-            (size_error.exception.code, size_error.exception.severity),
-            ("input-size-limit", "incomplete"),
+            (size_error.exception.code, size_error.exception.line, size_error.exception.severity),
+            ("input-size-limit", None, "incomplete"),
         )
         with self.assertRaisesRegex(InputError, "^line 1: record-size-limit$") as record_error:
             parse_feed(b"8.8.8.8,US,," + b"x" * 131072 + b",\r\n", own=True)
         self.assertEqual(
-            (record_error.exception.code, record_error.exception.severity),
-            ("record-size-limit", "incomplete"),
+            (
+                record_error.exception.code,
+                record_error.exception.line,
+                record_error.exception.severity,
+            ),
+            ("record-size-limit", 1, "incomplete"),
         )
 
     def test_canonical_duplicates_and_nesting(self) -> None:

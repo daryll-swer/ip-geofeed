@@ -7,11 +7,15 @@ from urllib.parse import parse_qs, urlsplit
 
 from ip_geofeed.domain.reports import ReportSeverity, RunBinding
 from ip_geofeed.github.client import ApiError, GitHubAPI, Operation
-from ip_geofeed.github.currency import MainRefReader, current_run, publisher_current
+from ip_geofeed.github.currency import (
+    PUBLICATION_REPOSITORY,
+    MainRefReader,
+    current_run,
+    publisher_current,
+)
 from ip_geofeed.github.issues import (
     BOT,
     MARKER,
-    PUBLISHER_REPOSITORY,
     TITLE,
     Issues,
     TrackingIssue,
@@ -31,7 +35,7 @@ from tests.support import (
     response,
 )
 
-REPOSITORY = PUBLISHER_REPOSITORY
+REPOSITORY = PUBLICATION_REPOSITORY
 REVISION = "a" * 40
 PATH = f"/repos/{REPOSITORY}/issues"
 RUN: dict[str, object] = {

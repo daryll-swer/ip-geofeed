@@ -130,8 +130,9 @@ def _report(
     if run is not None:
         # Decode above already proved this is an unbound compact JSON object.
         # Attach only the trusted keys while preserving the producer's other bytes.
-        identity = json.dumps({"id": run.id, "attempt": run.attempt}, separators=(",", ":"))
-        line = f'{line[:-1]},"run":{identity}}}'
+        identity = {"id": run.id, "attempt": run.attempt}
+        stamp = json.dumps(identity, separators=(",", ":"))
+        line = f'{line[:-1]},"run":{stamp}}}'
         if len(line) > MAX_REPORT_CHARS:
             raise ValueError
     return line

@@ -28,7 +28,8 @@ type _Arm = tuple[CodeType, int, int]
 
 def _code_objects(code: CodeType) -> Iterator[CodeType]:
     yield code
-    for item in code.co_consts:
+    constants: tuple[object, ...] = code.co_consts
+    for item in constants:
         if isinstance(item, CodeType):
             yield from _code_objects(item)
 

@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urlencode
 
+from ip_geofeed.domain.common import object_fields
 from ip_geofeed.domain.observations import EvaluationWindow, source_time
 from ip_geofeed.domain.reports import SHA, RunBinding
 from ip_geofeed.github.client import (
@@ -13,7 +14,6 @@ from ip_geofeed.github.client import (
     GitHubAPI,
     Operation,
     Receipt,
-    object_fields,
     positive_int,
 )
 from ip_geofeed.networking.deadlines import Deadline, FetchError

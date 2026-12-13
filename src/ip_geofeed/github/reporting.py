@@ -1,12 +1,11 @@
 """Verify the untrusted workflow report before rendering public issue text."""
 
-import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import cast
 
-from ip_geofeed.domain.common import no_duplicate_keys
+from ip_geofeed.domain.common import load_json, object_fields
 from ip_geofeed.domain.networks import network, public_ip
 from ip_geofeed.domain.observations import ObservationEvidence
 from ip_geofeed.domain.reports import (
@@ -37,7 +36,6 @@ from ip_geofeed.domain.reports import (
     StageState,
     Work,
 )
-from ip_geofeed.github.client import object_fields
 
 _REPORT_FIELDS = {
     "version",
@@ -98,7 +96,7 @@ def _report_envelope(
 ) -> dict[str, object]:
     if not 0 < len(raw) <= MAX_REPORT_CHARS or not raw.isascii() or not SHA.fullmatch(revision):
         raise ValueError
-    report = object_fields(json.loads(raw, object_pairs_hook=no_duplicate_keys))
+    report = object_fields(load_json(raw))
     fields = _REPORT_FIELDS | {"run"} if run is not None else _REPORT_FIELDS
     if (
         set(report) != fields
@@ -441,15 +439,12 @@ def _check_publication(
         authority.work.expected is not None or counts is not None or publication.work.attempted
     ):
         raise ValueError
-    blocked = (
+    if (
         not _accounted(authority)
         or counts is None
         or any(finding.severity == "failure" for finding in findings["authority"])
-    )
-    if blocked:
+    ):
         valid = _unstarted(publication) or _skip(publication, StageReason.AUTHORITY_BLOCKED)
-    elif counts is None:
-        valid = False
     elif counts.managed_urls == 0:
         valid = (
             _accounted(currency)
