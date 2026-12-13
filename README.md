@@ -54,6 +54,10 @@ A valid BGP snapshot with no observed routes produces a warning. It does not pro
 
 ## Publication and Limitations
 
+Public checks respect [server retry delays](docs/adr/0019-http-retry-semantics.md),
+including on redirects. A wait that cannot fit the check's budget can
+leave verification incomplete; it does not establish a byte mismatch.
+
 Only two passing reports from the same current workflow attempt can close
 the tracking issue. Both must account for the [prefixes required by that
 revision](docs/adr/0018-policy-obligations.md). The reported URL totals

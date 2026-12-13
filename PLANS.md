@@ -9,10 +9,10 @@ limits, workflow permissions and required validation. Review and release
 each stage through a separate protected PR. Verify main before continuing.
 Do not infer authorisation from this file.
 
-1. Implemented: `fix/policy-bound-recovery`. Three impossible v3 claims
+1. Verified: [PR #23](https://github.com/daryll-swer/ip-geofeed/pull/23#issuecomment-7675225311) at `e47f113`. Three impossible v3 claims
    triggered a simulated closure despite zero policy delegations. Both
    receivers now derive obligations and reject contradictions.
-2. Pending: `fix/http-retry-semantics`. Share protocol parsing, honour
+2. Implemented: `fix/http-retry-semantics`. Share protocol parsing, honour
    redirect delays, keep authenticated operations isolated.
 3. Pending: `refactor/independent-verification-model`. Independent model,
    generated tests, inventory and test identity migration.
@@ -20,6 +20,40 @@ Do not infer authorisation from this file.
    receipts, atomic migration of both producers and receivers.
 5. Pending: `refactor/publication-state-machine`. Separate scheduling
    decisions from I/O, then independently re-audit the merged tree.
+
+Next: check the [HTTP release PR](https://github.com/daryll-swer/ip-geofeed/pulls?q=is%3Apr+head%3Afix%2Fhttp-retry-semantics)
+against the reviewed tree. Hosted checks pending at commit time.
+Follow the [release sequence](#release-sequence) before Stage 3.
+
+### HTTP delays
+
+[ADR 0019](docs/adr/0019-http-retry-semantics.md). Baseline
+`e47f113` followed all 1,200
+positive-delay cases early (200 zero controls) and disagreed
+about a two-digit 2071 date. Review identified a negative sleep
+race, cross-origin cooldown interference and a non-progressing
+120-second redirect. Preserve operation limits, public request
+isolation and single-attempt writes.
+
+Synthetic results: 1,170 date boundaries through both clients;
+1,400 redirects (720 followed, 680 deferred); 300 timed chains,
+60 rotating paths, 12 independent fixed requests, 360 transient
+responses and 216 single-attempt write cases. All 15 rejected
+redirects blocked an early second poll. A rotated Location could
+not bypass the selected URL's delay; independent requests to the
+destination were unaffected. A zero delay never overrode GitHub's
+primary reset. Uncertain writes used read-back, not replay. No live
+issue experiments.
+Above-cap delays can remain unverifiable; see ADR 0019.
+
+Local gates passed: 460 tests (447 retained), 90.2% statements.
+Ruff, strict mypy (86 files), actionlint, limited scan, validation,
+comparison and whitespace checks passed. Advisory production Any
+diagnostics remain at 23. Independent architecture and security
+reviews cleared the corrections. A fresh reader recovered budgets,
+credential isolation, diagnosis and release gates.
+
+### Policy-bound recovery
 
 The offline policy matrix exercised the adapter and simulated issue
 writer with 840 pairs per address family. The baseline permitted all
@@ -84,9 +118,10 @@ including the managed selection minimum for warning reports. A fresh
 reader recovered the design, diagnostic boundaries and deployment gates.
 Feed, policy, workflows and dependencies are unchanged.
 
-Next: hosted verification pending at commit time. Check the
-[release PR](https://github.com/daryll-swer/ip-geofeed/pulls?q=is%3Apr+head%3Afix%2Fpolicy-bound-recovery)
-for reviewed tree, checks, approvals and deployment evidence.
+Hosted verification passed on the reviewed tree. See PR #23 above.
+
+### Release sequence
+
 Confirm [deployment approvals](#deployment-gates) for branch push, PR
 and external checks. Check the tested tree, PR validation, read-only live
 report and skipped writer. Require approval of the reviewed revision

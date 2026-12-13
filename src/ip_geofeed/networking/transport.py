@@ -12,14 +12,8 @@ from dataclasses import dataclass
 from ip_geofeed.domain.common import BODY_LIMIT, load_json, object_fields
 from ip_geofeed.networking.addresses import Target, dial, url_target
 from ip_geofeed.networking.deadlines import Deadline, FetchError
-from ip_geofeed.networking.http import (
-    HeaderBudget,
-    Reader,
-    headers,
-    read_body,
-    read_final_status,
-    retry_after_seconds,
-)
+from ip_geofeed.networking.http import HeaderBudget, Reader, headers, read_body, read_final_status
+from ip_geofeed.networking.protocol import parse_retry_after
 from ip_geofeed.networking.whois import encode_query, query_apnic
 
 ATTEMPT_SECONDS = 120
@@ -46,6 +40,16 @@ class _RetryAfter(FetchError):
     def __init__(self, not_before: float) -> None:
         super().__init__("http-transient-status", transient=True)
         self.not_before = not_before
+
+
+@dataclass
+class _Attempts:
+    deadline: Deadline
+    left: int = ATTEMPTS
+
+    def start(self) -> Deadline:
+        self.left -= 1
+        return self.deadline.child(ATTEMPT_SECONDS)
 
 
 @dataclass(frozen=True)
@@ -133,6 +137,20 @@ def _redirect_url(target: Target, result: Response, hop: int, *, fixed: bool) ->
         raise FetchError("unsafe-https-url") from None
 
 
+def _public_retry_at(fields: dict[str, str], budget: Deadline) -> float | None:
+    delay = parse_retry_after(fields.get("retry-after"), budget.clock.wall())
+    # Public transient failures keep local backoff for missing/malformed values;
+    # a redirect with no valid delay can proceed without a server-imposed wait.
+    return budget.clock.now() + delay if isinstance(delay, float) else None
+
+
+def _pause_retry_after(delay: float, budget: Deadline) -> None:
+    # Return incomplete rather than tying up a poll across its next guard.
+    if delay > MAX_RETRY_AFTER_SLEEP or delay >= budget.remaining():
+        raise FetchError("http-retry-after-budget-exceeded")
+    budget.pause(delay)
+
+
 class Transport:
     """Use one verified TLS context and explicit budgets for network exchanges."""
 
@@ -188,13 +206,15 @@ class Transport:
     def _public_transient(
         self, target: Target, fields: dict[str, str], deadline: Deadline
     ) -> FetchError:
-        delay = retry_after_seconds(fields.get("retry-after", ""), deadline.clock.wall())
-        if delay is None:
+        not_before = _public_retry_at(fields, deadline)
+        if not_before is None:
             return FetchError("http-transient-status", transient=True)
-        not_before = deadline.clock.now() + delay
         # Store the actual hop here; the caller also records the selected URL.
-        self._public_not_before[target.url] = not_before
+        self._remember_public_wait(target.url, not_before)
         return _RetryAfter(not_before)
+
+    def _remember_public_wait(self, url: str, not_before: float) -> None:
+        self._public_not_before[url] = max(not_before, self._public_not_before.get(url, not_before))
 
     def _public_exchange(
         self, target: Target, selected: str, budget: Deadline, limit: int, fields: dict[str, str]
@@ -208,24 +228,45 @@ class Transport:
             return self._exchange(target, budget, limit, fields)
         except _RetryAfter as exc:
             # A refreshed redirect must not circumvent a wait from an earlier hop.
-            self._public_not_before[selected] = exc.not_before
+            self._remember_public_wait(selected, exc.not_before)
             raise
 
-    def _retry[T](self, operation: Callable[[Deadline], T], deadline: Deadline) -> T:
-        for attempt in range(ATTEMPTS):
+    def _wait_redirect(
+        self, not_before: float | None, attempt: Deadline, attempts: _Attempts
+    ) -> Deadline:
+        if not_before is None:
+            return attempt
+        delay = not_before - attempt.clock.now()
+        if delay <= 0:
+            return attempt
+        if not_before >= attempt.end and not attempts.left:
+            raise FetchError("http-retry-after-budget-exceeded")
+        _pause_retry_after(delay, attempts.deadline)
+        now = attempt.clock.now()
+        if now < not_before:
+            raise FetchError("http-retry-after-budget-exceeded")
+        if now < attempt.end:
+            return attempt
+        # The idle wait can outlast the first I/O budget without replaying
+        # the redirect. A fresh I/O budget costs one of the same attempts.
+        if not attempts.left:
+            raise FetchError("http-retry-after-budget-exceeded")
+        return attempts.start()
+
+    def _retry[T](self, operation: Callable[[Deadline, _Attempts], T], deadline: Deadline) -> T:
+        attempts = _Attempts(deadline)
+        for retry in range(ATTEMPTS):
             try:
-                return operation(deadline.child(ATTEMPT_SECONDS))
+                return operation(attempts.start(), attempts)
             except FetchError as exc:
-                if not exc.transient or attempt == ATTEMPTS - 1:
+                if not exc.transient or not attempts.left:
                     raise
-                delay = 2.0**attempt
+                delay = 2.0**retry
                 if isinstance(exc, _RetryAfter):
                     delay = max(delay, exc.not_before - deadline.clock.now())
-                    # Do not hold a caller (including a polling currency guard)
-                    # for a server-selected interval that exceeds this budget.
-                    if delay > MAX_RETRY_AFTER_SLEEP or delay >= deadline.remaining():
-                        raise FetchError("http-retry-after-budget-exceeded") from None
-                deadline.pause(delay)
+                    _pause_retry_after(delay, deadline)
+                else:
+                    deadline.pause(delay)
         raise AssertionError("unreachable")
 
     def get(
@@ -241,12 +282,10 @@ class Transport:
         request_headers = {"Cache-Control": "no-cache"} if fresh else {}
         selected = url_target(url, self.ports)
 
-        def operation(attempt: Deadline) -> Response:
+        def operation(attempt: Deadline, attempts: _Attempts) -> Response:
             target = selected
             seen: set[str] = set()
             for hop in range(REDIRECTS + 1):
-                if target.url in seen:
-                    raise FetchError("redirect-cycle")
                 seen.add(target.url)
                 result = self._public_exchange(
                     target, selected.url, attempt, limit, request_headers
@@ -255,7 +294,17 @@ class Transport:
                     raise FetchError("unexpected-not-modified")
                 if result.status not in REDIRECT:
                     return result
-                target = url_target(_redirect_url(target, result, hop, fixed=fixed), self.ports)
+                not_before = _public_retry_at(result.headers, attempt)
+                if not_before is not None and not_before > attempt.clock.now():
+                    # Even a rejected Location must not let later polls bypass
+                    # the responder's delay. Never constrain the destination.
+                    self._remember_public_wait(target.url, not_before)
+                    self._remember_public_wait(selected.url, not_before)
+                following = url_target(_redirect_url(target, result, hop, fixed=fixed), self.ports)
+                if following.url in seen:
+                    raise FetchError("redirect-cycle")
+                attempt = self._wait_redirect(not_before, attempt, attempts)
+                target = following
             raise AssertionError("unreachable")
 
         return self._retry(operation, deadline)
@@ -263,7 +312,7 @@ class Transport:
     def whois(self, query: str, deadline: Deadline) -> str:
         """Query the fixed APNIC service, retrying only transient failures."""
         request = encode_query(query)
-        return self._retry(lambda attempt: query_apnic(request, attempt), deadline)
+        return self._retry(lambda attempt, _: query_apnic(request, attempt), deadline)
 
     def github_exchange(
         self,

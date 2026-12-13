@@ -93,6 +93,13 @@ Check the exact legacy `Geofeed ` marker. Diagnose the final HTTP
 response, not interim headers. Do not bypass a target's retry delay
 or spend the final revision reserve fetching bytes.
 
+For [HTTP delays](docs/adr/0019-http-retry-semantics.md), distinguish
+redirects from transient failures, the wall time at receipt from elapsed
+time, and the selected URL from each hop. Exercise all five supported
+redirects with a fake clock. Keep HTTP date and delay parsing in
+`networking/protocol.py`. Never extend a deadline to satisfy a server
+or apply the public redirect policy to GitHub.
+
 For input or resource errors, see [ADR 0013](docs/adr/0013-error-boundaries.md).
 Check file type before content. For discovery, count distinct candidate and
 delegation prefixes before diagnosing the scope limit. A malformed redirect
