@@ -267,7 +267,7 @@ class VerificationTests(unittest.TestCase):
 
         with (
             patch.object(verification, "OFFLINE", guard),
-            patch.object(verification, "_Coverage", autospec=True) as coverage,
+            patch.object(verification, "Coverage", autospec=True) as coverage,
             patch.object(verification, "_test_files", return_value=[]),
             patch.object(verification, "_discover", return_value=suite),
             patch.object(verification, "load_checkout_package", side_effect=package_init),
@@ -276,6 +276,30 @@ class VerificationTests(unittest.TestCase):
         ):
             coverage.return_value.report.return_value = True
             self.assertFalse(verification._run_tests(("unit",)))
+        self.assertIn("offline tests: socket.getaddrinfo", output.getvalue())
+
+    def test_failed_package_load_restores_hooks_and_reports_blocked_network(self) -> None:
+        guard = verification._Offline()
+        original_hooks = sys.unraisablehook, threading.excepthook
+
+        def failing_init(_name: str) -> None:
+            with suppress(RuntimeError):
+                guard._audit("socket.getaddrinfo", ())
+            raise SystemExit(0)
+
+        with (
+            patch.object(verification, "OFFLINE", guard),
+            patch.object(verification, "Coverage", autospec=True),
+            patch.object(verification, "_test_files", return_value=[]),
+            patch.object(verification, "load_checkout_package", side_effect=failing_init),
+            patch("sys.addaudithook"),
+            patch("sys.stderr", new_callable=io.StringIO) as output,
+            self.assertRaisesRegex(ValueError, "cannot import test package"),
+        ):
+            verification._run_tests(("unit",))
+        self.assertEqual((sys.unraisablehook, threading.excepthook), original_hooks)
+        guard._audit("socket.getaddrinfo", ())  # Guard must no longer be active.
+        self.assertEqual(guard.network, ["socket.getaddrinfo"])
         self.assertIn("offline tests: socket.getaddrinfo", output.getvalue())
 
     def test_suite_filters_reject_duplicates_and_unknown_names(self) -> None:
@@ -291,11 +315,14 @@ class VerificationTests(unittest.TestCase):
         tests = root / "tests"
         unit = tests / "unit"
         unit.mkdir(parents=True)
+        (root / ".git").mkdir()
+        (tests / "__init__.py").touch()
         with (
             patch.object(verification, "ROOT", root),
             patch.object(verification, "TESTS", tests),
+            patch.object(verification, "_git_paths", return_value={Path("tests/__init__.py")}),
         ):
-            with self.assertRaisesRegex(ValueError, "missing test suite package"):
+            with self.assertRaisesRegex(ValueError, "missing or invalid test package"):
                 verification._test_files(("unit",))
             (unit / "__init__.py").touch()
             with self.assertRaisesRegex(ValueError, "no test files"):

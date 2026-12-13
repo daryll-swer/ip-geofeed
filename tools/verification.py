@@ -1,8 +1,6 @@
 """Run canonical offline regression suites and the repository quality gates."""
 
 import argparse
-import ast
-import dis
 import os
 import re
 import shutil
@@ -10,28 +8,18 @@ import subprocess
 import sys
 import threading
 import unittest
-from collections import defaultdict
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from importlib import import_module
 from pathlib import Path
-from types import CodeType
 
 from ip_geofeed.runtime import ROOT, load_checkout_package, require_runtime
+from tools.inventory import python_sources
+from tools.statement_coverage import Coverage
 
 SUITES = ("unit", "properties", "integration", "contracts")
-SOURCE = ROOT / "src"
 TESTS = ROOT / "tests"
 TOOL_BIN = ROOT / ".tooling" / "bin"
-CRITICAL_COVERAGE = {
-    "ip_geofeed/authority/discovery.py": 65,
-    "ip_geofeed/domain/reports.py": 65,
-    "ip_geofeed/github/issues.py": 65,
-    "ip_geofeed/networking/addresses.py": 65,
-    "ip_geofeed/networking/transport.py": 65,
-    "ip_geofeed/publication/verification.py": 65,
-    "ip_geofeed/runtime.py": 80,
-}
 NETWORK_EVENTS = frozenset(
     {
         "socket.bind",
@@ -72,27 +60,40 @@ def _suite_names(values: Sequence[str]) -> tuple[str, ...]:
     return selected
 
 
+def _require_test_package(directory: Path) -> None:
+    init = directory / "__init__.py"
+    if not directory.is_dir() or directory.is_symlink() or not init.is_file() or init.is_symlink():
+        raise ValueError(f"missing or invalid test package: {directory.relative_to(ROOT)}")
+
+
 def _test_files(selected: Sequence[str]) -> list[Path]:
-    # Verify that files cannot silently disappear from discovery or a tracked suite.
-    if (ROOT / ".git").exists():
-        tracked = _git_paths("--cached", "--", "tests")
-        for path in sorted(tracked):
-            if path.match("test*.py") and not (ROOT / path).is_file():
-                raise ValueError(f"missing test file: {path}")
-    for path in TESTS.rglob("test*.py"):
-        if path.relative_to(TESTS).parts[0] not in SUITES:
+    if not (ROOT / ".git").exists():
+        raise ValueError("test inventory requires the checkout root")
+    _require_test_package(TESTS)
+    for name in selected:
+        _require_test_package(TESTS / name)
+    sources = set(python_sources(TESTS, label="test", relative_to=ROOT))
+    tracked = {
+        ROOT / path for path in _git_paths("--cached", "--", "tests") if path.suffix == ".py"
+    }
+    if not tracked:
+        raise ValueError("Git inventory contains no tracked test sources")
+    if missing := tracked - sources:
+        raise ValueError(f"missing tracked test source: {min(missing).relative_to(ROOT)}")
+
+    suites: dict[str, list[Path]] = {name: [] for name in SUITES}
+    for path in sorted(sources):
+        if not path.name.startswith("test"):
+            continue
+        parts = path.relative_to(TESTS).parts
+        if len(parts) < 2 or parts[0] not in SUITES:
             raise ValueError(f"test file outside canonical suites: {path.relative_to(ROOT)}")
-    return [file for name in selected for file in _suite_files(name)]
-
-
-def _suite_files(name: str) -> list[Path]:
-    directory = TESTS / name
-    if not (directory / "__init__.py").is_file():
-        raise ValueError(f"missing test suite package: {name}")
-    files = sorted(directory.rglob("test*.py"))
-    if not files:
-        raise ValueError(f"no test files in suite: {name}")
-    return files
+        _test_module_name(path)
+        suites[parts[0]].append(path)
+    for name in selected:
+        if not suites[name]:
+            raise ValueError(f"no test files in suite: {name}")
+    return [file for name in selected for file in suites[name]]
 
 
 def _cases(suite: unittest.TestSuite) -> Iterator[unittest.TestCase]:
@@ -106,11 +107,29 @@ def _cases(suite: unittest.TestSuite) -> Iterator[unittest.TestCase]:
 def _test_module_name(file: Path) -> str:
     relative = file.relative_to(ROOT).with_suffix("")
     for directory in file.relative_to(TESTS).parents:
-        if not (TESTS / directory / "__init__.py").is_file():
-            raise ValueError(f"missing package for test file: {relative}")
-    if not file.is_file() or file.is_symlink() or not all(p.isidentifier() for p in relative.parts):
+        _require_test_package(TESTS / directory)
+    if not all(p.isidentifier() for p in relative.parts):
         raise ValueError(f"invalid test file: {relative}")
     return ".".join(relative.parts)
+
+
+def _load_test_suite(name: str, file: Path, loader: unittest.TestLoader) -> unittest.TestSuite:
+    try:
+        module = import_module(name)
+    except Exception as exc:
+        raise ValueError(f"cannot import test module: {name} ({type(exc).__name__})") from None
+    if module.__file__ != str(file):
+        raise ValueError(f"unexpected module for test file: {name}")
+    # A load_tests hook can silently replace the cases the standard loader found.
+    if getattr(module, "load_tests", None) is not None:
+        raise ValueError(f"custom load_tests is not supported: {name}")
+    try:
+        suite = loader.loadTestsFromModule(module)
+    except Exception as exc:
+        raise ValueError(f"cannot load test module: {name} ({type(exc).__name__})") from None
+    if loader.errors:
+        raise ValueError(f"unittest could not load test file: {name}")
+    return suite
 
 
 def _discover(files: Sequence[Path]) -> unittest.TestSuite:
@@ -119,12 +138,7 @@ def _discover(files: Sequence[Path]) -> unittest.TestSuite:
     known: set[str] = set()
     for file in files:
         name = _test_module_name(file)
-        module = import_module(name)
-        if module.__file__ != str(file):
-            raise ValueError(f"unexpected module for test file: {name}")
-        suite = loader.loadTestsFromModule(module)
-        if loader.errors:
-            raise ValueError(f"unittest could not load test file: {name}")
+        suite = _load_test_suite(name, file, loader)
         ids = [test.id() for test in _cases(suite)]
         if not ids:
             raise ValueError(f"zero tests in module: {name}")
@@ -191,97 +205,42 @@ class _Offline:
 OFFLINE = _Offline()
 
 
-def _code_lines(code: CodeType) -> Iterator[int]:
-    yield from (line for _, line in dis.findlinestarts(code) if line is not None)
-    for item in code.co_consts:
-        if isinstance(item, CodeType):
-            yield from _code_lines(item)
-
-
-def _statements(file: Path) -> set[int]:
-    # Count executable AST statement lines, not continuation lines or docstrings.
-    source = file.read_bytes()
-    filename = str(file)
-    tree = ast.parse(source, filename)
-    statements = {node.lineno for node in ast.walk(tree) if isinstance(node, ast.stmt)}
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
-            and ast.get_docstring(node, clean=False) is not None
-        ):
-            statements.discard(node.body[0].lineno)
-    return statements.intersection(_code_lines(compile(source, filename, "exec")))
-
-
-class _Coverage:
-    """Collect CPython line events and count executable statement lines."""
-
-    def __init__(self) -> None:
-        self.lines: dict[str, set[int]] = defaultdict(set)
-        self.files = sorted(SOURCE.rglob("*.py"))
-        self.filenames = {str(file) for file in self.files}
-
-    def _line(self, code: CodeType, line: int) -> object:
-        if code.co_filename not in self.filenames:
-            return sys.monitoring.DISABLE
-        self.lines[code.co_filename].add(line)
-        return None
-
-    @contextmanager
-    def watch(self) -> Iterator[None]:
-        """Collect executed checkout statements, including across test threads."""
-        monitor = sys.monitoring
-        tool = monitor.COVERAGE_ID
-        monitor.use_tool_id(tool, "geofeed statement coverage")
-        try:
-            monitor.register_callback(tool, monitor.events.LINE, self._line)
-            monitor.set_events(tool, monitor.events.LINE)
-            yield
-        finally:
-            monitor.set_events(tool, 0)
-            monitor.register_callback(tool, monitor.events.LINE, None)
-            monitor.free_tool_id(tool)
-
-    def report(self, *, enforce: bool) -> bool:
-        """Print the inventory including unimported files and apply critical floors."""
-        passed = True
-        hit = total = 0
-        missing = set(CRITICAL_COVERAGE)
-        print("Executable statement-line coverage:")
-        for file in self.files:
-            name = file.relative_to(SOURCE).as_posix()
-            missing.discard(name)
-            statements = _statements(file)
-            count = len(statements & self.lines.get(str(file), set()))
-            hit += count
-            total += len(statements)
-            print(f"  {count:3}/{len(statements):3}  {name}")
-            if (
-                enforce
-                and (floor := CRITICAL_COVERAGE.get(name)) is not None
-                and (not statements or count * 100 < floor * len(statements))
-            ):
-                print(f"  critical coverage below {floor}%: {name}", file=sys.stderr)
-                passed = False
-        if enforce and missing:
-            print(
-                f"Missing critical coverage inputs: {', '.join(sorted(missing))}", file=sys.stderr
-            )
-            passed = False
-        print(f"  {hit}/{total} total ({hit / total:.1%})" if total else "  no source statements")
-        return passed and total > 0
+def _run_suite(suite: unittest.TestSuite) -> bool:
+    cases = tuple(_cases(suite))
+    result = unittest.TextTestRunner(verbosity=1, warnings="error").run(suite)
+    if result.testsRun != len(cases):
+        print(f"offline tests: ran {result.testsRun} of {len(cases)} cases", file=sys.stderr)
+        return False
+    # A subtest skip does not mean its containing test method did not run.
+    skipped = {id(case) for case, _ in result.skipped}
+    if not any(id(case) not in skipped for case in cases):
+        print("offline tests: no test cases executed", file=sys.stderr)
+        return False
+    return result.wasSuccessful()
 
 
 def _run_tests(selected: Sequence[str]) -> bool:
-    files = _test_files(selected)
-    coverage = _Coverage()
-    with OFFLINE.watch(), coverage.watch():
-        load_checkout_package("tests")
-        suite = _discover(files)
-        result = unittest.TextTestRunner(verbosity=1, warnings="error").run(suite)
-    covered = coverage.report(enforce=set(selected) == set(SUITES))
-    clean = not OFFLINE.failed()
-    return result.wasSuccessful() and result.testsRun > 0 and covered and clean
+    phase = "cannot prepare offline tests"
+    try:
+        files = _test_files(selected)
+        coverage = Coverage()
+        try:
+            with OFFLINE.watch(), coverage.watch():
+                phase = "cannot import test package"
+                try:
+                    load_checkout_package("tests")
+                except Exception as exc:
+                    raise ValueError(f"{phase}: tests ({type(exc).__name__})") from None
+                phase = "cannot discover or run offline tests"
+                passed = _run_suite(_discover(files))
+        finally:
+            clean = not OFFLINE.failed()
+        phase = "cannot report test coverage"
+        covered = coverage.report(enforce=set(selected) == set(SUITES))
+        return passed and covered and clean
+    except SystemExit:
+        # A test or fixture cannot choose the CLI's exit status or log its payload.
+        raise ValueError(f"{phase}: unexpected SystemExit") from None
 
 
 def _scan_file(relative: Path) -> bool:

@@ -35,6 +35,12 @@ The two live operations emit version 1 JSON on stdout. The unprivileged [workflo
 
 [Report](src/ip_geofeed/domain/reports.py) owns bounded, deduplicated findings. Rediscovery replaces the authority stage only. Dropped actionable evidence makes the result incomplete. [ADR 0008](docs/adr/0008-live-reports.md) specifies the limits and failure semantics.
 
+## Offline verification
+
+[Verification](tools/verification.py) checks the Git and working-tree test inventories before importing the selected suites. It loads modules by qualified name inside the offline guard, then runs the standard library test runner. The [coverage collector](tools/statement_coverage.py) owns monitoring and critical statement thresholds. Both use the [source walker](tools/inventory.py) to reject symlinks and surface directory read failures. The quality commands and limited secret scan remain separate from the test result.
+
+[Import contracts](tests/contracts/test_architecture.py) check that local validation cannot reach live adapters through the inspected imports, unprivileged live operations do not import the issue writer and only the CLI's developer dispatch imports tooling from the source package. Static checks cannot prove the absence of arbitrary dynamic imports or enforce runtime permissions. See [ADR 0005](docs/adr/0005-strict-verification.md).
+
 ## Maintenance decisions
 
 [Source package](docs/adr/0004-source-package.md) · [Strict verification](docs/adr/0005-strict-verification.md) · [HTTP boundary](docs/adr/0006-http-boundary.md). The [original CI decision](docs/adr/0001-geofeed-ci.md) is historical. Change entry points, workflow callers, documentation and contract tests together.

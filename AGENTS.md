@@ -23,7 +23,7 @@ These are descriptive links, not validator inputs or fallback URLs. Discover app
 - Under `src/ip_geofeed/`: `domain/` owns shared types, reports and policy; `geofeed/` owns ISO validation, parsing, file and Git inputs and comparison.
 - `networking/` owns DNS, pinned connections, HTTP, WHOIS and deadlines. `authority/` owns APNIC identity, coverage, selection, lease evidence and RIPEstat results.
 - `operations/` coordinates audits, publication reports and release checks; `publication/` checks exact bytes and convergence. `github/` owns currency, authenticated API operations, safe issue rendering and reconciliation.
-- `tools/bootstrap.py` provisions tooling; `tools/verification.py` runs offline checks. `./geofeed ci-live` dispatches to `tools/live_checks.py` in the unprivileged workflow only. Do not use it as a local operator command. `pyproject.toml` owns lint and typing policy.
+- `tools/bootstrap.py` provisions tooling; `tools/verification.py` owns offline discovery and quality gates; `tools/statement_coverage.py` owns monitoring and statement thresholds. `./geofeed ci-live` dispatches to `tools/live_checks.py` in the unprivileged workflow only. Do not use it as a local operator command. `pyproject.toml` owns lint and typing policy.
 - `geofeed-policy.json`: reviewed prefix delegations and HTTPS-port exceptions, never feed URLs.
 - `requirements.txt`: hash-pinned ISO data. `requirements-dev.txt` and `tools/bootstrap.py` pin the quality tools. Install only inside the ignored `.tooling/` directory.
 - `.python-version` and `src/ip_geofeed/runtime.py`: single supported CPython release and enforcement. `./geofeed check-runtime` checks the published stable release; it never changes the pin.
@@ -113,6 +113,8 @@ Read the **Python maintenance** job summary as well as its conclusion. A newer s
 Use `./geofeed test` for all suites or select one or more of `unit`, `properties`, `integration` and `contracts`. Run `./geofeed check` before submission. This adds pinned Ruff lint and format checks, strict mypy over production, tooling and tests, actionlint and a limited pattern scan. It does not replace `./geofeed validate`, reviewing the staged diff or checking for sensitive data manually.
 
 Keep `-I -B -bb -X dev -X warn_default_encoding -W error` on project Python entry points, plus `-S` for publisher and release discovery. Do not suppress warnings or reduce coverage floors to get a pass. See [ADR 0005](docs/adr/0005-strict-verification.md).
+
+Both `test` and `check` require a Git checkout. For discovery failures, compare `git ls-files -- tests` with the working tree. Check regular package initialisers, suite placement, unique case IDs and import errors. Review deleted methods and staged removals against the previous revision. Keep fixtures offline. Do not add the checkout root to `sys.path`, follow a symlink to find tests or use a custom `load_tests` hook to replace cases.
 
 On release drift, verify the final CPython version on Python.org, runner availability and compatible wheels. Update `.python-version` in a reviewed PR. Review Ruff's language target on minor upgrades. Refresh affected hashes from upstream, test clean setup on supported platforms and check the merged workflows. Bootstrap requires a new `.tooling/` path to prevent writes through stale environment files. Do not float the pin, auto-upgrade or classify missing release data as a geofeed fault.
 
