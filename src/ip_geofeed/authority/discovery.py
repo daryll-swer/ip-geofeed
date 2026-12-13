@@ -10,7 +10,7 @@ from ip_geofeed.authority.evidence import Evidence
 from ip_geofeed.authority.registration import Registration, merge_reference
 from ip_geofeed.domain.networks import Network, Span, net_key
 from ip_geofeed.domain.policy import Policy
-from ip_geofeed.domain.reports import MAX_CANDIDATES, MAX_SELECTIONS, Report
+from ip_geofeed.domain.reports import MAX_SELECTIONS, Report
 from ip_geofeed.geofeed.parser import Feed
 from ip_geofeed.networking.deadlines import Deadline, FetchError
 
@@ -177,16 +177,8 @@ def _prefix_selections(
     return choices
 
 
-def _candidate_prefixes(feed: Feed, policy: Policy) -> set[Network] | None:
-    remaining = MAX_CANDIDATES - len(feed.rows)
-    if remaining < 0:
-        return None
-    # Only exact identity reduces work. Nested prefixes and different families
-    # are still distinct; the explicit-row policy check runs during discovery.
-    additional = {prefix for prefix in policy.delegations if prefix not in feed.rows}
-    if len(additional) > remaining:
-        return None
-    return feed.rows.keys() | additional
+def _candidate_prefixes(required: frozenset[Network]) -> tuple[Network, ...]:
+    return tuple(sorted(required, key=net_key))
 
 
 def discover(
@@ -196,22 +188,27 @@ def discover(
     deadline: Deadline,
     report: Report,
     observations: _Observations,
+    *,
+    required: frozenset[Network] | None,
 ) -> Discovery:
     """Select references and report authority, consulting routes only for third-party leases."""
     report.add(_STAGE, "info", "geofeed-signature-not-verified")
-    prefixes = _candidate_prefixes(feed, policy)
-    if prefixes is None:
+    if required is None:
         report.add(_STAGE, "incomplete", "registry-query-count-limit")
         return Discovery(())
-    report.start(_STAGE, prefixes)
+    prefixes = _candidate_prefixes(required)
+    if not report.plan_authority(required, prefixes):
+        report.add(_STAGE, "incomplete", "authority-plan-scope-mismatch")
+        return Discovery(())
     try:
         own_registrant = evidence.as_registrant(deadline)
-    except FetchError as exc:
-        report.add(_STAGE, "incomplete", exc.code)
+    except (FetchError, OSError) as exc:
+        code = exc.code if isinstance(exc, FetchError) else "network-io-unavailable"
+        report.add(_STAGE, "incomplete", code)
         return Discovery(())
     selected: set[Selection] = set()
     delegated_spans = [Span.of(prefix) for prefix in policy.delegations]
-    for prefix in sorted(prefixes, key=net_key):
+    for prefix in prefixes:
         if deadline.clock.now() >= deadline.end:
             break
         report.attempt(_STAGE, prefix)
@@ -223,9 +220,10 @@ def discover(
                 MAX_SELECTIONS - len(selected),
                 explicit_row=prefix in feed.rows,
             )
-        except FetchError as exc:
-            report.add(_STAGE, "incomplete", exc.code, prefix)
-            if exc.code == "registry-selection-limit" or deadline.clock.now() >= deadline.end:
+        except (FetchError, OSError) as exc:
+            code = exc.code if isinstance(exc, FetchError) else "network-io-unavailable"
+            report.add(_STAGE, "incomplete", code, prefix)
+            if code == "registry-selection-limit" or deadline.clock.now() >= deadline.end:
                 break
         else:
             selected.update(choices)

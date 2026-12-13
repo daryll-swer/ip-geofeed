@@ -12,7 +12,10 @@ from ip_geofeed.domain.networks import Network, network
 from ip_geofeed.domain.policy import Policy
 from ip_geofeed.domain.reports import SHA
 
-POLICY_PATH = Path(__file__).resolve().parents[3] / "geofeed-policy.json"
+FEED_NAME = "geofeed.csv"
+POLICY_NAME = "geofeed-policy.json"
+POLICY_PATH = Path(__file__).resolve().parents[3] / POLICY_NAME
+POLICY_LIMIT = 65536
 
 
 def read_bounded(path: Path, limit: int = BODY_LIMIT) -> bytes:
@@ -69,7 +72,15 @@ def _port_entry(item: object) -> tuple[str, int]:
 def load_policy(path: Path) -> Policy:
     """Load reviewed delegations and HTTPS port exceptions as a unit."""
     try:
-        doc = object_fields(load_json(read_bounded(path, 65536)))
+        return parse_policy(read_bounded(path, POLICY_LIMIT))
+    except OSError:
+        raise InputError("policy-unavailable", severity="incomplete") from None
+
+
+def parse_policy(raw: bytes) -> Policy:
+    """Validate bounded reviewed policy bytes from a file or commit."""
+    try:
+        doc = object_fields(load_json(raw))
         if set(doc) != {"version", "delegations", "https_ports"}:
             raise ValueError
         if type(doc["version"]) is not int or doc["version"] != 1:
@@ -83,8 +94,6 @@ def load_policy(path: Path) -> Policy:
         if len(port_set) != len(ports):
             raise ValueError
         return Policy(_delegations(delegations), port_set)
-    except OSError:
-        raise InputError("policy-unavailable", severity="incomplete") from None
     except RecursionError:
         raise InputError("policy-nesting-limit", severity="incomplete") from None
     except InputError:
@@ -102,6 +111,12 @@ def git_output(*args: str) -> bytes:
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
+            env={
+                "PATH": os.environ.get("PATH", os.defpath),
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_TERMINAL_PROMPT": "0",
+            },
             timeout=10,
             check=True,
         ).stdout
@@ -109,20 +124,23 @@ def git_output(*args: str) -> bytes:
         raise InputError("base-revision-unavailable", severity="incomplete") from None
 
 
-def _read_revision(revision: str, *, allow_empty: bool) -> bytes:
+def _require_commit(revision: str) -> None:
     if not revision or revision == "0" * 40:
         raise InputError("missing-base-revision", severity="incomplete")
     if not SHA.fullmatch(revision):
         raise InputError("invalid-base-revision")
     if git_output("-t", revision) != b"commit\n":
         raise InputError("base-revision-not-commit", severity="incomplete")
+
+
+def _revision_blob(revision: str, name: str, limit: int, *, allow_empty: bool = True) -> bytes:
     # An exact SHA without replacements fixes the object between sizing and reading.
-    spec = f"{revision}:geofeed.csv"
+    spec = f"{revision}:{name}"
     size_text = git_output("-s", spec)
     if not re.fullmatch(rb"[0-9]{1,20}\n", size_text):
         raise InputError("invalid-base-object-size", severity="incomplete")
     size = int(size_text)
-    if size > BODY_LIMIT:
+    if size > limit:
         raise InputError("input-size-limit", severity="incomplete")
     if not allow_empty and size == 0:
         raise InputError("empty-feed")
@@ -137,13 +155,24 @@ def _read_revision(revision: str, *, allow_empty: bool) -> bytes:
 
 def read_revision(revision: str) -> bytes:
     """Read a bounded, nonempty historical feed for advisory comparison."""
-    return _read_revision(revision, allow_empty=False)
+    _require_commit(revision)
+    return _revision_blob(revision, FEED_NAME, BODY_LIMIT, allow_empty=False)
 
 
 def accepted_blob(revision: str) -> bytes:
     """Read the publication from an exact commit, reporting unavailable evidence."""
     try:
         # A confirmed empty blob is still evidence for exact byte comparison.
-        return _read_revision(revision, allow_empty=True)
+        _require_commit(revision)
+        return _revision_blob(revision, FEED_NAME, BODY_LIMIT)
     except InputError:
         raise InputError("accepted-feed-unavailable", severity="incomplete") from None
+
+
+def read_revision_inputs(revision: str) -> tuple[bytes, bytes]:
+    """Read the bounded feed and policy blobs at one exact revision, without fallbacks."""
+    _require_commit(revision)
+    return (
+        _revision_blob(revision, FEED_NAME, BODY_LIMIT),
+        _revision_blob(revision, POLICY_NAME, POLICY_LIMIT),
+    )

@@ -22,6 +22,7 @@ These are descriptive links, not validator inputs or fallback URLs. Discover app
 - `geofeed`, `src/__main__.py`, `src/ip_geofeed/cli.py`: only supported command path. Dispatch imports only the selected operation.
 - Under `src/ip_geofeed/`: `domain/` owns shared types, reports and policy; `geofeed/` owns ISO validation, parsing, file and Git inputs and comparison.
 - `networking/` owns DNS, pinned connections, HTTP, WHOIS and deadlines. `authority/` owns APNIC identity, coverage, selection, lease evidence and RIPEstat results.
+- `geofeed/records.py` owns shared CSV and prefix syntax. `geofeed/scope.py` owns input obligations and event scope; see [ADR 0015](docs/adr/0015-authority-scope.md).
 - `operations/` coordinates audits, publication reports and release checks; `publication/` checks exact bytes and convergence. `github/` owns currency, authenticated API operations, safe issue rendering and reconciliation.
 - `tools/bootstrap.py` provisions tooling; `tools/verification.py` owns offline discovery and quality gates; `tools/statement_coverage.py` owns monitoring and statement thresholds. `pyproject.toml` owns lint and typing policy.
 - `./geofeed ci-live` dispatches to `tools/live_checks.py` in the read-only live job. It isolates the [trusted revision reader](docs/adr/0011-publication-currency.md) from the audit and publication commands. Do not use it as a local operator command.
@@ -66,6 +67,13 @@ Geographic truth remains operator-reviewed. Code membership and successful publi
 
 ## Troubleshooting and Scope
 
+For [authority recovery](docs/adr/0015-authority-scope.md), check the
+event commit's CSV and policy, not a later main or an assumed row count.
+Compare each completed authority scope with the distinct canonical union
+of feed and delegated prefixes. Matching reports can both be wrong.
+Preserve valid sibling diagnostics. Locate I/O failures at the failing
+operation; only transport construction is a transport setup failure.
+
 For input or resource errors, see [ADR 0013](docs/adr/0013-error-boundaries.md).
 Check file type before content. For discovery, count distinct candidate and
 delegation prefixes before diagnosing the scope limit. A malformed redirect
@@ -77,7 +85,7 @@ is missing evidence, not proof of a byte mismatch. Do not relax URL policy.
 4. For third-party data, inspect the supporting authorised routing block and containment. A ROA length restriction on a hypothetical geographic more-specific is not itself a failed real route.
 5. Check RIPEstat timestamps, terminal origins and each actual route against the [routing evidence table](docs/adr/0002-independent-validation-and-publication.md#clarification-corroborating-route-evidence). Never combine the ASN of one payload with the maximum length of another. Inspect both findings for a mixed case. Contradictory evidence is incomplete, not NotFound. Do not change ROAs or routing to make checks pass.
 6. For publication, inspect the currency stage first. For `operation=main-ref` in the live step check the event, ref, status, attempt and throttle class. Check token placement and read permission without printing the environment. Unavailable currency is not a byte mismatch. For a current revision, inspect cache evidence and respect the convergence deadline. Do not rewrite URLs, auto-publish a candidate or roll back.
-7. Inspect both v3 reports. Check mode, revision, work counts, skip reasons, findings and exit status together. For routing, compare snapshot time to evaluation time, then compare evaluation time to this run attempt. Check counts against total rows. Both forwarded reports must match the publisher's run ID and attempt. If a partial rerun reuses old outputs, rerun the full workflow with approval. Only two current passes permit recovery. Never copy raw contact records, credentials, private addresses or unchecked remote text into public diagnostics.
+7. Inspect both v3 reports. Check mode, revision, work counts, skip reasons, findings and exit status together. For routing, compare snapshot time to evaluation time, then compare evaluation time to this run attempt. Check path counts against RIPEstat snapshot rows and RPKI work against distinct observed origins. Check authority against the event's feed and delegation union, not routing or CSV row counts. Both forwarded reports must match the publisher's run ID and attempt. If a partial rerun reuses old outputs, rerun the full workflow with approval. Only two current passes permit recovery. Never copy raw contact records, credentials, private addresses or unchecked remote text into public diagnostics.
 8. If `publish-issue` fails, check the separate `live` result. Use the operation, status, attempt and throttle classification to distinguish permissions, throttling and missing evidence. Inspect open and closed bot issues for the exact first-line marker. LF and CRLF are equivalent in issue text only. Follow [ADR 0003](docs/adr/0003-issue-reconciliation.md#consequences); never replay a write blindly.
 
 Report the failing stage, safe evidence, checks not reached and next action in PLANS.md. Do not weaken security limits, enable ambient credentials/proxies, bypass protections or reinterpret an unavailable lookup as NotFound.
@@ -116,6 +124,14 @@ For structured reports, exit codes are 0 for pass/warning, 1 for failure, 2 for 
 Unavailable accepted Git data and unreadable policy are incomplete. A proven byte mismatch or malformed policy is a failure. Neither condition changes advisory comparison behaviour. See [ADR 0008](docs/adr/0008-live-reports.md) for evidence and issue-closure rules.
 
 ## Engineering checks
+
+For each completeness claim document the source of required work,
+attempts, conclusive results, independent receiver checks and remaining
+blind spots. Change legitimate skips, producer and consumer validation,
+the evidence matrix and independent negative tests together. Include
+correlated omissions in both modes and equal-sized substitutions in the
+producer. Keep recovery independent of rendered text and never import
+geography data into the site-free publisher.
 
 Read [ADR 0014](docs/adr/0014-verification-strategy.md) before changing
 the runner, coverage or architecture inventory. Use the shared strict

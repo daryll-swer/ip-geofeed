@@ -49,7 +49,10 @@ class _Poll:
             self.deadline.remaining()
             self.report.attempt("currency", "head")
             check = (self.final_currency or self.current) if final else self.current
-            current = check(self.deadline)
+            try:
+                current = check(self.deadline)
+            except OSError:
+                raise FetchError("network-io-unavailable") from None
             if current:
                 self.deadline.remaining()
         except FetchError as exc:
@@ -76,9 +79,15 @@ class _Poll:
         return selected.managed
 
     def fetch(self, url: str) -> _PollResult:
+        cached = self.cache.get(url)
+        try:
+            response = self.transport.get(url, self.deadline, cached=cached)
+        except OSError:
+            return _PollResult("incomplete", "network-io-unavailable")
+        except FetchError as exc:
+            return _PollResult("incomplete", exc.code)
         byte_mismatch = False
         try:
-            response = self.transport.get(url, self.deadline, cached=self.cache.get(url))
             if response.status != 200:
                 delay = cache_delay(response, self.deadline.clock.wall())
                 return _PollResult("failure", "publication-http-status", delay)

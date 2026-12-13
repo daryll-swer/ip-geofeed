@@ -3,7 +3,7 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import cast
+from typing import Literal, cast
 
 from ip_geofeed.domain.common import load_json, object_fields
 from ip_geofeed.domain.networks import network, public_ip
@@ -566,26 +566,36 @@ def validate_report(
     return decode_report(raw, mode, revision, run=run).outcome
 
 
-def issue_lines(
-    raw: str, mode: str, revision: str, *, run: RunBinding | None = None
-) -> tuple[bool, list[str]]:
-    """Return recovery status and safe issue text; false with no lines means superseded."""
-    try:
-        report = decode_report(raw, mode, revision, run=run)
-    except ValueError:
-        return render_issue_lines(None, mode)
-    return render_issue_lines(report, mode)
+type ScopeProblem = Literal["authority-scope-unavailable", "authority-scope-mismatch"]
+type EvidenceProblem = ScopeProblem | Literal["missing-or-invalid-report"]
 
 
-def render_issue_lines(report: DecodedReport | None, mode: str) -> tuple[bool, list[str]]:
+def authority_scope_problem(report: DecodedReport, expected: int | None) -> ScopeProblem | None:
+    """Corroborate positive reports without discarding proven negative diagnostics."""
+    if report.outcome not in {"pass", "warning"}:
+        return None
+    if expected is None:
+        return "authority-scope-unavailable"
+    if report.stages["authority"].work != Work(expected, expected, expected):
+        return "authority-scope-mismatch"
+    return None
+
+
+def render_issue_lines(
+    report: DecodedReport | None, mode: str, *, problem: EvidenceProblem | None = None
+) -> list[str]:
     """Render already validated evidence, or a fixed safe message when unavailable."""
-    if report is None:
+    if problem in {"authority-scope-unavailable", "authority-scope-mismatch"}:
+        return [f"- `{mode}/authority`: **incomplete** (`{problem}`)"] + (
+            _render_lines(report) if report is not None else []
+        )
+    if report is None or problem is not None:
         if mode not in STAGES:
-            return False, ["- **incomplete** (invalid report mode)"]
-        return False, [f"- `{mode}`: **incomplete** (missing or invalid report)"]
+            return ["- **incomplete** (invalid report mode)"]
+        return [f"- `{mode}`: **incomplete** (missing or invalid report)"]
     if report.outcome == "superseded":
-        return False, []
-    return report.outcome == "pass", _render_lines(report)
+        return []
+    return _render_lines(report)
 
 
 def _render_lines(report: DecodedReport) -> list[str]:

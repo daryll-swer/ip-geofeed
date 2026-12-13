@@ -13,7 +13,8 @@ from urllib.parse import urlencode
 from ip_geofeed import runtime
 from ip_geofeed.domain.common import object_fields
 from ip_geofeed.domain.observations import EvaluationWindow
-from ip_geofeed.domain.reports import SHA, RunBinding
+from ip_geofeed.domain.reports import SHA, ReportMode, RunBinding
+from ip_geofeed.geofeed.scope import revision_authority
 from ip_geofeed.github.client import (
     PUBLISHER_SECONDS,
     READ_ATTEMPTS,
@@ -30,7 +31,13 @@ from ip_geofeed.github.currency import (
     repository_name,
     workflow_binding,
 )
-from ip_geofeed.github.reporting import DecodedReport, decode_report, render_issue_lines
+from ip_geofeed.github.reporting import (
+    DecodedReport,
+    EvidenceProblem,
+    authority_scope_problem,
+    decode_report,
+    render_issue_lines,
+)
 from ip_geofeed.networking.deadlines import Clock, Deadline, FetchError
 from ip_geofeed.networking.transport import Transport, validate_github_token
 
@@ -211,6 +218,7 @@ class Issues:
 
 
 IssueAction = Literal["superseded", "unchanged", "closed", "updated", "opened"]
+type RecoveryDecision = Literal["recover", "attention", "invalid-evidence", "superseded"]
 type Current = Callable[[], EvaluationWindow | None]
 
 
@@ -228,7 +236,7 @@ def _plan(
     return "unchanged", None
 
 
-def _decode(raw: str, mode: str, revision: str, run: RunBinding) -> DecodedReport | None:
+def _decode(raw: str, mode: ReportMode, revision: str, run: RunBinding) -> DecodedReport | None:
     try:
         return decode_report(raw, mode, revision, run=run)
     except ValueError:
@@ -243,6 +251,65 @@ def _in_attempt(audit: DecodedReport | None, window: EvaluationWindow) -> bool:
     )
 
 
+def _superseded(audit: DecodedReport | None, publication: DecodedReport | None) -> bool:
+    return any(
+        report is not None and report.outcome == "superseded" for report in (audit, publication)
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class Recovery:
+    """A decision and per-report evidence status, independent of diagnostic text."""
+
+    decision: RecoveryDecision
+    audit_problem: EvidenceProblem | None = None
+    publication_problem: EvidenceProblem | None = None
+    in_attempt: bool = True
+
+
+def decide_recovery(
+    audit: DecodedReport | None,
+    publication: DecodedReport | None,
+    *,
+    expected: int | None,
+    window: EvaluationWindow | None,
+) -> Recovery:
+    """Combine run-bound evidence with the accepted scope and current attempt window."""
+    if window is None or _superseded(audit, publication):
+        return Recovery("superseded")
+    in_attempt = _in_attempt(audit, window)
+    audit_problem = (
+        "missing-or-invalid-report"
+        if audit is None or not in_attempt
+        else authority_scope_problem(audit, expected)
+    )
+    publication_problem = (
+        "missing-or-invalid-report"
+        if publication is None
+        else authority_scope_problem(publication, expected)
+    )
+    if audit_problem or publication_problem:
+        return Recovery("invalid-evidence", audit_problem, publication_problem, in_attempt)
+    if (
+        audit is not None
+        and publication is not None
+        and audit.outcome == publication.outcome == "pass"
+    ):
+        return Recovery("recover")
+    return Recovery("attention")
+
+
+def _issue_body(
+    recovery: Recovery, audit: DecodedReport | None, publication: DecodedReport | None
+) -> str:
+    if recovery.decision == "recover":
+        return ""
+    lines = render_issue_lines(audit, "audit", problem=recovery.audit_problem) + render_issue_lines(
+        publication, "publication", problem=recovery.publication_problem
+    )
+    return MARKER + "\n\nCurrent geofeed checks require attention.\n\n" + "\n".join(lines) + "\n"
+
+
 def update(
     issues: Issues,
     current: Current,
@@ -253,25 +320,19 @@ def update(
     run: RunBinding,
 ) -> IssueAction:
     """Choose one issue action and revalidate issue identity and currency before writing."""
-    audited, published = (
-        _decode(audit, "audit", revision, run),
-        _decode(publication, "publication", revision, run),
-    )
-    if any(
-        report is not None and report.outcome == "superseded" for report in (audited, published)
-    ):
+    audited = _decode(audit, "audit", revision, run)
+    published = _decode(publication, "publication", revision, run)
+    if _superseded(audited, published):
         return "superseded"
+    scope = revision_authority(revision)
     window = current()
-    if window is None:
-        return "superseded"
-    in_attempt = _in_attempt(audited, window)
-    results = (
-        render_issue_lines(audited if in_attempt else None, "audit"),
-        render_issue_lines(published, "publication"),
+    recovery = decide_recovery(
+        audited, published, expected=None if scope is None else scope.count, window=window
     )
-    complete = all(done for done, _ in results)
-    lines = [line for _, findings in results for line in findings]
-    body = MARKER + "\n\nCurrent geofeed checks require attention.\n\n" + "\n".join(lines) + "\n"
+    if window is None or recovery.decision == "superseded":
+        return "superseded"
+    complete = recovery.decision == "recover"
+    body = _issue_body(recovery, audited, published)
     for _ in range(READ_ATTEMPTS):
         pauses = issues.api.pauses
         existing = issues.find()
@@ -285,7 +346,7 @@ def update(
             newest = current()
             if newest is None:
                 return "superseded"
-            if newest.start != window.start or _in_attempt(audited, newest) != in_attempt:
+            if newest.start != window.start or _in_attempt(audited, newest) != recovery.in_attempt:
                 raise FetchError("workflow-report-window-changed")
         if issues.api.pauses != pauses:
             # The issue selector is no fresher than the main/run evidence after a wait.
@@ -357,7 +418,4 @@ def main(argv: list[str]) -> int:
         return 0
     except FetchError as exc:
         print(f"issue-publisher-incomplete: {exc.code}")
-        return 2
-    except KeyError, OSError, ValueError:
-        print("issue-publisher-incomplete: publisher-local-error")
         return 2

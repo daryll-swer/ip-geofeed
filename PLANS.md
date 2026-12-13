@@ -2,7 +2,44 @@
 
 Read [AGENTS.md](AGENTS.md), [architecture](ARCHITECTURE.md) and the applicable ADR before editing. Recheck the actual checkout, protection and current workflow results; recorded observations are not live health.
 
-## Evidence integrity and Python hardening
+## Authority scope and recovery
+
+Release branch: `codex/authority-scope-recovery`. Base: PR #19, `ad80352`,
+388 test IDs, 89.1% statements and 62.1% branch arms (informational).
+Independent fault injection exposed false recovery for a shortened
+authority plan and a rejected report for a late feed I/O error.
+Neither is evidence of a production incident.
+
+1. Reproduced both defects with offline regressions. A separate publisher
+   matrix allowed 36 of 64 simulated closures on the baseline; only one
+   matched the event scope. No real issues were changed in these tests.
+2. [ADR 0015](docs/adr/0015-authority-scope.md) binds authority to
+   candidate and delegated identities. Fault injection covered every
+   single omission and a substitution in both modes. The shared record
+   parser matched the baseline on 2,160 synthetic cases.
+3. Implemented both receiver checks, stage-specific I/O errors, recovery
+   independent of presentation and shared independent wire fixtures.
+   The matrix now permits only the matching pair. A separate 108 cases
+   varied the accepted input and delegations. Simulated rediscovery kept
+   the original obligation across omissions, substitutions and I/O loss.
+4. Offline gates passed: 403 tests, retaining all 388 prior IDs; Ruff,
+   strict mypy (84 files), actionlint and limited pattern scan. Advisory
+   expression diagnostics: 24/9/886 for source/tooling/tests. Independent
+   review identified loss of warnings on scope errors; the corrected
+   adapter logs safe diagnostics without exporting a contradictory pass.
+   A fresh document review distinguished routing rows from authority work.
+5. At commit time, hosted checks, deployment, verification and a fresh
+   whole-checkout audit remain pending. Check the [release PR](https://github.com/daryll-swer/ip-geofeed/pulls?q=is%3Apr+head%3Acodex%2Fauthority-scope-recovery)
+   for subsequent results. Before merge confirm the tested tree, required
+   validation, passing PR audit and skipped writer. After merge verify
+   both main runs, both published byte streams and issue reconciliation.
+   If all are verified, use the post-merge review there for the next action.
+
+Do not infer authority identities from counts. Preserve the geofeed,
+policy and workflow permissions. Stop on unsafe results; no direct
+push to main, live issue experiments or automatic rollback.
+
+## Evidence integrity and Python hardening (previous rollout)
 
 Baseline: `f1e6417`, 334 test IDs. Four protected PRs, in sequence:
 
@@ -12,23 +49,16 @@ Baseline: `f1e6417`, 334 test IDs. Four protected PRs, in sequence:
 2. **Verified (phases 3-4, [#17](https://github.com/daryll-swer/ip-geofeed/pull/17)):** [input and transport failures](docs/adr/0013-error-boundaries.md)
    and the discovery cap on distinct work.
 3. **Verified (phase 5, [#18](https://github.com/daryll-swer/ip-geofeed/pull/18)):** [structured diagnostics and typing](docs/adr/0013-error-boundaries.md#structured-diagnostics-and-typing).
-4. **Implemented (phases 6-8, fourth PR):** independent guard tests, shared inventory,
+4. **Merged (phases 6-8, [#19](https://github.com/daryll-swer/ip-geofeed/pull/19)):** independent guard tests, shared inventory,
    [verification review](docs/adr/0014-verification-strategy.md) and recovery.
 
 ### Recovery
 
-For the fourth PR, retain all 373 prior test IDs. Run the [offline gates](AGENTS.md#validation-entry-points),
-including comparison against the pre-change revision, plus `git diff --check`.
-Confirm guard removal fails the intended tests, valid controls still pass,
-the import path stays isolated and the CSV matches the [baseline](#baseline-and-rollout).
-Obtain independent correctness, security and documentation reviews.
-
-The [fourth PR, head `codex/verification-and-recovery`](https://github.com/daryll-swer/ip-geofeed/pulls?q=is%3Apr+head%3Acodex%2Fverification-and-recovery)
-is the record for hosted results that cannot be known at commit time.
-If that record shows successful deployment, no rollout action remains.
-Otherwise verify the exact tested tree, required `validate`, read-only
-audit and skipped PR writer. Check both main workflows, current v3 report
-bindings, public bytes and issue reconciliation before declaring success.
+The fourth PR merged at `ad80352`. For the next release use the
+[current task](#authority-scope-and-recovery) and [offline gates](AGENTS.md#validation-entry-points).
+Check the exact tested tree, required `validate`, read-only audit and
+skipped PR writer. Check both main workflows, current v3 report bindings,
+public bytes and issue reconciliation before declaring success.
 Stop on discrepancies. Do not infer write approval from this file.
 
 External data and service availability can change. Aggregates cannot
@@ -75,6 +105,11 @@ The read-only `./geofeed check-runtime` on the merged runtime confirmed
 the pinned release against the stable listing. This was not a scheduled run.
 
 ## Rollout evidence
+
+[PR #19](https://github.com/daryll-swer/ip-geofeed/pull/19) at `ad80352`:
+[validation](https://github.com/daryll-swer/ip-geofeed/actions/runs/49104851575)
+and [live checks](https://github.com/daryll-swer/ip-geofeed/actions/runs/49104851611)
+passed.
 
 [PR #18](https://github.com/daryll-swer/ip-geofeed/pull/18) at `824fa78`: 373 tests;
 [production](https://github.com/daryll-swer/ip-geofeed/actions/runs/49103403506)

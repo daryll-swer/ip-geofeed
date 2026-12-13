@@ -69,7 +69,7 @@ class FeedTests(unittest.TestCase):
 
     def test_feed_resource_limits_have_explicit_incomplete_severity(self) -> None:
         with (
-            patch("ip_geofeed.geofeed.parser.BODY_LIMIT", 1),
+            patch("ip_geofeed.geofeed.records.BODY_LIMIT", 1),
             self.assertRaises(InputError) as size_error,
         ):
             parse_feed(b"8.8.8.8,,,,\r\n", own=True)

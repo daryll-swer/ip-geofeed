@@ -50,6 +50,31 @@ _CURRENT_RECEIPT = b"main-reference-current operation=main-ref status=200 attemp
 _STALE_RECEIPT = (
     b"main-reference-superseded operation=main-ref status=200 attempt=1 throttle=none\n"
 )
+_FEED = b"8.8.8.0/24,,,,\r\n"
+_POLICY = b'{"version":1,"delegations":[],"https_ports":[]}'
+
+_FAKE_GIT = f"""#!/bin/sh
+set -eu
+test "$1 $2 $3" = '--no-lazy-fetch --no-replace-objects cat-file'
+test -z "${{GH_REF_TOKEN+x}}${{GH_ISSUE_TOKEN+x}}${{GITHUB_TOKEN+x}}${{GITHUB_OUTPUT+x}}"
+test -z "${{GIT_DIR+x}}${{GIT_CONFIG_COUNT+x}}${{HTTPS_PROXY+x}}${{HOME+x}}"
+test "$GIT_CONFIG_GLOBAL" = /dev/null
+test "$GIT_CONFIG_NOSYSTEM" = 1
+test "$GIT_TERMINAL_PROMPT" = 0
+case "$5" in
+    {REVISION}) test "$4" = -t; printf 'commit\\n'; exit ;;
+    {REVISION}:geofeed.csv) input=event-feed ;;
+    {REVISION}:geofeed-policy.json) input=event-policy ;;
+    *) exit 94 ;;
+esac
+test -f "$input"
+case "$4" in
+    -s) wc -c < "$input" | tr -d ' ' ;;
+    -t) printf 'blob\\n' ;;
+    blob) cat "$input" ;;
+    *) exit 95 ;;
+esac
+"""
 
 # The fake launcher uses a real inherited socket. The fake transport runs only in the
 # adapter, recording its calls without letting any test process reach the network.
@@ -195,8 +220,18 @@ class LiveChecksTests(unittest.TestCase):
             encoding="ascii",
         )
         launcher.chmod(0o700)
+        git = self.work / "git"
+        git.write_text(_FAKE_GIT, encoding="ascii")
+        git.chmod(0o700)
+        for path, raw in (
+            ("event-feed", _FEED),
+            ("geofeed.csv", _FEED),
+            ("event-policy", _POLICY),
+            ("geofeed-policy.json", _POLICY),
+        ):
+            (self.work / path).write_bytes(raw)
         self.environment = {
-            "PATH": os.defpath,
+            "PATH": f"{self.work}{os.pathsep}{os.defpath}",
             "GITHUB_ACTIONS": "true",
             "GITHUB_EVENT_NAME": "pull_request",
             "GITHUB_SHA": REVISION,
@@ -282,7 +317,9 @@ class LiveChecksTests(unittest.TestCase):
             patch.object(live_checks, "MAX_REPORT_CHARS", len(raw) - 1),
             self.assertRaises(ValueError),
         ):
-            live_checks._report(raw, "audit", REVISION, 0, audit_window=report_window(), run=RUN)
+            live_checks._report(
+                raw, "audit", REVISION, 0, authority_count=1, audit_window=report_window(), run=RUN
+            )
 
     def test_adapter_uses_child_wall_window_with_only_bounded_clock_skew(self) -> None:
         for evaluated_at, accepted in (
@@ -345,6 +382,86 @@ class LiveChecksTests(unittest.TestCase):
             (result.returncode, result.stdout, result.stderr), (0, forwarded(audit), b"")
         )
 
+    def test_adapter_reads_both_event_blobs_without_inheriting_credentials(self) -> None:
+        self.reply("audit", line(report_fields()))
+        self.reply("verify-publication", line(report_fields("publication")))
+        result = self.adapter(
+            TRUSTED_AUTH
+            | {
+                "GH_ISSUE_TOKEN": "synthetic-issue-credential",
+                "GITHUB_TOKEN": "synthetic-ambient-credential",
+                "GIT_DIR": "wrong-git-directory",
+                "GIT_CONFIG_COUNT": "2",
+                "HTTPS_PROXY": "http://proxy.example",
+                "HOME": "ambient-home",
+            }
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.output.read_bytes().splitlines()), 2)
+
+    def test_adapter_rejects_positive_scope_mismatch_but_keeps_warning_diagnostics(self) -> None:
+        good = line(report_fields("audit", "warning"))
+        self.reply("audit", good)
+        self.assertEqual(self.adapter().stdout, forwarded(good))
+        self.output.unlink()
+        wrong = json.loads(good)
+        wrong["stages"]["authority"]["work"] = {"expected": 2, "attempted": 2, "evaluated": 2}
+        self.reply("audit", line(wrong))
+        result = self.adapter()
+        self.assertEqual((result.returncode, result.stdout), (2, b""))
+        self.assertIn(b"authority-scope-mismatch", result.stderr)
+        self.assertIn(b"input-warning", result.stderr)
+        self.assertFalse(self.output.exists())
+
+    def test_adapter_blocks_a_pass_if_either_working_blob_drifted_before_or_during_child(
+        self,
+    ) -> None:
+        audit = line(report_fields())
+        self.reply("audit", audit)
+        for name, accepted in (("geofeed.csv", _FEED), ("geofeed-policy.json", _POLICY)):
+            path = self.work / name
+            original = self.work / "geofeed"
+            launcher = original.read_text(encoding="ascii")
+            drift = accepted + (b"# drift\r\n" if name.endswith(".csv") else b"\n")
+            for pre_drift in (True, False):
+                with self.subTest(name=name, pre_drift=pre_drift):
+                    path.write_bytes(drift if pre_drift else accepted)
+                    (self.work / "replacement").write_bytes(accepted if pre_drift else drift)
+                    original.write_text(
+                        launcher.replace(
+                            "set -eu\n", f"set -eu\n/bin/cp replacement {shlex.quote(name)}\n"
+                        ),
+                        encoding="ascii",
+                    )
+                    result = self.adapter()
+                    self.assertEqual((result.returncode, result.stdout), (2, b""))
+                    self.assertIn(b"authority-scope-unavailable", result.stderr)
+                    self.assertFalse(self.output.exists())
+            original.write_text(launcher, encoding="ascii")
+            path.write_bytes(accepted)
+
+    def test_unknown_scope_does_not_suppress_a_verified_failure_or_blocked_input(self) -> None:
+        (self.work / "event-policy").unlink()
+        cases: tuple[tuple[ReportOutcome, int], ...] = (
+            ("warning", 0),
+            ("failure", 1),
+            ("incomplete", 2),
+        )
+        for outcome, status in cases:
+            with self.subTest(outcome=outcome):
+                self.output.unlink(missing_ok=True)
+                audit = line(report_fields("audit", outcome))
+                self.reply("audit", audit, status=status)
+                result = self.adapter()
+                if status == 0:
+                    self.assertEqual((result.returncode, result.stdout), (2, b""))
+                    self.assertIn(b"authority-scope-unavailable", result.stderr)
+                    self.assertIn(b"input-warning", result.stderr)
+                    self.assertFalse(self.output.exists())
+                else:
+                    self.assertEqual((result.returncode, result.stdout), (status, forwarded(audit)))
+                    self.assertTrue(self.output.exists())
+
     def test_authenticated_publication_requires_initial_poll_and_explicit_final_proof(self) -> None:
         audit, publication = line(report_fields()), line(report_fields("publication"))
         self.reply("audit", audit)
@@ -369,7 +486,7 @@ class LiveChecksTests(unittest.TestCase):
                         "GITHUB_TOKEN": "synthetic-ambient",
                         "GITHUB_ENV": "ambient-output",
                         "GIT_CONFIG_GLOBAL": "ambient-config",
-                        "PATH": "/untrusted/path",
+                        "PATH": self.environment["PATH"] + ":/untrusted/path",
                     }
                 )
                 expected = (

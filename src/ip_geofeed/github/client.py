@@ -253,6 +253,9 @@ class GitHubAPI:
             if isinstance(exc, GitHubWireError):
                 status, fields = exc.status, exc.headers
             response, reason, transient = None, exc.code, exc.transient
+        except OSError:
+            # An I/O failure during a write may have occurred after transmission.
+            response, reason, transient = None, "network-io-unavailable", True
         throttle, delay = self._throttle(
             status, fields, response.body if response else b"", attempt
         )

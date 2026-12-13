@@ -12,11 +12,10 @@ from ip_geofeed.domain.networks import Network, Span, network
 from ip_geofeed.domain.policy import Policy
 from ip_geofeed.domain.reports import Report
 from ip_geofeed.geofeed.parser import Feed
-from ip_geofeed.github.reporting import issue_lines
 from ip_geofeed.networking.deadlines import FetchError
 from ip_geofeed.networking.transport import Response
 from ip_geofeed.operations.audit import audit
-from tests.support import Timer, complete_work, response
+from tests.support import Timer, complete_work, issue_lines, response
 
 ASN = 149794
 REVISION = "a" * 40
