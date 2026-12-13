@@ -6,8 +6,9 @@ from itertools import product
 from unittest.mock import Mock
 
 from ip_geofeed.domain.reports import Report, ReportMode, ReportStage, StageReason
-from ip_geofeed.github.issues import TrackingIssue, update
+from ip_geofeed.github.issues import TrackingIssue
 from ip_geofeed.github.reporting import issue_lines, validate_report
+from tests.support import reconcile_fixture, report_window
 from tools import live_checks
 
 REVISION = "c" * 40
@@ -24,7 +25,9 @@ EMPTY: tuple[tuple[ReportMode, ReportStage, str, ReportStage, str], ...] = (
 )
 OBSERVED: dict[str, int | str] = {
     "scope": "ripe-ris-bgp-state",
-    "timestamp": "2026-12-13T00:00:00+00:00",
+    "snapshot_at": "2026-11-21T15:00:00Z",
+    "evaluated_at": "2026-11-21T16:00:00Z",
+    "snapshot_rows": 16,
     "collectors": 4,
     "matching_paths": 12,
     "prefixes": 7,
@@ -47,7 +50,7 @@ def wire(
     mode: ReportMode,
     *,
     warning: bool = False,
-    version: int = 2,
+    version: int = 3,
     replace: tuple[ReportStage, object] | None = None,
 ) -> str:
     # Hand-written wire format, independent of Report, its enums and serialiser.
@@ -114,11 +117,19 @@ class ProducerTests(unittest.TestCase):
                     self.assertEqual(waiting.outcome, "incomplete")
                     failed = produce(mode)
                     failed.add(
-                        "feeds" if mode == "audit" else "publication", "failure", "feed-http-status"
+                        "feeds" if mode == "audit" else "publication",
+                        "failure",
+                        "feed-http-status" if mode == "audit" else "publication-http-status",
                     )
                     failed.add(stage, "warning", "other-warning")
                     self.assertEqual(failed.outcome, "failure")
-                    self.assertEqual(validate_report(failed.serialise(), mode, REVISION), "failure")
+                    if stage == "bgp":
+                        with self.assertRaises(ValueError):
+                            validate_report(failed.serialise(), mode, REVISION)
+                    else:
+                        self.assertEqual(
+                            validate_report(failed.serialise(), mode, REVISION), "failure"
+                        )
 
     def test_equal_counts_without_finalisation_are_incomplete(self) -> None:
         for mode, required in REQUIRED.items():
@@ -132,7 +143,14 @@ class ProducerTests(unittest.TestCase):
                     raw = report.serialise()
                     self.assertEqual(validate_report(raw, mode, REVISION), "incomplete")
                     self.assertEqual(
-                        live_checks._report((raw + "\n").encode("ascii"), mode, REVISION, 2), raw
+                        live_checks._report(
+                            (raw + "\n").encode("ascii"),
+                            mode,
+                            REVISION,
+                            2,
+                            audit_window=report_window(),
+                        ),
+                        raw,
                     )
                     self.assertFalse(issue_lines(raw, mode, REVISION)[0])
 
@@ -214,6 +232,7 @@ class CompletenessTests(unittest.TestCase):
                 "pass": wire(mode),
                 "warning": wire(mode, warning=True),
                 "old": wire(mode, version=1),
+                "v2": wire(mode, version=2),
                 "wrong-commit": wire(mode).replace(REVISION, "a" * 40),
                 "missing": "",
                 "partial": wire(mode, replace=("authority", complete(9) | {"work": work(9, 9, 8)})),
@@ -224,7 +243,9 @@ class CompletenessTests(unittest.TestCase):
             with self.subTest(audit=left, publication=right):
                 issues = Mock()
                 issues.find.return_value = TrackingIssue(42, "Tracking", "Earlier", "open", None)
-                action = update(issues, lambda: True, audit[left], publication[right], REVISION)
+                action = reconcile_fixture(
+                    issues, report_window, audit[left], publication[right], REVISION
+                )
                 expected = left == right == "pass"
                 self.assertIs(action == "closed", expected)
                 issues.write.assert_called_once()
@@ -234,7 +255,13 @@ class CompletenessTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_report(raw, mode, REVISION)
         with self.assertRaises(ValueError):
-            live_checks._report((raw + "\n").encode("ascii"), mode, REVISION, 0)
+            live_checks._report(
+                (raw + "\n").encode("ascii"),
+                mode,
+                REVISION,
+                0,
+                audit_window=report_window(),
+            )
         recovered, lines = issue_lines(raw, mode, REVISION)
         self.assertFalse(recovered)
         self.assertIn("invalid report", " ".join(lines))
@@ -248,9 +275,11 @@ class CompletenessTests(unittest.TestCase):
                 )
                 self.assertIs(issue_lines(raw, mode, REVISION)[0], not warning)
                 data = (raw + "\n").encode("ascii")
-                self.assertEqual(live_checks._report(data, mode, REVISION, 0), raw)
+                self.assertEqual(
+                    live_checks._report(data, mode, REVISION, 0, audit_window=report_window()), raw
+                )
                 with self.assertRaises(ValueError):
-                    live_checks._report(data, mode, REVISION, 2)
+                    live_checks._report(data, mode, REVISION, 2, audit_window=report_window())
                 self.rejected(mode, wire(mode, warning=warning, version=1))
 
     def test_warning_cannot_conceal_unaccounted_stage(self) -> None:

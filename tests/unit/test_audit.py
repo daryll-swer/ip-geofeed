@@ -20,6 +20,7 @@ from ip_geofeed.authority.registration import (
 from ip_geofeed.authority.routing import Observation, Rpki, Vrp
 from ip_geofeed.domain.common import InputError, timestamp
 from ip_geofeed.domain.networks import Network, Span, network
+from ip_geofeed.domain.observations import ObservationEvidence
 from ip_geofeed.domain.policy import Policy
 from ip_geofeed.domain.reports import Report, ReportMode, Work
 from ip_geofeed.geofeed.parser import Feed
@@ -29,7 +30,14 @@ from ip_geofeed.networking.deadlines import Deadline, FetchError
 from ip_geofeed.networking.transport import Response
 from ip_geofeed.operations.audit import audit, audit_feeds
 from ip_geofeed.operations.publication import main
-from tests.support import Timer, complete_discovery, complete_work, response, stale_currency
+from tests.support import (
+    OBSERVATION_TIME,
+    Timer,
+    complete_discovery,
+    complete_work,
+    response,
+    stale_currency,
+)
 
 MANAGED = "https://managed.example/feed"
 CHILD = "https://child.example/feed"
@@ -448,7 +456,9 @@ class RoutingTests(unittest.TestCase):
         self.ripe("bgp-state", timestamp=self.time, bgp_state=[], nr_routes=0)
         self.assertEqual(self.evidence.observations(self.timer.deadline).prefixes, ())
         evidence = fake_evidence()
-        evidence.observations.return_value = Observation((), self.time, 0, 0)
+        evidence.observations.return_value = Observation(
+            (), ObservationEvidence(OBSERVATION_TIME, OBSERVATION_TIME, 0, 0, 0, 0)
+        )
         item = reg("8.8.8.0/24")
         evidence.ranges.return_value = ([item], item)
         report = Report("audit")
@@ -468,7 +478,8 @@ class RoutingTests(unittest.TestCase):
         first, second, third = map(network, ("8.8.8.0/24", "8.8.9.0/24", "8.8.10.0/24"))
         evidence = fake_evidence()
         evidence.observations.return_value = Observation(
-            (first, first, second, third), self.time, 2, 4
+            (first, first, second, third),
+            ObservationEvidence(OBSERVATION_TIME, OBSERVATION_TIME, 4, 2, 4, 3),
         )
 
         def rpki(prefix: Network, deadline: Deadline) -> str:
@@ -498,7 +509,7 @@ class RoutingTests(unittest.TestCase):
         self.ripe("bgp-state", timestamp=self.time, bgp_state=[valid, foreign], nr_routes=2)
         result = self.evidence.observations(self.timer.deadline)
         self.assertEqual(result.prefixes, (network("8.8.8.0/24"),))
-        self.assertEqual(result.matching_paths, 1)
+        self.assertEqual(result.evidence.matching_paths, 1)
         for time, route, code in (
             (self.time, dict(valid, path=[None, 149794]), "malformed-bgp-observation"),
             ("2020-01-01T01:01:01Z", valid, "stale-bgp-observation"),
@@ -508,6 +519,44 @@ class RoutingTests(unittest.TestCase):
             self.ripe("bgp-state", timestamp=time, bgp_state=[route], nr_routes=1)
             with self.assertRaisesRegex(FetchError, code):
                 self.evidence.observations(self.timer.deadline)
+
+    def test_bgp_rejects_reduced_timestamp_and_scoped_peer_literals(self) -> None:
+        row = {"target_prefix": "8.8.8.0/24", "source_id": "01-8.8.4.4", "path": [149794]}
+        for when, route in (
+            (self.time[:16] + "Z", row),
+            (self.time, dict(row, source_id="01-fe80::1%eth0")),
+        ):
+            with self.subTest(when=when, route=route):
+                self.ripe("bgp-state", timestamp=when, bgp_state=[route], nr_routes=1)
+                with self.assertRaisesRegex(FetchError, "malformed-bgp-observation"):
+                    self.evidence.observations(self.timer.deadline)
+
+    def test_bgp_normalises_equivalent_source_times_and_counts_nonorigin_rows(self) -> None:
+        self.timer.sleep(0.234567)
+        rows = [
+            {"target_prefix": "8.8.8.0/24", "source_id": "01-8.8.4.4", "path": [149794]},
+            {"target_prefix": "8.8.8.0/24", "source_id": "02-2001:4860::1", "path": [210]},
+        ]
+        self.ripe(
+            "bgp-state",
+            timestamp="2026-11-21T17:00:00.123456+01:00",
+            query_time="2026-11-21T16:00:00.123456",
+            bgp_state=rows,
+            nr_routes=2,
+        )
+        result = self.evidence.observations(self.timer.deadline)
+        self.assertEqual(
+            result.evidence.document(),
+            {
+                "scope": "ripe-ris-bgp-state",
+                "snapshot_at": "2026-11-21T16:00:00.123456Z",
+                "evaluated_at": "2026-11-21T16:00:00.234567Z",
+                "snapshot_rows": 2,
+                "collectors": 2,
+                "matching_paths": 1,
+                "prefixes": 1,
+            },
+        )
 
     def test_irr_route_with_wrong_address_family_is_malformed(self) -> None:
         self.transport.whois.return_value = (
@@ -550,13 +599,9 @@ class AuthorityCommandTests(unittest.TestCase):
         def interrupted_audit(
             _feed: Feed, _policy: Policy, _evidence: Evidence, _deadline: Deadline, report: Report
         ) -> None:
-            report.observations = {
-                "scope": "ripe-ris-bgp-state",
-                "timestamp": "2026-11-21T16:00:00+00:00",
-                "collectors": 1,
-                "matching_paths": 1,
-                "prefixes": 1,
-            }
+            report.observations = ObservationEvidence(
+                OBSERVATION_TIME, OBSERVATION_TIME, 1, 1, 1, 1
+            ).document()
             complete_work(report, "bgp")
             report.add("input", "warning", "input-warning")
 
@@ -571,7 +616,7 @@ class AuthorityCommandTests(unittest.TestCase):
         self.assertEqual(status, 2)
         raw = output.call_args.args[0]
         document = json.loads(raw)
-        self.assertEqual(document["version"], 2)
+        self.assertEqual(document["version"], 3)
         self.assertEqual(document["stages"]["rpki"]["state"], "incomplete")
         self.assertIn(
             {"stage": "input", "severity": "warning", "code": "input-warning"}, document["findings"]
@@ -590,7 +635,7 @@ class AuthorityCommandTests(unittest.TestCase):
         self.assertEqual(audit_call.call_args.args[2].asn, 149794)
         document = json.loads(output.call_args.args[0])
         self.assertEqual(
-            (document["version"], document["mode"], document["outcome"]), (2, "audit", "incomplete")
+            (document["version"], document["mode"], document["outcome"]), (3, "audit", "incomplete")
         )
         self.assertEqual(document["stages"]["input"]["state"], "complete")
 

@@ -100,13 +100,7 @@ def _audit_observations(
         report.skip("rpki", StageReason.BGP_UNAVAILABLE)
         return None
     origins = tuple(dict.fromkeys(observed.prefixes))
-    report.observations = {
-        "scope": "ripe-ris-bgp-state",
-        "timestamp": observed.timestamp,
-        "collectors": observed.collectors,
-        "matching_paths": observed.matching_paths,
-        "prefixes": len(origins),
-    }
+    report.observations = observed.evidence.document()
     report.evaluate("bgp", "snapshot")
     report.finish("bgp")
     if not origins:

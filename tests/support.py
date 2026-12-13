@@ -1,17 +1,30 @@
 """Deterministic clocks, responses and reports shared by offline suites."""
 
 import json
+from datetime import UTC, datetime, timedelta
 
+from ip_geofeed.domain.observations import EvaluationWindow, ObservationEvidence
 from ip_geofeed.domain.reports import (
     STAGES,
     Report,
     ReportMode,
     ReportSeverity,
     ReportStage,
+    RunBinding,
     StageReason,
 )
+from ip_geofeed.github.issues import Current, IssueAction, Issues, update
 from ip_geofeed.networking.deadlines import Clock, Deadline
 from ip_geofeed.networking.transport import Response
+
+OBSERVATION_TIME = datetime(2026, 11, 21, 16, tzinfo=UTC)
+TEST_RUN = RunBinding(10, 2)
+
+
+def report_window() -> EvaluationWindow:
+    return EvaluationWindow(
+        OBSERVATION_TIME - timedelta(seconds=10), OBSERVATION_TIME + timedelta(minutes=2)
+    )
 
 
 class Timer:
@@ -73,13 +86,9 @@ def report_fixture(
     complete_discovery(report)
     if mode == "audit":
         complete_work(report, "bgp")
-        report.observations = {
-            "scope": "ripe-ris-bgp-state",
-            "timestamp": "2026-11-21T16:00:00+00:00",
-            "collectors": 2,
-            "matching_paths": 3,
-            "prefixes": 2,
-        }
+        report.observations = ObservationEvidence(
+            OBSERVATION_TIME - timedelta(hours=1), OBSERVATION_TIME, 4, 2, 3, 2
+        ).document()
         if rpki:
             complete_work(report, "rpki", "route-one", "route-two")
         complete_work(report, "feeds")
@@ -91,3 +100,19 @@ def report_fixture(
 
 def report_json(mode: ReportMode, revision: str, severity: ReportSeverity | None = None) -> str:
     return report_fixture(mode, revision, severity).serialise()
+
+
+def bind_fixture(raw: str, run: RunBinding = TEST_RUN) -> str:
+    if not raw:
+        return raw
+    document = json.loads(raw)
+    document["run"] = {"id": run.id, "attempt": run.attempt}
+    return json.dumps(document, separators=(",", ":"))
+
+
+def reconcile_fixture(
+    issues: Issues, current: Current, audit: str, publication: str, revision: str
+) -> IssueAction:
+    return update(
+        issues, current, bind_fixture(audit), bind_fixture(publication), revision, run=TEST_RUN
+    )

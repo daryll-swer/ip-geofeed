@@ -11,7 +11,8 @@ from typing import Literal
 from urllib.parse import urlencode
 
 from ip_geofeed import runtime
-from ip_geofeed.domain.reports import SHA
+from ip_geofeed.domain.observations import EvaluationWindow
+from ip_geofeed.domain.reports import SHA, RunBinding
 from ip_geofeed.github.client import (
     PUBLISHER_SECONDS,
     READ_ATTEMPTS,
@@ -22,8 +23,13 @@ from ip_geofeed.github.client import (
     object_fields,
     positive_int,
 )
-from ip_geofeed.github.currency import TRUSTED_EVENTS, publisher_current, repository_name
-from ip_geofeed.github.reporting import issue_lines
+from ip_geofeed.github.currency import (
+    TRUSTED_EVENTS,
+    publisher_current,
+    repository_name,
+    workflow_binding,
+)
+from ip_geofeed.github.reporting import DecodedReport, decode_report, render_issue_lines
 from ip_geofeed.networking.deadlines import Clock, Deadline, FetchError
 from ip_geofeed.networking.transport import Transport, validate_github_token
 
@@ -205,6 +211,7 @@ class Issues:
 
 
 IssueAction = Literal["superseded", "unchanged", "closed", "updated", "opened"]
+type Current = Callable[[], EvaluationWindow | None]
 
 
 def _plan(
@@ -221,16 +228,47 @@ def _plan(
     return "unchanged", None
 
 
+def _decode(raw: str, mode: str, revision: str, run: RunBinding) -> DecodedReport | None:
+    try:
+        return decode_report(raw, mode, revision, run=run)
+    except ValueError:
+        return None
+
+
+def _in_attempt(audit: DecodedReport | None, window: EvaluationWindow) -> bool:
+    return (
+        audit is None
+        or audit.observations is None
+        or window.includes(audit.observations.evaluated_at)
+    )
+
+
 def update(
-    issues: Issues, current: Callable[[], bool], audit: str, publication: str, revision: str
+    issues: Issues,
+    current: Current,
+    audit: str,
+    publication: str,
+    revision: str,
+    *,
+    run: RunBinding,
 ) -> IssueAction:
     """Choose one issue action and revalidate issue identity and currency before writing."""
-    results = [
-        issue_lines(raw, mode, revision)
-        for raw, mode in ((audit, "audit"), (publication, "publication"))
-    ]
-    if any(not complete and not lines for complete, lines in results) or not current():
+    audited, published = (
+        _decode(audit, "audit", revision, run),
+        _decode(publication, "publication", revision, run),
+    )
+    if any(
+        report is not None and report.outcome == "superseded" for report in (audited, published)
+    ):
         return "superseded"
+    window = current()
+    if window is None:
+        return "superseded"
+    in_attempt = _in_attempt(audited, window)
+    results = (
+        render_issue_lines(audited if in_attempt else None, "audit"),
+        render_issue_lines(published, "publication"),
+    )
     complete = all(done for done, _ in results)
     lines = [line for _, findings in results for line in findings]
     body = MARKER + "\n\nCurrent geofeed checks require attention.\n\n" + "\n".join(lines) + "\n"
@@ -243,10 +281,12 @@ def update(
             issues.api.deadline.pause(1)
             existing = issues.find()
         action, payload = _plan(existing, complete, body)
-        if (
-            payload is not None or rechecked_absence or issues.api.pauses != pauses
-        ) and not current():
-            return "superseded"
+        if payload is not None or rechecked_absence or issues.api.pauses != pauses:
+            newest = current()
+            if newest is None:
+                return "superseded"
+            if newest.start != window.start or _in_attempt(audited, newest) != in_attempt:
+                raise FetchError("workflow-report-window-changed")
         if issues.api.pauses != pauses:
             # The issue selector is no fresher than the main/run evidence after a wait.
             continue
@@ -256,7 +296,7 @@ def update(
     raise FetchError("issue-reconciliation-interrupted")
 
 
-def publisher_context(env: Mapping[str, str]) -> tuple[Issues, Callable[[], bool], str]:
+def publisher_context(env: Mapping[str, str]) -> tuple[Issues, Current, str, RunBinding]:
     """Build the bounded publisher after the workflow authorisation gate."""
     try:
         repository = repository_name(env.get("GITHUB_REPOSITORY", ""))
@@ -266,9 +306,7 @@ def publisher_context(env: Mapping[str, str]) -> tuple[Issues, Callable[[], bool
     if not SHA.fullmatch(revision):
         raise FetchError("invalid-workflow-revision")
     try:
-        run_id, attempt = int(env.get("GITHUB_RUN_ID", "")), int(env.get("GITHUB_RUN_ATTEMPT", ""))
-        if min(run_id, attempt) < 1:
-            raise ValueError
+        run = workflow_binding(env)
     except ValueError:
         raise FetchError("invalid-workflow-run") from None
     token = env.get("GH_ISSUE_TOKEN", "")
@@ -281,8 +319,9 @@ def publisher_context(env: Mapping[str, str]) -> tuple[Issues, Callable[[], bool
         raise FetchError("transport-initialisation-unavailable") from None
     return (
         Issues(api, repository),
-        lambda: publisher_current(api, repository, revision, run_id, attempt),
+        lambda: publisher_current(api, repository, revision, run.id, run.attempt),
         revision,
+        run,
     )
 
 
@@ -305,13 +344,14 @@ def main(argv: list[str]) -> int:
         print("issue-publisher-not-authorised")
         return 2
     try:
-        issues, current, revision = publisher_context(env)
+        issues, current, revision, run = publisher_context(env)
         result = update(
             issues,
             current,
             env.get("AUDIT_REPORT", ""),
             env.get("PUBLICATION_REPORT", ""),
             revision,
+            run=run,
         )
         print(f"issue-{result}")
         return 0

@@ -3,20 +3,24 @@
 import ipaddress
 import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Literal
 from urllib.parse import urlencode
 
 from ip_geofeed.authority.asn import as_number, roa_origin
 from ip_geofeed.authority.rpsl import apnic_source, rpsl_objects, scalar
-from ip_geofeed.domain.common import timestamp
 from ip_geofeed.domain.networks import Network, Span, net_key, network
+from ip_geofeed.domain.observations import (
+    SNAPSHOT_ROW_LIMIT,
+    ObservationEvidence,
+    StaleObservation,
+    source_time,
+)
 from ip_geofeed.networking.deadlines import Deadline, FetchError
 from ip_geofeed.networking.transport import Transport, decode_json
 
 _RIPESTAT = "https://stat.ripe.net/data"
 _API_LIMIT = 8 * 1024 * 1024
-_BGP_MAX_AGE = 12 * 3600
 
 type RpkiState = Literal[
     "valid", "not-found", "invalid-asn", "invalid-length", "invalid-asn-and-length"
@@ -37,9 +41,11 @@ class Observation:
     """Observed origins and the scope of the RIS snapshot."""
 
     prefixes: tuple[Network, ...]
-    timestamp: str
-    collectors: int
-    matching_paths: int
+    evidence: ObservationEvidence
+
+    def __post_init__(self) -> None:
+        if len(set(self.prefixes)) != self.evidence.prefixes:
+            raise ValueError("observation prefix count mismatch")
 
 
 @dataclass(frozen=True)
@@ -124,6 +130,8 @@ def _collector(source: object) -> int:
     if not isinstance(source, str) or not re.fullmatch(r"[0-9]{1,3}-[^-]{1,64}", source):
         raise ValueError
     collector, peer = source.split("-", 1)
+    if "%" in peer:
+        raise ValueError
     ipaddress.ip_address(peer)
     return int(collector)
 
@@ -138,10 +146,7 @@ def _snapshot(data: dict[str, object]) -> tuple[datetime, list[object]]:
     times: set[datetime] = set()
     for key in ("timestamp", "query_time"):
         if key in data:
-            value = data[key]
-            if not isinstance(value, str):
-                raise ValueError
-            times.add(timestamp(value))
+            times.add(source_time(data[key], allow_naive=True))
     if len(times) != 1:
         raise ValueError
     routes = data["bgp_state"]
@@ -149,7 +154,7 @@ def _snapshot(data: dict[str, object]) -> tuple[datetime, list[object]]:
         not isinstance(routes, list)
         or type(data["nr_routes"]) is not int
         or data["nr_routes"] != len(routes)
-        or len(routes) > 30_000
+        or len(routes) > SNAPSHOT_ROW_LIMIT
     ):
         raise ValueError
     return times.pop(), routes
@@ -167,19 +172,24 @@ def fetch_observations(asn: int, transport: Transport, deadline: Deadline) -> Ob
             deadline.remaining()
             if not isinstance(row, dict):
                 raise ValueError
-            route = _prefix(row["target_prefix"])
+            target: object = row["target_prefix"]
+            if not isinstance(target, str) or "/" not in target:
+                raise ValueError
+            route = _prefix(target)
             collectors.add(_collector(row["source_id"]))
             if _path_origin(row["path"]) == asn:
                 prefixes.add(route)
                 paths += 1
-    except KeyError, TypeError, ValueError:
+        deadline.remaining()
+        evaluated = datetime.fromtimestamp(deadline.clock.wall(), UTC)
+        evidence = ObservationEvidence(
+            when, evaluated, len(routes), len(collectors), paths, len(prefixes)
+        )
+    except StaleObservation:
+        raise FetchError("stale-bgp-observation") from None
+    except KeyError, TypeError, ValueError, OverflowError, OSError:
         raise FetchError("malformed-bgp-observation") from None
-    age = deadline.clock.wall() - when.timestamp()
-    if age > _BGP_MAX_AGE or age < -300:
-        raise FetchError("stale-bgp-observation")
-    return Observation(
-        tuple(sorted(prefixes, key=net_key)), when.isoformat(), len(collectors), paths
-    )
+    return Observation(tuple(sorted(prefixes, key=net_key)), evidence)
 
 
 def _vrp(roa: object, route: Network) -> Vrp:

@@ -4,6 +4,8 @@ Date: 2026-12-13
 
 Status: Accepted. Supersedes the v1 completion and validation rules in
 [ADR 0008](0008-live-reports.md).
+[ADR 0012](0012-evidence-integrity.md) supersedes the v2 envelope version
+and observation format. The decision table below still applies.
 
 ## Decision
 

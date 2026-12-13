@@ -2,14 +2,38 @@
 
 Read [AGENTS.md](AGENTS.md), [architecture](ARCHITECTURE.md) and the applicable ADR before editing. Recheck the actual checkout, protection and current workflow results; recorded observations are not live health.
 
-## Active: reliable publication revision checks
+## Active: evidence integrity and Python hardening
 
-**Status:** production recovered on `400c69c`. Local implementation, offline
-checks and independent review complete. Submission and PR checks approved.
-See the [candidate PR](https://github.com/daryll-swer/ip-geofeed/pulls?q=is%3Apr+head%3Acodex%2Fauthenticate-publication-revision)
-for hosted results against the submitted SHA. Next: confirm required
-validation and read-only audit results, then obtain explicit approval
-of the reviewed revision before merging.
+Baseline: `f1e6417`, 334 test IDs. Four protected PRs, in sequence:
+
+1. **Implemented (phases 1-2):** [v3 evidence](docs/evidence-contract.md)
+   for both producers, the adapter and the publisher. Independent reviews
+   found and rechecked fixes for clock contradictions and mixed attempts.
+2. **Pending (phases 3-4):** classify input and transport failures; enforce
+   the discovery cap on distinct work.
+3. **Pending (phase 5):** typed interfaces, structured diagnostics and
+   stricter mypy gates.
+4. **Pending (phases 6-8):** invariant and mutation tests, one inventory,
+   infrastructure review, agent recovery and documentation.
+
+For these four changes only, the operator pre-approved protected merges
+after tests. Verify each exact candidate, independent reviews, required
+validation, successful read-only audit and skipped writer before merging.
+Verify the accepted tree, both main workflows, external bytes and issue
+state on each PR before proceeding. Stop on discrepancies. No protection
+changes, history edits, experimental issues or changes to network data.
+Offline: 356 tests passed, retaining the 334 baseline identities. Mock
+recovery rejected impossible counts, stale clocks and cross-attempt
+handoffs; a valid two-hour delay remained eligible. Validation and
+comparison passed, as did all strict gates. Next: verify the protected
+PR and production before starting phases 3-4.
+
+## PR #15: reliable publication revision checks
+
+[PR #15](https://github.com/daryll-swer/ip-geofeed/pull/15) merged at
+`f1e6417`. Validation and both live reports passed; all three authenticated
+revision checks returned 200 on their first attempt. Both public endpoints
+matched the accepted bytes and the publisher left #14 closed.
 
 ### Evidence
 
@@ -56,9 +80,7 @@ of the reviewed revision before merging.
 - The private stream assumes trusted peers making one request at a time.
   It does not authenticate processes or prove that external work occurred.
   A cancellation cannot retract an already exported report.
-- Hosted verification pending at commit time: follow the release gates below. Confirm PR
-  audit only, then on approved main check both reports, both public byte
-  streams and independent issue reconciliation. Do not reopen #14 as a test.
+- Hosted results are recorded on the PR. Do not reopen #14 as a test.
   Roll back the reader, workflow, adapter and contracts together if needed.
 
 ## PR #13 verification: evidence v2 and workflow contracts

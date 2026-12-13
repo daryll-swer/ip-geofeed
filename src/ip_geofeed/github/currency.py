@@ -1,12 +1,13 @@
 """Main-revision and workflow-run currency, without access to discovered feeds."""
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from urllib.parse import urlencode
 
-from ip_geofeed.domain.common import timestamp
-from ip_geofeed.domain.reports import SHA
+from ip_geofeed.domain.observations import EvaluationWindow, source_time
+from ip_geofeed.domain.reports import SHA, RunBinding
 from ip_geofeed.github.client import (
     READ_ATTEMPTS,
     GitHubAPI,
@@ -24,6 +25,16 @@ REPO = re.compile(r"[A-Za-z0-9_-]{1,100}/[A-Za-z0-9_.-]{1,100}")
 PUBLICATION_REPOSITORY = "daryll-swer/ip-geofeed"
 REF_SECONDS = 45
 _REF_LIMIT = 65536
+_RUN_NUMBER = re.compile(r"[1-9][0-9]{0,19}")
+
+
+def workflow_binding(env: Mapping[str, str]) -> RunBinding:
+    """Require canonical positive run identity from the workflow environment."""
+    run_id = env.get("GITHUB_RUN_ID", "")
+    attempt = env.get("GITHUB_RUN_ATTEMPT", "")
+    if not _RUN_NUMBER.fullmatch(run_id) or not _RUN_NUMBER.fullmatch(attempt):
+        raise ValueError("invalid workflow run")
+    return RunBinding(int(run_id), int(attempt))
 
 
 def repository_name(value: str) -> str:
@@ -210,8 +221,9 @@ def _listed_current(api: GitHubAPI, root: str, selection: _RunSelection, created
     raise reply.receipt.error("workflow-currency-unavailable")
 
 
-def current_run(api: GitHubAPI, repository: str, revision: str, run_id: int, attempt: int) -> bool:
-    """Establish run currency from a complete, consistent workflow listing."""
+def _attempt_start(
+    api: GitHubAPI, repository: str, revision: str, run_id: int, attempt: int
+) -> datetime | None:
     root = f"/repos/{repository_name(repository)}/actions"
     reply = api.get(Operation.RUN, f"{root}/runs/{run_id}")
     try:
@@ -220,33 +232,49 @@ def current_run(api: GitHubAPI, repository: str, revision: str, run_id: int, att
         if origin_id != run_id or origin_attempt < attempt:
             raise ValueError
         if origin_attempt > attempt or not _trusted(origin, repository, revision):
-            return False
-        origin_created = origin["created_at"]
-        if not isinstance(origin_created, str):
+            return None
+        created = source_time(origin["created_at"])
+        started = source_time(origin["run_started_at"])
+        if created - started > timedelta(seconds=2):
             raise ValueError
-        created = timestamp(origin_created).isoformat(timespec="seconds")
         selection = _RunSelection(repository, revision, (number, attempt, run_id), origin["event"])
     except KeyError, ValueError, OverflowError:
         raise reply.receipt.error("workflow-currency-unavailable") from None
-    return _listed_current(api, root, selection, created)
+    # Reruns can report created_at a little later than run_started_at.
+    lower = min(created, started).isoformat(timespec="seconds")
+    if not _listed_current(api, root, selection, lower):
+        return None
+    return started
+
+
+def current_run(api: GitHubAPI, repository: str, revision: str, run_id: int, attempt: int) -> bool:
+    """Establish run currency from a complete, consistent workflow listing."""
+    return _attempt_start(api, repository, revision, run_id, attempt) is not None
 
 
 def publisher_current(
     api: GitHubAPI, repository: str, revision: str, run_id: int, attempt: int
-) -> bool:
-    """Require the trusted run and main ref to agree without intervening backoff."""
+) -> EvaluationWindow | None:
+    """Return the current attempt's trusted time bounds, or None on supersession."""
     for _ in range(READ_ATTEMPTS):
         api.wait()
         pauses = api.pauses
-        if not current_run(api, repository, revision, run_id, attempt):
-            return False
+        started = _attempt_start(api, repository, revision, run_id, attempt)
+        if started is None:
+            return None
         reply = api.get(Operation.MAIN_REF, f"/repos/{repository}/git/ref/heads/main")
         try:
             if main_sha(reply.json()) != revision:
-                return False
+                return None
         except KeyError, TypeError, ValueError:
             raise reply.receipt.error("malformed-main-reference") from None
         # A retried late read cannot certify the earlier reads from before the wait.
         if api.pauses == pauses and api.ready:
-            return True
+            try:
+                checked = datetime.fromtimestamp(api.deadline.clock.wall(), UTC)
+                if started > checked:
+                    raise ValueError
+            except ValueError, OverflowError, OSError:
+                raise reply.receipt.error("workflow-currency-unavailable") from None
+            return EvaluationWindow(started, checked)
     raise reply.receipt.error("workflow-currency-interrupted")

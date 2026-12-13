@@ -319,7 +319,7 @@ class CliTests(unittest.TestCase):
         severity = {1: "failure", 2: "incomplete"}[status]
         self.assertEqual(
             (document["version"], document["mode"], document["revision"], document["outcome"]),
-            (2, mode, revision, severity),
+            (3, mode, revision, severity),
         )
         self.assertEqual(
             document["stages"]["input"]["state"], "complete" if status == 1 else "incomplete"

@@ -11,6 +11,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from ip_geofeed.cli import COMMANDS
 from ip_geofeed.domain.reports import (
@@ -19,16 +20,19 @@ from ip_geofeed.domain.reports import (
     Report,
     ReportMode,
     ReportOutcome,
+    RunBinding,
     StageReason,
 )
+from ip_geofeed.github.reporting import validate_report
 from ip_geofeed.operations.publication import AUDIT_SECONDS, EXIT
 from ip_geofeed.publication.verification import WINDOW
 from ip_geofeed.runtime import STRICT_FLAGS
-from tests.support import complete_discovery, complete_work, report_fixture
+from tests.support import complete_discovery, complete_work, report_fixture, report_window
 from tools import live_checks
 
 ROOT = Path(__file__).resolve().parents[2]
 REVISION = "a" * 40
+RUN = RunBinding(10, 2)
 REPOSITORY = "daryll-swer/ip-geofeed"
 TRUSTED = {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main"}
 TRUSTED_AUTH = TRUSTED | {"GH_REF_TOKEN": "synthetic-read-credential"}
@@ -58,6 +62,8 @@ assert "GH_REF_TOKEN" not in os.environ
 assert "GITHUB_TOKEN" not in os.environ
 assert "GITHUB_OUTPUT" not in os.environ
 assert "GITHUB_ENV" not in os.environ
+assert "GITHUB_RUN_ID" not in os.environ
+assert "GITHUB_RUN_ATTEMPT" not in os.environ
 assert "GIT_CONFIG_GLOBAL" not in os.environ
 assert os.environ["PATH"] == os.defpath
 status = int(Path("verify-publication.status").read_text(encoding="ascii"))
@@ -90,6 +96,7 @@ import json
 import os
 import signal
 import time
+from datetime import datetime
 from pathlib import Path
 from ip_geofeed.cli import main
 from ip_geofeed.networking.transport import Response
@@ -117,14 +124,15 @@ class FakeTransport:
         return Response(200, json.dumps(body).encode("ascii"), {}, "")
 
 live_checks.Transport = FakeTransport
+live_checks._wall_utc = lambda: datetime.fromisoformat("2026-11-21T16:00:00Z")
 if os.environ.get("FIXTURE_SHORT_AUDIT"):
     live_checks.CHECK_SECONDS["audit"] = 0.3
 if os.environ.get("FIXTURE_CANCEL_DURING_VALIDATION"):
-    validate = live_checks.validate_report
+    validate = live_checks.decode_report
     def interrupted(raw, mode, revision):
         os.kill(os.getpid(), signal.SIGTERM)
         return validate(raw, mode, revision)
-    live_checks.validate_report = interrupted
+    live_checks.decode_report = interrupted
 raise SystemExit(main())
 """
 
@@ -143,6 +151,10 @@ def report_fields(mode: ReportMode = "audit", outcome: ReportOutcome = "pass") -
 
 def line(data: dict[str, object]) -> bytes:
     return (json.dumps(data, ensure_ascii=True, separators=(",", ":")) + "\n").encode("ascii")
+
+
+def forwarded(raw: bytes, run: RunBinding = RUN) -> bytes:
+    return line(json.loads(raw) | {"run": {"id": run.id, "attempt": run.attempt}})
 
 
 class LiveChecksTests(unittest.TestCase):
@@ -189,6 +201,8 @@ class LiveChecksTests(unittest.TestCase):
             "GITHUB_EVENT_NAME": "pull_request",
             "GITHUB_SHA": REVISION,
             "GITHUB_REPOSITORY": REPOSITORY,
+            "GITHUB_RUN_ID": str(RUN.id),
+            "GITHUB_RUN_ATTEMPT": str(RUN.attempt),
             "GITHUB_OUTPUT": str(self.output),
         }
 
@@ -242,10 +256,53 @@ class LiveChecksTests(unittest.TestCase):
         self.reply("verify-publication", line(report_fields("publication")))
         result = self.adapter()
         self.assertEqual(
-            (result.returncode, result.stdout, result.stderr), (0, audit, b"audit diagnostic\n")
+            (result.returncode, result.stdout, result.stderr),
+            (0, forwarded(audit), b"audit diagnostic\n"),
         )
-        self.assertEqual(self.output.read_bytes(), b"audit=" + audit)
+        self.assertEqual(self.output.read_bytes(), b"audit=" + forwarded(audit))
         self.assert_invocations(AUDIT_ARGV)
+
+    def test_adapter_owns_run_binding_and_enforces_the_forwarded_size(self) -> None:
+        raw = line(report_fields())
+        self.reply("audit", raw)
+        result = self.adapter({"GITHUB_RUN_ATTEMPT": "3"})
+        rerun = RunBinding(RUN.id, 3)
+        self.assertEqual((result.returncode, result.stdout), (0, forwarded(raw, rerun)))
+        safe = result.stdout.decode("ascii").removesuffix("\n")
+        self.assertEqual(validate_report(safe, "audit", REVISION, run=rerun), "pass")
+        with self.assertRaises(ValueError):
+            validate_report(safe, "audit", REVISION, run=RUN)
+        self.output.unlink()
+        # The adapter rejects a child's binding even when its identifiers happen to match.
+        self.reply("audit", forwarded(raw))
+        result = self.adapter()
+        self.assertEqual((result.returncode, result.stdout), (2, b""))
+        self.assertFalse(self.output.exists())
+        with (
+            patch.object(live_checks, "MAX_REPORT_CHARS", len(raw) - 1),
+            self.assertRaises(ValueError),
+        ):
+            live_checks._report(raw, "audit", REVISION, 0, audit_window=report_window(), run=RUN)
+
+    def test_adapter_uses_child_wall_window_with_only_bounded_clock_skew(self) -> None:
+        for evaluated_at, accepted in (
+            ("2026-11-21T15:59:58Z", True),
+            ("2026-11-21T15:59:57.999999Z", False),
+            ("2026-11-21T16:00:02Z", True),
+            ("2026-11-21T16:00:02.000001Z", False),
+        ):
+            with self.subTest(evaluated_at=evaluated_at):
+                self.output.unlink(missing_ok=True)
+                document = json.loads(line(report_fields()))
+                document["observations"]["evaluated_at"] = evaluated_at
+                raw = line(document)
+                self.reply("audit", raw)
+                result = self.adapter()
+                self.assertEqual(
+                    (result.returncode, result.stdout),
+                    ((0, forwarded(raw)) if accepted else (2, b"")),
+                )
+                self.assertEqual(self.output.exists(), accepted)
 
     def test_missing_trusted_token_cannot_use_old_anonymous_publication_guard(self) -> None:
         audit = line(report_fields())
@@ -254,9 +311,9 @@ class LiveChecksTests(unittest.TestCase):
 
         result = self.adapter(TRUSTED)
 
-        self.assertEqual((result.returncode, result.stdout), (2, audit))
+        self.assertEqual((result.returncode, result.stdout), (2, forwarded(audit)))
         self.assertIn(b"github-token-missing", result.stderr)
-        self.assertEqual(self.output.read_bytes(), b"audit=" + audit)
+        self.assertEqual(self.output.read_bytes(), b"audit=" + forwarded(audit))
         self.assert_invocations(AUDIT_ARGV)
 
     def test_pull_request_rejects_accidental_read_token_before_spawning(self) -> None:
@@ -284,7 +341,9 @@ class LiveChecksTests(unittest.TestCase):
 
         result = self.adapter({"GITHUB_TOKEN": "synthetic", "GIT_CONFIG_GLOBAL": "ambient"})
 
-        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, audit, b""))
+        self.assertEqual(
+            (result.returncode, result.stdout, result.stderr), (0, forwarded(audit), b"")
+        )
 
     def test_authenticated_publication_requires_initial_poll_and_explicit_final_proof(self) -> None:
         audit, publication = line(report_fields()), line(report_fields("publication"))
@@ -313,15 +372,19 @@ class LiveChecksTests(unittest.TestCase):
                         "PATH": "/untrusted/path",
                     }
                 )
-                expected = audit + publication if mode == "normal" else audit
+                expected = (
+                    forwarded(audit) + forwarded(publication)
+                    if mode == "normal"
+                    else forwarded(audit)
+                )
                 self.assertEqual(
                     (result.returncode, result.stdout), (0 if mode == "normal" else 2, expected)
                 )
                 self.assertEqual(
                     self.output.read_bytes(),
                     b"audit="
-                    + audit
-                    + (b"publication=" + publication if mode == "normal" else b""),
+                    + forwarded(audit)
+                    + (b"publication=" + forwarded(publication) if mode == "normal" else b""),
                 )
                 self.assertEqual(calls.read_bytes() if calls.exists() else b"", b"GET\n" * gets)
                 combined = result.stdout + result.stderr + self.output.read_bytes()
@@ -342,9 +405,12 @@ class LiveChecksTests(unittest.TestCase):
 
         result = self.adapter(TRUSTED_AUTH)
 
-        self.assertEqual((result.returncode, result.stdout), (2, audit + publication))
         self.assertEqual(
-            self.output.read_bytes(), b"audit=" + audit + b"publication=" + publication
+            (result.returncode, result.stdout), (2, forwarded(audit) + forwarded(publication))
+        )
+        self.assertEqual(
+            self.output.read_bytes(),
+            b"audit=" + forwarded(audit) + b"publication=" + forwarded(publication),
         )
         self.assertEqual(
             result.stderr,
@@ -370,12 +436,13 @@ class LiveChecksTests(unittest.TestCase):
             (result.returncode, result.stdout, result.stderr),
             (
                 1,
-                audit + publication,
+                forwarded(audit) + forwarded(publication),
                 _CURRENT_RECEIPT,
             ),
         )
         self.assertEqual(
-            self.output.read_bytes(), b"audit=" + audit + b"publication=" + publication
+            self.output.read_bytes(),
+            b"audit=" + forwarded(audit) + b"publication=" + forwarded(publication),
         )
 
     def test_cancellation_during_report_validation_blocks_stdout_and_output(self) -> None:
@@ -414,9 +481,9 @@ class LiveChecksTests(unittest.TestCase):
                 if process.poll() is None:
                     process.kill()
                     process.communicate(timeout=3)
-        self.assertEqual((process.returncode, stdout), (2, audit))
+        self.assertEqual((process.returncode, stdout), (2, forwarded(audit)))
         self.assertIn(b"ERROR: live checks cancelled\n", stderr)
-        self.assertEqual(self.output.read_bytes(), b"audit=" + audit)
+        self.assertEqual(self.output.read_bytes(), b"audit=" + forwarded(audit))
         pid = int((self.work / "launch.pid").read_text(encoding="ascii"))
         with self.assertRaises(ProcessLookupError):
             os.kill(pid, 0)
@@ -448,10 +515,11 @@ class LiveChecksTests(unittest.TestCase):
                 }
                 self.assertEqual(
                     (result.stdout, result.stderr),
-                    (audit + publication, diagnostics[publication_outcome]),
+                    (forwarded(audit) + forwarded(publication), diagnostics[publication_outcome]),
                 )
                 self.assertEqual(
-                    self.output.read_bytes(), b"audit=" + audit + b"publication=" + publication
+                    self.output.read_bytes(),
+                    b"audit=" + forwarded(audit) + b"publication=" + forwarded(publication),
                 )
                 self.assert_invocations(AUDIT_ARGV, PUBLICATION_ARGV)
 
@@ -462,11 +530,11 @@ class LiveChecksTests(unittest.TestCase):
 
         result = self.adapter(TRUSTED_AUTH)
 
-        self.assertEqual((result.returncode, result.stdout), (2, publication))
+        self.assertEqual((result.returncode, result.stdout), (2, forwarded(publication)))
         self.assertEqual(
             result.stderr, b"ERROR: audit returned no valid report\n" + _CURRENT_RECEIPT * 3
         )
-        self.assertEqual(self.output.read_bytes(), b"publication=" + publication)
+        self.assertEqual(self.output.read_bytes(), b"publication=" + forwarded(publication))
         self.assert_invocations(AUDIT_ARGV, PUBLICATION_ARGV)
 
     def test_adapter_rejects_warning_exit_with_positive_bgp_and_unevaluated_rpki(self) -> None:
@@ -484,11 +552,11 @@ class LiveChecksTests(unittest.TestCase):
 
         result = self.adapter(TRUSTED_AUTH)
 
-        self.assertEqual((result.returncode, result.stdout), (2, publication))
+        self.assertEqual((result.returncode, result.stdout), (2, forwarded(publication)))
         self.assertEqual(
             result.stderr, b"ERROR: audit returned no valid report\n" + _CURRENT_RECEIPT * 3
         )
-        self.assertEqual(self.output.read_bytes(), b"publication=" + publication)
+        self.assertEqual(self.output.read_bytes(), b"publication=" + forwarded(publication))
         self.assert_invocations(AUDIT_ARGV, PUBLICATION_ARGV)
 
     def test_adapter_forwards_incomplete_report_with_missing_required_rpki(self) -> None:
@@ -502,10 +570,11 @@ class LiveChecksTests(unittest.TestCase):
 
         self.assertEqual(
             (result.returncode, result.stdout, result.stderr),
-            (2, audit + publication, _CURRENT_RECEIPT * 3),
+            (2, forwarded(audit) + forwarded(publication), _CURRENT_RECEIPT * 3),
         )
         self.assertEqual(
-            self.output.read_bytes(), b"audit=" + audit + b"publication=" + publication
+            self.output.read_bytes(),
+            b"audit=" + forwarded(audit) + b"publication=" + forwarded(publication),
         )
         self.assert_invocations(AUDIT_ARGV, PUBLICATION_ARGV)
 
@@ -524,11 +593,11 @@ class LiveChecksTests(unittest.TestCase):
 
         result = self.adapter(TRUSTED_AUTH)
 
-        self.assertEqual((result.returncode, result.stdout), (2, publication))
+        self.assertEqual((result.returncode, result.stdout), (2, forwarded(publication)))
         self.assertEqual(
             result.stderr, b"ERROR: audit returned no valid report\n" + _CURRENT_RECEIPT * 3
         )
-        self.assertEqual(self.output.read_bytes(), b"publication=" + publication)
+        self.assertEqual(self.output.read_bytes(), b"publication=" + forwarded(publication))
         self.assert_invocations(AUDIT_ARGV, PUBLICATION_ARGV)
 
     def test_invalid_publication_does_not_discard_audit(self) -> None:
@@ -538,11 +607,11 @@ class LiveChecksTests(unittest.TestCase):
 
         result = self.adapter(TRUSTED_AUTH)
 
-        self.assertEqual((result.returncode, result.stdout), (2, audit))
+        self.assertEqual((result.returncode, result.stdout), (2, forwarded(audit)))
         self.assertEqual(
             result.stderr, _CURRENT_RECEIPT * 3 + b"ERROR: publication returned no valid report\n"
         )
-        self.assertEqual(self.output.read_bytes(), b"audit=" + audit)
+        self.assertEqual(self.output.read_bytes(), b"audit=" + forwarded(audit))
         self.assert_invocations(AUDIT_ARGV, PUBLICATION_ARGV)
 
     def test_timed_out_audit_does_not_block_publication(self) -> None:
@@ -557,9 +626,9 @@ class LiveChecksTests(unittest.TestCase):
 
                 result = self.adapter(TRUSTED_AUTH, short_audit=True)
 
-                self.assertEqual((result.returncode, result.stdout), (2, publication))
+                self.assertEqual((result.returncode, result.stdout), (2, forwarded(publication)))
                 self.assertEqual(result.stderr, b"ERROR: audit timed out\n" + _CURRENT_RECEIPT * 3)
-                self.assertEqual(self.output.read_bytes(), b"publication=" + publication)
+                self.assertEqual(self.output.read_bytes(), b"publication=" + forwarded(publication))
                 self.assert_invocations(AUDIT_ARGV, PUBLICATION_ARGV)
 
     def test_finding_count_is_bounded_independently_of_report_bytes(self) -> None:
@@ -576,14 +645,14 @@ class LiveChecksTests(unittest.TestCase):
         valid = line(report | {"findings": findings[:-1]})
         self.reply("audit", valid)
         result = self.adapter()
-        self.assertEqual((result.returncode, result.stdout), (0, valid))
-        self.assertEqual(self.output.read_bytes(), b"audit=" + valid)
+        self.assertEqual((result.returncode, result.stdout), (0, forwarded(valid)))
+        self.assertEqual(self.output.read_bytes(), b"audit=" + forwarded(valid))
 
         self.reply("audit", line(report | {"findings": findings}))
         result = self.adapter()
         self.assertEqual((result.returncode, result.stdout), (2, b""))
         self.assertEqual(result.stderr, b"ERROR: audit returned no valid report\n")
-        self.assertEqual(self.output.read_bytes(), b"audit=" + valid)
+        self.assertEqual(self.output.read_bytes(), b"audit=" + forwarded(valid))
 
     def test_pr_pass_claim_with_failed_stage_is_neither_logged_nor_written(self) -> None:
         failure = report_fields(outcome="failure")
@@ -608,7 +677,8 @@ class LiveChecksTests(unittest.TestCase):
             "non-compact": (b" " + valid, 0),
             "interior space": (valid.replace(b'":', b'": ', 1), 0),
             "invalid JSON": (b"{untrusted\n", 0),
-            "duplicate top key": (b'{"version":2,' + valid[1:], 0),
+            "duplicate top key": (b'{"version":3,' + valid[1:], 0),
+            "old version": (line(regular | {"version": 2}), 0),
             "duplicate nested key": (
                 line(regular | {"observations": {}}).replace(
                     b'"observations":{}', b'"observations":{"a":1,"a":2}'
@@ -655,6 +725,9 @@ class LiveChecksTests(unittest.TestCase):
             {"GITHUB_ACTIONS": ""},
             {"GITHUB_EVENT_NAME": "pull_request_target"},
             {"GITHUB_SHA": "not-a-revision"},
+            {"GITHUB_RUN_ID": ""},
+            {"GITHUB_RUN_ATTEMPT": "0"},
+            {"GITHUB_RUN_ATTEMPT": "+2"},
             {"GITHUB_OUTPUT": ""},
         ):
             with self.subTest(update=update):
@@ -691,7 +764,9 @@ class LiveChecksTests(unittest.TestCase):
             TRUSTED_AUTH | {"GITHUB_OUTPUT": str(self.work / "missing" / "output")}
         )
 
-        self.assertEqual((result.returncode, result.stdout), (2, audit + publication))
+        self.assertEqual(
+            (result.returncode, result.stdout), (2, forwarded(audit) + forwarded(publication))
+        )
         self.assertEqual(
             result.stderr,
             b"ERROR: audit report handoff unavailable\n"
