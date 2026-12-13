@@ -1,0 +1,174 @@
+"""Poll managed references for exact bytes while the accepted revision is current."""
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+
+from ip_geofeed.authority.discovery import Discovery
+from ip_geofeed.domain.common import InputError
+from ip_geofeed.domain.reports import Report
+from ip_geofeed.geofeed.parser import parse_feed
+from ip_geofeed.networking.deadlines import Deadline, FetchError
+from ip_geofeed.networking.transport import Transport
+from ip_geofeed.publication.cache import BACKOFF_CAP, ResponseCache, cache_delay
+
+WINDOW = 2 * 60 * 60
+_DISCOVERY_REFRESH_RESERVE = 10 * 60
+_CURRENCY_INTERVAL = 120
+_STAGE = "publication"
+
+type _Discover = Callable[[Deadline, Report], Discovery]
+type _Current = Callable[[Deadline], bool]
+
+
+@dataclass(frozen=True)
+class _PollResult:
+    outcome: str
+    code: str = ""
+    cache_delay: int = 0
+
+
+@dataclass
+class _Poll:
+    expected: bytes
+    discovery: _Discover
+    current: _Current
+    transport: Transport
+    deadline: Deadline
+    report: Report
+    cache: ResponseCache = field(default_factory=ResponseCache)
+    results: dict[str, _PollResult] = field(default_factory=dict)
+
+    def guard(self) -> bool:
+        try:
+            self.deadline.remaining()
+            if not self.current(self.deadline):
+                self.report.add("currency", "superseded", "main-revision-superseded")
+                return False
+            self.deadline.remaining()
+        except FetchError as exc:
+            self.report.add("currency", "incomplete", exc.code)
+            return False
+        self.report.done("currency")
+        return True
+
+    def discover(self) -> set[str]:
+        fresh = Report(_STAGE, self.report.revision)
+        try:
+            selected = self.discovery(self.deadline, fresh)
+            self.deadline.remaining()
+        except FetchError as exc:
+            fresh.add("authority", "incomplete", exc.code)
+            selected = Discovery(())
+        # Keep only the latest, already canonicalised authority findings.
+        findings = self.report.findings
+        findings[:] = [row for row in findings if row["stage"] != "authority"]
+        findings.extend(fresh.findings)
+        self.report.stages["authority"] = fresh.stages["authority"]
+        return selected.managed
+
+    def fetch(self, url: str) -> _PollResult:
+        try:
+            response = self.transport.get(url, self.deadline, cached=self.cache.get(url))
+            if response.status != 200:
+                delay = cache_delay(response, self.deadline.clock.wall())
+                return _PollResult("failure", "publication-http-status", delay)
+            self.cache.store(url, response)
+            delay = cache_delay(response, self.deadline.clock.wall())
+            if response.body == self.expected:
+                return _PollResult("pass", cache_delay=delay)
+            try:
+                parse_feed(response.body, own=True, check_budget=self.deadline.remaining)
+            except InputError as exc:
+                outcome = "incomplete" if exc.code.endswith("-limit") else "failure"
+                verdict = _PollResult(outcome, "managed-" + exc.code, delay)
+            else:
+                verdict = _PollResult("failure", "publication-byte-mismatch", delay)
+            self.deadline.remaining()
+        except FetchError as exc:
+            return _PollResult("incomplete", exc.code)
+        return verdict
+
+    def poll(self, urls: set[str]) -> bool:
+        for url in sorted(urls):
+            if not self.guard():
+                return False
+            if self.deadline.clock.now() >= self.deadline.end:
+                break
+            self.results[url] = self.fetch(url)
+        return True
+
+    def matched(self, urls: set[str]) -> bool:
+        if not all(url in self.results and self.results[url].outcome == "pass" for url in urls):
+            return False
+        if self.guard():
+            self.report.done(_STAGE)
+        return True
+
+    def wait(self, now: float, backoff: int, refresh_at: float | None) -> bool:
+        delay = max([backoff] + [item.cache_delay for item in self.results.values()])
+        # Leave room for current-head verification before the window closes.
+        wake = min(now + delay, self.deadline.end - min(45, (self.deadline.end - now) / 2))
+        if refresh_at is not None:
+            wake = min(wake, refresh_at)
+        clock = self.deadline.clock
+        while clock.now() < wake:
+            clock.sleep(min(_CURRENCY_INTERVAL, wake - clock.now()))
+            # The next poll already checks currency at the final wake.
+            if clock.now() < wake and not self.guard():
+                return False
+        return True
+
+    def finish(self, urls: set[str], *, refreshed: bool) -> None:
+        if not refreshed or not self.guard():
+            self.report.add(_STAGE, "incomplete", "publication-final-check-unavailable")
+            return
+        for url in urls:
+            verdict = self.results.get(url)
+            if verdict is None:
+                self.report.add(_STAGE, "incomplete", "publication-final-check-unavailable")
+            elif verdict.outcome != "pass":
+                self.report.add(_STAGE, verdict.outcome, verdict.code)
+        self.report.done(_STAGE)
+
+
+def verify_publication(
+    expected: bytes,
+    discovery: _Discover,
+    current: _Current,
+    transport: Transport,
+    deadline: Deadline,
+    report: Report,
+) -> None:
+    """Poll managed publications and refresh discovery before final mismatch findings."""
+    poll = _Poll(expected, discovery, current, transport, deadline, report)
+    refresh_at = deadline.end - min(
+        _DISCOVERY_REFRESH_RESERVE, (deadline.end - deadline.clock.now()) / 4
+    )
+    refreshed = False
+    if not poll.guard():
+        return
+    urls = poll.discover()
+    backoff = 60
+    while True:
+        if report.stages["authority"] in {"incomplete", "failure", "unevaluated"}:
+            return
+        if not urls:
+            report.add(_STAGE, "warning", "no-managed-publications")
+            return
+        if not poll.poll(urls) or poll.matched(urls):
+            return
+        now = deadline.clock.now()
+        if now >= deadline.end:
+            break
+        if not refreshed and now >= refresh_at:
+            urls = poll.discover()
+            refreshed = True
+            poll.cache.retain(urls)
+            poll.results.clear()  # A final mismatch must follow refreshed discovery.
+            continue
+        if refreshed and deadline.end - now <= 60:
+            break
+        if not poll.wait(now, backoff, None if refreshed else refresh_at):
+            return
+        backoff = min(BACKOFF_CAP, backoff * 2)
+    poll.finish(urls, refreshed=refreshed)

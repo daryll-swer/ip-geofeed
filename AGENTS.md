@@ -4,7 +4,7 @@
 
 This repository publishes public RFC 8805 geofeed data for AS149794. Treat it as operational network data; preserve correctness over cosmetic geolocation.
 
-Read this file, [PLANS.md](PLANS.md), [ADR 0002](docs/adr/0002-independent-validation-and-publication.md) and [ADR 0003](docs/adr/0003-issue-reconciliation.md). Inspect `git status --short --branch`, `git diff` and affected code before editing. Preserve user changes. [ADR 0001](docs/adr/0001-geofeed-ci.md) describes the superseded design, not current validation guarantees.
+Read this file, any `RESUME.md`, [PLANS.md](PLANS.md), [ARCHITECTURE.md](ARCHITECTURE.md) and the ADRs relevant to the task, in that order. Inspect `git status --short --branch`, `git diff`, `git diff --cached` and affected code before editing. Preserve user changes. [ADR 0001](docs/adr/0001-geofeed-ci.md) describes the superseded design, not current validation guarantees.
 
 Keep task progress, actual test results, unresolved risks and the next action in PLANS.md. Keep durable decisions in ADRs. Recorded validation is historical evidence; rerun drift-prone external checks. Do not assume Markdown files load automatically.
 
@@ -19,20 +19,14 @@ These are descriptive links, not validator inputs or fallback URLs. Discover app
 ## File Map
 
 - `geofeed.csv`: public IPv4/IPv6 data; preserve CRLF bytes for this publication.
-- `scripts/validate_geofeed.py`: deterministic local validation entry point.
-- `scripts/check_authority.py`: live audit and publication verification entry point.
-- `scripts/feed.py`: shared CSV parsing, ISO checks and public policy validation.
-- `scripts/transport.py`: bounded HTTPS/WHOIS, public-address checks and pinned connections.
-- `scripts/evidence.py`: APNIC/RIPEstat response interpretation and registration/routing evidence.
-- `scripts/audit.py`: ownership, lease containment, reference selection and live audits.
-- `scripts/report.py`: public-safe stage outcomes and findings.
-- `scripts/publication.py`: bounded cache-aware byte verification and convergence.
-- `scripts/github_state.py`: main-revision and workflow-run currency checks.
-- `scripts/github_api.py`: bounded authenticated publisher client, throttle handling and safe diagnostics.
-- `scripts/update_issue.py`: guarded trusted-workflow issue reporting; no local writes without explicit authorisation.
+- `geofeed`, `src/__main__.py`, `src/ip_geofeed/cli.py`: only supported command path. Dispatch imports only the selected operation.
+- Under `src/ip_geofeed/`: `domain/` owns shared types, reports and policy; `geofeed/` owns ISO validation, parsing, file and Git inputs and comparison.
+- `networking/` owns DNS, pinned connections, HTTP, WHOIS and deadlines. `authority/` owns APNIC identity, coverage, selection, lease evidence and RIPEstat results.
+- `operations/` coordinates audits, publication reports and release checks; `publication/` checks exact bytes and convergence. `github/` owns currency, authenticated API operations, safe issue rendering and reconciliation.
+- `tools/bootstrap.py` provisions tooling; `tools/verification.py` runs offline checks. `pyproject.toml` owns lint and typing policy.
 - `geofeed-policy.json`: reviewed prefix delegations and HTTPS-port exceptions, never feed URLs.
-- `requirements.txt`: hash-pinned ISO data. `requirements-dev.txt` and `scripts/bootstrap.py` pin the quality tools. Install only inside the ignored `.tooling/` directory.
-- `.python-version` and `scripts/runtime_pin.py`: single supported CPython release and enforcement. `scripts/check_python_release.py` checks the published stable release; it never changes the pin.
+- `requirements.txt`: hash-pinned ISO data. `requirements-dev.txt` and `tools/bootstrap.py` pin the quality tools. Install only inside the ignored `.tooling/` directory.
+- `.python-version` and `src/ip_geofeed/runtime.py`: single supported CPython release and enforcement. `./geofeed check-runtime` checks the published stable release; it never changes the pin.
 - `.gitattributes`: preserves the committed CSV's CRLF bytes.
 - `tests/`: offline fixtures, boundary cases and security regression tests.
 - `.github/workflows/validate.yml` (Validate geofeed): the single required `validate` job. Preserve the name.
@@ -87,36 +81,36 @@ PR jobs remain unprivileged. Only trusted main/scheduled/manual reporting may re
 
 ## Validation Entry Points
 
-Use the [local setup](README.md#local-validation) from the repository root. Keep these entry points compatible:
+Use the [local setup](README.md#local-validation) from the repository root. Use Git and the exact final CPython release from [.python-version](.python-version). Never invoke individual modules in place of the launcher.
 
 ```bash
-.tooling/bin/python -B scripts/validate_geofeed.py geofeed.csv
-.tooling/bin/python -B scripts/check_authority.py --geofeed geofeed.csv --asn 149794
+./geofeed bootstrap
+./geofeed validate
+./geofeed compare --base-revision="$(git rev-parse HEAD)"
+./geofeed check
 ```
 
-The first command is local; the second queries external services. See PLANS.md for current validation results and any unverified activation steps.
+Skip bootstrap if already provisioned. Comparison uses the working candidate and a full local commit ID or `--base PATH`. A missing, obsolete or invalid baseline is advisory: inspect the Git diff manually. A bad candidate or policy still fails. See [ADR 0007](docs/adr/0007-independent-comparison.md).
 
-`check_authority.py` defaults to `--mode audit`. Publication mode additionally requires `--repository OWNER/REPO --revision FULL_SHA`; the local CSV must equal that commit's blob. Do not use it to claim an uncommitted candidate is published.
+Only with approval for external checks:
+
+```bash
+./geofeed audit --asn 149794
+./geofeed verify-publication --repository daryll-swer/ip-geofeed --revision "$(git rev-parse HEAD)"
+./geofeed check-runtime
+```
+
+Publication requires the accepted main commit and identical local CSV bytes. Never use it to claim an uncommitted candidate is published. Only the trusted publisher job runs `./geofeed reconcile-issue --apply`. Do not inject a token into other commands.
 
 For structured reports, exit codes are 0 for pass/warning, 1 for failure, 2 for incomplete and 3 for superseded. Inspect stages and findings too. `--json-report PATH` writes the same JSON printed to stdout; if the write fails, exit 2 may have no stdout report. Runtime and argument errors can occur before any report exists.
-
-For a local change review, `validate_geofeed.py --base PATH geofeed.csv` reports added, removed and changed prefix locations without rewriting either file. An unavailable historical comparison is advisory: review the Git diff directly. Never waive errors in the current feed or policy. See [ADR 0007](docs/adr/0007-independent-comparison.md).
 
 ## Maintenance
 
 Read the **Python maintenance** job summary as well as its conclusion. A newer stable release warns with exit 0; unavailable or inconsistent release evidence is incomplete. Neither is a geofeed finding.
 
-After [setup](README.md#local-validation), run the same offline suite and quality checks as CI:
+Use `./geofeed test` for all suites or select one or more of `unit`, `properties`, `integration` and `contracts`. Run `./geofeed check` before submission. This adds pinned Ruff lint and format checks, strict mypy over production, tooling and tests, actionlint and a limited pattern scan. It does not replace `./geofeed validate`, reviewing the staged diff or checking for sensitive data manually.
 
-```bash
-.tooling/bin/python -B -W error -m unittest discover -s tests
-.tooling/bin/ruff check scripts tests
-.tooling/bin/ruff format --check scripts tests
-.tooling/bin/mypy scripts
-.tooling/bin/actionlint -shellcheck= -pyflakes= .github/workflows/*.yml
-```
-
-Ruff covers code and tests; mypy covers the production and setup scripts. Optional external actionlint helpers are disabled for consistent results. Keep caches in `.tooling/` via `pyproject.toml`. The docs tests cover repository-relative links, conventional headings and workflow wiring; they cannot prove prose is accurate.
+Keep `-I -B -bb -X dev -X warn_default_encoding -W error` on project Python entry points, plus `-S` for publisher and release discovery. Do not suppress warnings or reduce coverage floors to get a pass. See [ADR 0005](docs/adr/0005-strict-verification.md).
 
 On release drift, verify the final CPython version on Python.org, runner availability and compatible wheels. Update `.python-version` in a reviewed PR. Review Ruff's language target on minor upgrades. Refresh affected hashes from upstream, test clean setup on supported platforms and check the merged workflows. Bootstrap requires a new `.tooling/` path to prevent writes through stale environment files. Do not float the pin, auto-upgrade or classify missing release data as a geofeed fault.
 

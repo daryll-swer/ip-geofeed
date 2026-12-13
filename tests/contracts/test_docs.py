@@ -1,0 +1,132 @@
+"""Check maintained documentation for local links and current CLI contracts."""
+
+import re
+import unittest
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
+
+from ip_geofeed.cli import COMMANDS
+from ip_geofeed.domain.common import BODY_LIMIT
+from ip_geofeed.github.client import PUBLISHER_SECONDS, READ_ATTEMPTS
+from ip_geofeed.networking.transport import ATTEMPT_SECONDS, ATTEMPTS, REDIRECTS
+
+ROOT = Path(__file__).resolve().parents[2]
+ROOT_DOCS = {"README.md", "AGENTS.md", "PLANS.md", "ARCHITECTURE.md"}
+PIN = ".python-version"
+INLINE_LINK = re.compile(r'\]\((?:<([^>\n]+)>|([^\s)>]+))(?: +"[^"\n]*")?\)')
+LEGACY = re.compile(
+    r"\bscripts/[\w./-]+\.py\b|"
+    r"\b(?:validate_geofeed|check_authority|update_issue|runtime_pin|check_python_release)\.py\b"
+)
+SOURCE_FILE = re.compile(r"`((?:src|tools|tests)/[a-zA-Z0-9_./-]+\.py)`")
+LAUNCH = re.compile(r"(?:^|[\s`])\./geofeed[ \t]+([a-z][a-z-]*)\b")
+
+
+def prose(markdown: str) -> str:
+    # These documents use ATX headings and inline links outside fenced examples.
+    return re.sub(r"(?ms)^ {0,3}(```|~~~)[^\n]*\n.*?^ {0,3}\1[ \t]*$", "", markdown)
+
+
+def heading_anchors(markdown: str) -> set[str]:
+    anchors: set[str] = set()
+    for heading in re.findall(r"(?m)^ {0,3}#{1,6} +(.+?) *#* *$", prose(markdown)):
+        base = re.sub(r"[^\w -]", "", heading.lower()).replace(" ", "-")
+        anchor, suffix = base, 0
+        while anchor in anchors:
+            suffix += 1
+            anchor = f"{base}-{suffix}"
+        anchors.add(anchor)
+    return anchors
+
+
+def documents() -> list[Path]:
+    return sorted([*ROOT.glob("*.md"), *(ROOT / "docs").rglob("*.md")])
+
+
+def read_adrs(number: int) -> list[Path]:
+    return sorted((ROOT / "docs" / "adr").glob(f"{number:04d}-*.md"))
+
+
+def text(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
+class DocumentationTests(unittest.TestCase):
+    def test_root_docs_and_numbered_decisions_are_present(self) -> None:
+        for name in sorted(ROOT_DOCS):
+            with self.subTest(document=name):
+                self.assertTrue((ROOT / name).is_file())
+        for number in range(1, 8):
+            with self.subTest(adr=number):
+                self.assertEqual(len(read_adrs(number)), 1, "expected exactly one numbered ADR")
+
+    def test_relative_links_and_anchors(self) -> None:
+        for doc in documents():
+            for quoted, bare in INLINE_LINK.findall(prose(text(doc))):
+                link = quoted or bare
+                url = urlsplit(link)
+                if url.scheme or url.netloc:
+                    continue
+                with self.subTest(document=doc.relative_to(ROOT), link=link):
+                    target = (doc.parent / unquote(url.path)).resolve() if url.path else doc
+                    self.assertTrue(target.is_relative_to(ROOT), "link leaves the checkout")
+                    historical = doc.name.startswith("0001-") and LEGACY.search(url.path)
+                    if historical and not target.exists():
+                        continue
+                    self.assertTrue(target.exists(), "relative link target does not exist")
+                    if url.fragment and target.suffix == ".md":
+                        self.assertIn(unquote(url.fragment), heading_anchors(text(target)))
+
+    def test_current_docs_use_only_existing_source_paths_and_launcher_commands(self) -> None:
+        recognised = set(COMMANDS)
+        documented: set[str] = set()
+        for doc in documents():
+            if doc in read_adrs(1):
+                continue
+            content = text(doc)
+            with self.subTest(document=doc.relative_to(ROOT)):
+                self.assertNotRegex(content, LEGACY, "retired script in current documentation")
+                for path in SOURCE_FILE.findall(content):
+                    self.assertTrue((ROOT / path).is_file(), path)
+                commands = set(LAUNCH.findall(content))
+                self.assertLessEqual(commands, recognised, "unknown launcher subcommand")
+                documented.update(commands)
+        self.assertLessEqual(recognised, documented, "launcher subcommand lacks documentation")
+        self.assertTrue((ROOT / "geofeed").is_file(), "missing launcher")
+
+    def test_local_validation_and_shared_python_pin(self) -> None:
+        readme = text(ROOT / "README.md")
+        self.assertIn("local-validation", heading_anchors(readme))
+        self.assertLessEqual({"bootstrap", "validate", "check"}, set(LAUNCH.findall(readme)))
+        self.assertIn(PIN, text(ROOT / "AGENTS.md"))
+        self.assertRegex(
+            (ROOT / PIN).read_text(encoding="ascii"),
+            r"\A3\.(?:0|[1-9][0-9]{0,2})\.(?:0|[1-9][0-9]{0,2})\n?\Z",
+        )
+
+    def test_documented_network_and_publisher_budgets_match_code(self) -> None:
+        from ip_geofeed.publication.verification import WINDOW
+
+        transport, publisher = (self._decision(number) for number in (2, 3))
+        transport = " ".join(transport.split())
+        publisher = " ".join(publisher.split())
+        self.assertEqual(BODY_LIMIT, 20 * 1024 * 1024)
+        self.assertEqual((ATTEMPT_SECONDS, ATTEMPTS, REDIRECTS), (120, 3, 5))
+        self.assertEqual(WINDOW, 2 * 60 * 60)
+        self.assertEqual((PUBLISHER_SECONDS, READ_ATTEMPTS), (120, 3))
+        for phrase in ("20 MiB", "120 seconds per attempt", "five redirect", "two hours"):
+            self.assertIn(phrase, transport)
+        self.assertIn("30 6 * * 6", transport)
+        self.assertIn("120 seconds", publisher)
+        self.assertRegex(publisher, r"up to (?:three|3) attempts")
+
+    def _decision(self, number: int) -> str:
+        paths = read_adrs(number)
+        self.assertEqual(len(paths), 1, f"missing or duplicate ADR {number:04d}")
+        return text(paths[0])
+
+    def test_heading_anchors_ignore_examples_and_disambiguate_repeated_titles(self) -> None:
+        markdown = "# Local Validation\n## Main branch\n```md\n# Hidden\n```\n## Main branch\n"
+        self.assertEqual(
+            heading_anchors(markdown), {"local-validation", "main-branch", "main-branch-1"}
+        )

@@ -4,13 +4,26 @@ line-length = 100
 cache-dir = ".tooling/ruff-cache"
 
 [tool.ruff.lint]
-select = ["E4", "E7", "E9", "F", "I", "UP", "B"]
+select = [
+    "E4", "E7", "E9", "F", "W", "I", "UP", "B", "S", "C4", "SIM", "PIE", "RET",
+    "PERF", "RUF", "C90", "D100", "D101", "D103", "D104",
+]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.ruff.lint.per-file-ignores]
+# Test method names state the behaviour. Assertions belong in tests, not runtime guards.
+"tests/**" = ["D", "S101"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["ip_geofeed", "tests", "tools"]
 
 [tool.mypy]
+strict = true
+mypy_path = "src"
 cache_dir = ".tooling/mypy-cache"
-disallow_untyped_defs = true
-check_untyped_defs = true
+warn_unreachable = true
 warn_unused_ignores = true
 warn_redundant_casts = true
-warn_unreachable = true
 show_error_codes = true

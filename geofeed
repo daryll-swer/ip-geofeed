@@ -1,0 +1,24 @@
+#!/bin/sh
+set -eu
+
+# Resolve the checkout without changing the caller's relative input paths.
+case $0 in
+    /*) directory=${0%/*}; directory=${directory:-/} ;;
+    */*) directory=./${0%/*} ;;
+    *) directory=. ;;
+esac
+root=$(CDPATH= cd -P "$directory" && pwd -P)
+python=$root/.tooling/bin/python
+case ${1-} in
+    bootstrap)
+        cd "$root"
+        python=python3
+        ;;
+    reconcile-issue|check-runtime)
+        if [ "${CI-}" = true ] || [ "${GITHUB_ACTIONS-}" = true ]; then
+            python=python3
+        fi
+        exec "$python" -I -B -bb -X dev -X warn_default_encoding -W error -S "$root/src" "$@"
+        ;;
+esac
+exec "$python" -I -B -bb -X dev -X warn_default_encoding -W error "$root/src" "$@"

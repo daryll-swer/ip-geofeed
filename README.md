@@ -20,24 +20,26 @@ New prefixes need not already be published or visible in BGP. Owned address spac
 
 Blank location fields are intentional for some prefixes. Postal codes and nested, more-specific location entries are preserved. Actual geographic accuracy remains the operator's responsibility.
 
-The required check validates the proposed feed even when the previous version cannot be parsed. If historical comparison is unavailable, review the file diff directly. See [the comparison decision](docs/adr/0007-independent-comparison.md).
+The required check validates the proposed feed even when the previous version cannot be parsed. Use `./geofeed compare --base PATH` to review changes against a previous file. If historical comparison is unavailable, review the file diff directly. See [the comparison decision](docs/adr/0007-independent-comparison.md).
 
 ## Local Validation
 
-Use the exact final CPython release in [`.python-version`](.python-version) with pip. From the repository root on macOS arm64 or glibc Linux x86-64:
+Use Git and the exact final CPython release in [`.python-version`](.python-version) as `python3` with pip. From the repository root on macOS arm64 or glibc Linux x86-64:
 
 ```bash
-python3 -I -B scripts/bootstrap.py
-.tooling/bin/python -B scripts/validate_geofeed.py geofeed.csv
-.tooling/bin/python -B -W error -m unittest discover -s tests
+./geofeed bootstrap
+./geofeed validate
+./geofeed check
 ```
 
-Setup downloads hash-pinned wheels and actionlint into a new `.tooling/` directory without installing global packages. Reuse an existing working environment by skipping setup. To rebuild, inspect and move the old directory aside first; setup refuses an existing path, including a partial installation. Local checks use the pinned ISO dataset offline. See the [quality commands](AGENTS.md#maintenance) for the remaining CI checks.
+`bootstrap` downloads and installs hash-pinned wheels and actionlint into a new `.tooling/` directory without installing global packages. Skip it for an existing working environment. To rebuild, inspect and move the old directory aside first; setup refuses an existing path, including a partial installation.
+
+`validate` uses the pinned ISO dataset offline. `check` also runs offline, but Ruff and mypy write local caches under `.tooling/`. See the [architecture](ARCHITECTURE.md) for command boundaries and the [maintenance guide](AGENTS.md#maintenance) for individual test suites.
 
 To run the separate live audit:
 
 ```bash
-.tooling/bin/python -B scripts/check_authority.py --geofeed geofeed.csv --asn 149794
+./geofeed audit --asn 149794
 ```
 
 Live results distinguish invalid evidence from unavailable or incomplete checks. No observed BGP routes is a warning, not proof of an outage or successful RPKI validation.
