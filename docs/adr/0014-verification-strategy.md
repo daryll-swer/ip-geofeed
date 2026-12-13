@@ -47,6 +47,7 @@ permission to shrink the snapshot.
   that directory to the import path. Keep isolated discovery and standard
   library test execution. A staged deletion can still change the baseline.
 - [Hypothesis strategies](https://hypothesis.readthedocs.io/en/latest/reference/strategies.html)
+  (deferral superseded by [ADR 0020](0020-independent-verification.md))
   could explore longer, stateful inputs and shrink failures. For the
   current finite decision tables use deterministic combinations and
   explicit edge cases. Reconsider if sequence length or generated

@@ -12,6 +12,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from importlib import import_module
 from pathlib import Path
+from unittest.mock import patch
 
 from ip_geofeed.runtime import ROOT, load_checkout_package, require_runtime
 from tools.inventory import python_sources
@@ -124,6 +125,14 @@ def _load_test_suite(name: str, file: Path, loader: unittest.TestLoader) -> unit
     load_tests: object = getattr(module, "load_tests", None)
     if load_tests is not None:
         raise ValueError(f"custom load_tests is not supported: {name}")
+    for label, candidate in vars(module).items():
+        if (
+            label.startswith(loader.testMethodPrefix)
+            and callable(candidate)
+            and not isinstance(candidate, type)
+        ):
+            # unittest ignores module-level functions, including @given tests.
+            raise ValueError(f"standalone test: {name}.{label}")
     try:
         suite = loader.loadTestsFromModule(module)
     except Exception as exc:
@@ -231,7 +240,8 @@ def _run_tests(selected: Sequence[str]) -> bool:
         files = _test_files(selected)
         coverage = Coverage()
         try:
-            with OFFLINE.watch(), coverage.watch():
+            storage = {"HYPOTHESIS_STORAGE_DIRECTORY": str(ROOT / ".tooling" / "hypothesis")}
+            with OFFLINE.watch(), coverage.watch(), patch.dict(os.environ, storage):
                 phase = "cannot import test package"
                 try:
                     load_checkout_package("tests")

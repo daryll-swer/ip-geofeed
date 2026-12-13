@@ -20,7 +20,7 @@ from ip_geofeed.geofeed.parser import Feed, Location
 from ip_geofeed.geofeed.scope import required_prefixes
 from ip_geofeed.networking.deadlines import Deadline, FetchError
 from ip_geofeed.networking.transport import Transport
-from tests.support import Timer
+from tests.support.fixtures import Timer
 
 CLI = Path(__file__).resolve().parents[2] / "geofeed"
 CANDIDATE = b"8.8.8.0/24,US,US-CA,Current,0007\r\n"

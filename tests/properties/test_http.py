@@ -11,7 +11,7 @@ from typing import cast
 
 from ip_geofeed.networking.deadlines import FetchError
 from ip_geofeed.networking.http import Reader, headers, read_body, read_status
-from tests.support import Timer
+from tests.support.fixtures import Timer
 
 
 class FragmentedWire(io.RawIOBase):

@@ -14,7 +14,7 @@ from ip_geofeed.geofeed.files import (
 )
 from ip_geofeed.geofeed.parser import parse_feed
 from ip_geofeed.networking.deadlines import FetchError
-from tests.support import Timer
+from tests.support.fixtures import Timer
 
 
 class FeedTests(unittest.TestCase):

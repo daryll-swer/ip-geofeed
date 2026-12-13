@@ -93,8 +93,8 @@ severity was relabelled.
 
 Use deterministic clocks, fake child processes and offline report
 round-trips. See the [report limits](../../tests/unit/test_reports.py),
-[handoff](../../tests/integration/test_live_checks.py) and
-[recovery](../../tests/unit/test_publication.py) tests.
+[handoff](../../tests/integration/test_live_report_handoff.py) and
+[recovery](../../tests/unit/test_issue_reconciliation.py) tests.
 Exercise rejected output, incomplete stages, mixed outcomes,
 rediscovery, count and size boundaries and malformed recovery claims.
 Review workflow permissions and verify both reports on the accepted SHA.

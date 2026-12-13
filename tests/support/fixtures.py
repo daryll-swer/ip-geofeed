@@ -19,7 +19,7 @@ from ip_geofeed.github.issues import Current, IssueAction, Issues, update
 from ip_geofeed.github.reporting import decode_report, render_issue_lines
 from ip_geofeed.networking.deadlines import Clock, Deadline
 from ip_geofeed.networking.transport import Response
-from tests.wire import MANAGED_OBLIGATIONS
+from tests.support.wire import MANAGED_OBLIGATIONS
 
 OBSERVATION_TIME = datetime(2026, 11, 21, 16, tzinfo=UTC)
 TEST_RUN = RunBinding(10, 2)

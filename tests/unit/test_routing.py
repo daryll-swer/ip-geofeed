@@ -15,7 +15,7 @@ from ip_geofeed.geofeed.parser import Feed
 from ip_geofeed.networking.deadlines import FetchError
 from ip_geofeed.networking.transport import Response
 from ip_geofeed.operations.audit import audit
-from tests.support import Timer, complete_work, issue_lines, response
+from tests.support.fixtures import Timer, complete_work, issue_lines, response
 
 ASN = 149794
 REVISION = "a" * 40

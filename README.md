@@ -36,7 +36,7 @@ Use Git and the exact final CPython release in [`.python-version`](.python-versi
 
 `bootstrap` downloads and installs hash-pinned wheels and actionlint into a new `.tooling/` directory without installing global packages. Rebuild after development dependency changes, including the [workflow parser](docs/adr/0010-workflow-contracts.md). Inspect and move the old directory aside first; setup refuses an existing path, including a partial installation.
 
-`validate` uses the pinned ISO dataset offline. Run `check` in a Git checkout. It runs offline, with Ruff and mypy caches under `.tooling/`. The statement coverage thresholds are mandatory; the bytecode branch figure is diagnostic. See [verification](docs/adr/0005-strict-verification.md#reading-the-measurements) and the [maintenance guide](AGENTS.md#maintenance) for individual test suites.
+`validate` uses the pinned ISO dataset offline. Run `check` in a Git checkout. Its offline suites include [independent generated tests](docs/adr/0020-independent-verification.md). Development tools stay under `.tooling/`. The statement coverage thresholds are mandatory; the bytecode branch figure is diagnostic. See [verification](docs/adr/0005-strict-verification.md#reading-the-measurements) and the [maintenance guide](AGENTS.md#maintenance) for individual test suites.
 
 ## Live Audit
 

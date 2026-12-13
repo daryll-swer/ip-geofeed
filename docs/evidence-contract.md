@@ -137,7 +137,7 @@ failure does not erase an audit finding or vice versa.
 Exercise [independent stage cases](../tests/properties/test_completeness.py),
 [observation cases](../tests/properties/test_evidence_v3.py),
 [guard sensitivity](../tests/properties/test_guard_sensitivity.py),
-[adapter handoffs](../tests/integration/test_live_checks.py) and
+[adapter handoffs](../tests/integration/test_live_report_handoff.py) and
 [issue reconciliation](../tests/unit/test_issue_publisher.py). Include
 valid controls, field omissions, boundary and correlated mutations and
 the resulting mock issue payload. Aggregate evidence does not prove that

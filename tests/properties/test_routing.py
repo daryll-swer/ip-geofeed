@@ -10,7 +10,7 @@ from urllib.parse import parse_qs, urlsplit
 from ip_geofeed.authority.evidence import Evidence
 from ip_geofeed.networking.deadlines import FetchError
 from ip_geofeed.networking.transport import Transport
-from tests.support import Timer, response
+from tests.support.fixtures import Timer, response
 
 type Route = IPv4Network | IPv6Network
 type Payload = tuple[Route, int, int]

@@ -201,6 +201,19 @@ class LoadingTests(unittest.TestCase):
             verification._discover([self.first])
         hook.assert_not_called()
 
+    def test_standalone_test_cannot_hide_behind_a_discovered_unittest_case(self) -> None:
+        standalone = Mock()
+        for name in ("test_generated", "testGenerated"):
+            self.first_module.__dict__[name] = standalone
+            with (
+                self.subTest(name=name),
+                patch.object(verification, "import_module", return_value=self.first_module),
+                self.assertRaisesRegex(ValueError, f"standalone test: .*{name}"),
+            ):
+                verification._discover([self.first])
+            del self.first_module.__dict__[name]
+        standalone.assert_not_called()
+
     def test_loader_errors_cannot_pass_with_an_apparently_valid_suite(self) -> None:
         loader = unittest.TestLoader()
         loader.errors.append(ValueError)

@@ -1,4 +1,4 @@
-"""Independent v3 wire fixtures; no calls to producers or the adapter."""
+"""Handwritten v3 wire fixtures; no calls to report producers or the adapter."""
 
 import json
 from datetime import UTC, datetime, timedelta

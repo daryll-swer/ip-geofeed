@@ -1,5 +1,11 @@
 -r requirements.txt
 
+# Offline state-machine and property tests only.
+hypothesis==6.173.2 \
+    --hash=sha256:4d013b53283b7e22cc325d5b1bb33e48fb72de82a30124106424345953bed509 \
+    --hash=sha256:5b55b3b1056e5ee3f6e77ae157247017a4fdfb55ff237ef745d98bab36c37a86
+sortedcontainers==2.4.0 --hash=sha256:a163dcaede0f1c021485e957a39245190e74249897e2ae4b2aa38595db237ee0
+
 # Pure-Python YAML parser for offline workflow contracts.
 ruamel.yaml==0.19.1 --hash=sha256:27592957fedf6e0b62f281e96effd28043345e0e66001f97683aa9a40c667c93
 
