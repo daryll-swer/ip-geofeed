@@ -7,6 +7,7 @@ from urllib.parse import unquote, urlsplit
 
 from ip_geofeed.cli import COMMANDS
 from ip_geofeed.domain.common import BODY_LIMIT
+from ip_geofeed.domain.reports import MAX_FINDINGS, MAX_REPORT_CHARS
 from ip_geofeed.github.client import PUBLISHER_SECONDS, READ_ATTEMPTS
 from ip_geofeed.networking.transport import ATTEMPT_SECONDS, ATTEMPTS, REDIRECTS
 
@@ -20,6 +21,10 @@ LEGACY = re.compile(
 )
 SOURCE_FILE = re.compile(r"`((?:src|tools|tests)/[a-zA-Z0-9_./-]+\.py)`")
 LAUNCH = re.compile(r"(?:^|[\s`])\./geofeed[ \t]+([a-z][a-z-]*)\b")
+EXAMPLE_COMMAND = re.compile(
+    r"(?m)^[ \t]*(?:\$[ \t]+)?\./geofeed[ \t]+[^\n]+|`\./geofeed[ \t]+[^`\n]+`"
+)
+RETIRED_REPORT_FLAG = re.compile(r"(?<![\w-])--json-report\b")
 
 
 def prose(markdown: str) -> str:
@@ -51,12 +56,16 @@ def text(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
+def example_commands(markdown: str) -> list[str]:
+    return EXAMPLE_COMMAND.findall(markdown.replace("\\\n", " "))
+
+
 class DocumentationTests(unittest.TestCase):
     def test_root_docs_and_numbered_decisions_are_present(self) -> None:
         for name in sorted(ROOT_DOCS):
             with self.subTest(document=name):
                 self.assertTrue((ROOT / name).is_file())
-        for number in range(1, 8):
+        for number in range(1, 9):
             with self.subTest(adr=number):
                 self.assertEqual(len(read_adrs(number)), 1, "expected exactly one numbered ADR")
 
@@ -94,6 +103,24 @@ class DocumentationTests(unittest.TestCase):
         self.assertLessEqual(recognised, documented, "launcher subcommand lacks documentation")
         self.assertTrue((ROOT / "geofeed").is_file(), "missing launcher")
 
+    def test_report_file_flag_is_absent_from_executable_examples(self) -> None:
+        for doc in documents():
+            for command in example_commands(text(doc)):
+                with self.subTest(document=doc.relative_to(ROOT), command=command):
+                    self.assertNotRegex(command, RETIRED_REPORT_FLAG)
+
+    def test_example_scan_distinguishes_explanation_from_commands_and_line_continuations(
+        self,
+    ) -> None:
+        examples = (
+            "The retired `--json-report` option is unavailable.\n"
+            "Run `./geofeed audit --json-report=out`.\n"
+            "```sh\n$ ./geofeed verify-publication \\\n  --json-report out\n```\n"
+        )
+        self.assertEqual(
+            sum(bool(RETIRED_REPORT_FLAG.search(cmd)) for cmd in example_commands(examples)), 2
+        )
+
     def test_local_validation_and_shared_python_pin(self) -> None:
         readme = text(ROOT / "README.md")
         self.assertIn("local-validation", heading_anchors(readme))
@@ -124,6 +151,12 @@ class DocumentationTests(unittest.TestCase):
         paths = read_adrs(number)
         self.assertEqual(len(paths), 1, f"missing or duplicate ADR {number:04d}")
         return text(paths[0])
+
+    def test_documented_live_report_bounds_match_code(self) -> None:
+        decision = " ".join(self._decision(8).split())
+        self.assertEqual((MAX_REPORT_CHARS, MAX_FINDINGS), (32768, 100))
+        self.assertIn(f"{MAX_REPORT_CHARS:,} characters", decision)
+        self.assertRegex(decision, rf"\b(?:{MAX_FINDINGS} findings|findings to {MAX_FINDINGS})\b")
 
     def test_heading_anchors_ignore_examples_and_disambiguate_repeated_titles(self) -> None:
         markdown = "# Local Validation\n## Main branch\n```md\n# Hidden\n```\n## Main branch\n"

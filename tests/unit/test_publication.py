@@ -9,8 +9,11 @@ from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
 from ip_geofeed.authority.discovery import Discovery, Selection
+from ip_geofeed.authority.routing import Observation
 from ip_geofeed.domain.networks import Span, network
-from ip_geofeed.domain.reports import Report
+from ip_geofeed.domain.policy import Policy
+from ip_geofeed.domain.reports import MAX_FINDINGS, MAX_REPORT_CHARS, Report
+from ip_geofeed.geofeed.parser import parse_feed
 from ip_geofeed.github.client import GitHubAPI
 from ip_geofeed.github.currency import current_run
 from ip_geofeed.github.issues import (
@@ -23,12 +26,14 @@ from ip_geofeed.github.issues import (
     main,
     update,
 )
-from ip_geofeed.github.reporting import issue_lines
+from ip_geofeed.github.reporting import issue_lines, validate_report
 from ip_geofeed.networking.deadlines import Deadline
 from ip_geofeed.networking.transport import Response
+from ip_geofeed.operations.audit import audit
+from ip_geofeed.operations.publication import main as run_live_check
 from ip_geofeed.publication.verification import WINDOW, verify_publication
 from ip_geofeed.runtime import ROOT, STRICT_FLAGS
-from tests.support import Timer, report_json, response
+from tests.support import Timer, report_fixture, report_json, response
 
 REVISION = "a" * 40
 URL = "https://managed.example/feed"
@@ -67,6 +72,8 @@ class PublicationTests(unittest.TestCase):
             EXPECTED, discover, lambda _: True, self.transport, self.timer.deadline, self.report
         )
         self.assertEqual(self.report.outcome, "pass")
+        self.assertEqual(issue_lines(self.report.serialise(), "publication", REVISION), (True, []))
+        self.assertEqual(validate_report(self.report.serialise(), "publication", REVISION), "pass")
         self.assertEqual(self.transport.get.call_count, 2)
         self.assertIsNone(self.transport.get.call_args_list[0].kwargs["cached"])
         self.assertEqual(
@@ -150,6 +157,10 @@ class PublicationTests(unittest.TestCase):
             self.report,
         )
         self.assertEqual(self.report.outcome, "superseded")
+        self.assertEqual(issue_lines(self.report.serialise(), "publication", REVISION), (False, []))
+        self.assertEqual(
+            validate_report(self.report.serialise(), "publication", REVISION), "superseded"
+        )
         self.assertEqual(self.transport.get.call_count, 1)
 
     def test_final_currency_timeout_cannot_turn_exact_bytes_into_pass(self) -> None:
@@ -424,12 +435,16 @@ class IssuesTests(unittest.TestCase):
 
     def test_superseded_and_injected_report_never_publish_unsafe_text(self) -> None:
         report = Report("publication", REVISION)
+        report.done("input")
         report.add("currency", "superseded", "main-revision-superseded")
+        current = Mock(return_value=True)
         self.assertEqual(
-            update(self.issues, lambda: True, self.audit, json.dumps(report.document()), REVISION),
+            update(self.issues, current, self.audit, report.serialise(), REVISION),
             "superseded",
         )
+        current.assert_not_called()
         self.issues.find.assert_not_called()
+        self.issues.write.assert_not_called()
         tampered = json.loads(report_json("audit", REVISION, "warning"))
         tampered["findings"][0]["code"] = "@someone https://user:secret@example.org"
         complete, lines = issue_lines(json.dumps(tampered), "audit", REVISION)
@@ -438,6 +453,244 @@ class IssuesTests(unittest.TestCase):
         self.assertIn("invalid report", lines[0])
         tampered["findings"][0].update({"code": "safe", "prefix": "127.0.0.0/8"})
         self.assertIn("invalid report", issue_lines(json.dumps(tampered), "audit", REVISION)[1][0])
+
+    def test_routing_evidence_mutations_never_allow_close(self) -> None:
+        self.issues.find.return_value = TrackingIssue(123, TITLE, MARKER + "\nold", "open", None)
+        base = report_fixture("audit", REVISION)
+        for key, invalid_values in (
+            ("scope", ("another-source", None)),
+            ("timestamp", ("yesterday", "2026-02-30T10:00:00Z", "0001-01-01T00:00:00+23:00")),
+            ("collectors", (False, -1, 0, "2")),
+            ("matching_paths", (True, -1, 0, 1, 2.0)),
+            ("prefixes", (False, -1, 0, 4)),
+        ):
+            for value in invalid_values:
+                with self.subTest(key=key, value=value):
+                    observations = base.observations | {key: value}
+                    raw = json.dumps(dict(base.document(), observations=observations))
+                    self.issues.write.reset_mock()
+                    self.assertEqual(
+                        update(self.issues, lambda: True, raw, self.publication, REVISION),
+                        "updated",
+                    )
+                    self.assertEqual(self.issues.write.call_args.args[1]["state"], "open")
+                    self.assertIn("invalid report", self.issues.write.call_args.args[1]["body"])
+
+    def test_report_schema_rejects_extra_missing_and_contradictory_fields(self) -> None:
+        base = report_fixture("audit", REVISION)
+        audit_document = base.document()
+        for document in (
+            dict(audit_document, unknown="unexpected"),
+            dict(audit_document, revision="b" * 40),
+            dict(audit_document, mode="publication"),
+            dict(audit_document, observations={}),
+            dict(audit_document, observations=base.observations | {"extra": 0}),
+            dict(
+                audit_document,
+                observations={
+                    key: value for key, value in base.observations.items() if key != "collectors"
+                },
+            ),
+            dict(audit_document, stages=base.stages | {"bgp": "warning"}, outcome="warning"),
+            dict(audit_document, findings=[{"stage": "rpki", "severity": "failure", "code": "x"}]),
+            dict(
+                audit_document,
+                findings=[{"stage": "rpki", "severity": "info", "code": "x", "extra": 0}],
+            ),
+        ):
+            with self.subTest(document=document):
+                raw = json.dumps(document)
+                with self.assertRaisesRegex(ValueError, "^missing or invalid report$"):
+                    validate_report(raw, "audit", REVISION)
+                complete, lines = issue_lines(raw, "audit", REVISION)
+                self.assertFalse(complete)
+                self.assertIn("invalid report", lines[0])
+        publication = report_fixture("publication", REVISION)
+        publication.observations = base.observations
+        self.assertIn(
+            "invalid report", issue_lines(publication.serialise(), "publication", REVISION)[1][0]
+        )
+
+    def test_valid_empty_observation_warns_without_rpki_and_cannot_close(self) -> None:
+        self.issues.find.return_value = TrackingIssue(123, TITLE, MARKER + "\nold", "open", None)
+        for collectors in (0, 2):
+            report = Report("audit", REVISION)
+            report.done("input")
+            evidence = Mock()
+            evidence.observations.return_value = Observation(
+                (), "2026-11-21T16:00:00+00:00", collectors, 0
+            )
+            evidence.transport.get.return_value = Response(200, EXPECTED, {}, URL)
+            with patch(
+                "ip_geofeed.operations.audit.discover",
+                side_effect=lambda _feed, _policy, _evidence, _deadline, status, _origins: (
+                    discover_url(URL, status)
+                ),
+            ):
+                audit(
+                    parse_feed(EXPECTED, own=True),
+                    Policy((), frozenset()),
+                    evidence,
+                    Timer().deadline,
+                    report,
+                )
+            evidence.rpki.assert_not_called()
+            self.assertEqual(report.stages["rpki"], "unevaluated")
+            self.issues.write.reset_mock()
+            self.assertEqual(
+                update(self.issues, lambda: True, report.serialise(), self.publication, REVISION),
+                "updated",
+            )
+            payload = self.issues.write.call_args.args[1]
+            self.assertEqual(payload["state"], "open")
+            self.assertIn("no-observed-origin-routes", payload["body"])
+            self.assertIn("`audit/rpki`: **unevaluated**", payload["body"])
+            for altered in (
+                dict(report.document(), findings=[]),
+                dict(report.document(), stages=report.stages | {"rpki": "pass"}),
+                dict(report.document(), observations=report.observations | {"matching_paths": 1}),
+            ):
+                self.assertIn(
+                    "invalid report", issue_lines(json.dumps(altered), "audit", REVISION)[1][0]
+                )
+
+    def test_uncorroborated_supersession_is_invalid_not_a_noop(self) -> None:
+        report = Report("publication", REVISION)
+        report.done("input")
+        report.add("currency", "superseded", "main-revision-superseded")
+        document = report.document()
+        for altered in (
+            dict(document, findings=[]),
+            dict(
+                document, findings=[{"stage": "currency", "severity": "superseded", "code": "fake"}]
+            ),
+            dict(document, observations={"scope": "ripe-ris-bgp-state"}),
+            dict(document, stages=report.stages | {"input": "unevaluated"}),
+        ):
+            with self.subTest(altered=altered):
+                complete, lines = issue_lines(json.dumps(altered), "publication", REVISION)
+                self.assertFalse(complete)
+                self.assertIn("invalid report", lines[0])
+
+    def test_actual_input_failure_handoff_preserves_failure_and_unevaluated_checks(self) -> None:
+        for mode in ("audit", "publication"):
+            with (
+                self.subTest(mode=mode),
+                patch(
+                    "ip_geofeed.operations.publication.read_bounded",
+                    return_value=b"invalid-prefix,US,,,\r\n",
+                ),
+                patch("ip_geofeed.operations.publication.Transport") as transport,
+                redirect_stdout(StringIO()) as output,
+            ):
+                self.assertEqual(run_live_check(mode, ["--revision", REVISION]), 1)
+            transport.assert_not_called()
+            complete, lines = issue_lines(output.getvalue().removesuffix("\n"), mode, REVISION)
+            self.assertFalse(complete)
+            self.assertIn(f"- `{mode}/input`: **failure**", lines)
+            self.assertTrue(any("**unevaluated**" in line for line in lines))
+            self.assertTrue(all("invalid report" not in line for line in lines))
+
+    def test_finding_overflow_handoff_remains_incomplete(self) -> None:
+        report = report_fixture("audit", REVISION)
+        for i in range(MAX_FINDINGS + 1):
+            report.add("authority", "warning", f"fixture-warning-{i}")
+        complete, lines = issue_lines(report.serialise(), "audit", REVISION)
+        self.assertFalse(complete)
+        self.assertIn("- `audit/authority`: `finding-limit` (incomplete)", lines)
+        self.assertIn("- `audit/authority`: **incomplete**", lines)
+
+    def test_size_fallback_handoff_is_incomplete_before_or_after_checks(self) -> None:
+        for mode in ("audit", "publication"):
+            for evaluated in (False, True):
+                with self.subTest(mode=mode, evaluated=evaluated):
+                    report = report_fixture(mode, REVISION) if evaluated else Report(mode, REVISION)
+                    report.observations["oversized"] = "x" * MAX_REPORT_CHARS
+                    raw = report.serialise()
+                    self.assertLessEqual(len(raw), MAX_REPORT_CHARS)
+                    self.assertEqual(json.loads(raw)["observations"], {})
+                    stage = ("bgp" if mode == "audit" else "publication") if evaluated else "input"
+                    complete, lines = issue_lines(raw, mode, REVISION)
+                    self.assertFalse(complete)
+                    self.assertIn(f"- `{mode}/{stage}`: `report-size-limit` (incomplete)", lines)
+
+    def test_size_fallback_marker_survives_a_full_set_of_actionable_findings(self) -> None:
+        report = report_fixture("audit", REVISION)
+        for i in range(MAX_FINDINGS):
+            report.add("authority", "incomplete", f"fixture-incomplete-{i}")
+        report.observations["oversized"] = "x" * MAX_REPORT_CHARS
+        self.assertEqual(len(report.findings), MAX_FINDINGS)
+        complete, lines = issue_lines(report.serialise(), "audit", REVISION)
+        self.assertFalse(complete)
+        self.assertIn("- `audit/bgp`: `report-size-limit` (incomplete)", lines)
+        self.assertIn("- `audit/authority`: `finding-limit` (incomplete)", lines)
+        self.assertIn("- `audit/bgp`: **incomplete**", lines)
+
+    def test_publication_input_size_fallback_accepts_evaluated_later_stages(self) -> None:
+        report = report_fixture("publication", REVISION)
+        document = dict(
+            report.document(),
+            stages=report.stages | {"input": "incomplete"},
+            outcome="incomplete",
+            findings=[{"stage": "input", "severity": "incomplete", "code": "report-size-limit"}],
+        )
+        complete, lines = issue_lines(json.dumps(document), "publication", REVISION)
+        self.assertFalse(complete)
+        self.assertIn("- `publication/input`: `report-size-limit` (incomplete)", lines)
+        document["findings"] = [{"stage": "input", "severity": "incomplete", "code": "other"}]
+        self.assertIn(
+            "invalid report", issue_lines(json.dumps(document), "publication", REVISION)[1][0]
+        )
+
+    def test_report_reader_rejects_oversized_input(self) -> None:
+        raw = self.audit + " " * (MAX_REPORT_CHARS - len(self.audit) + 1)
+        with self.assertRaisesRegex(ValueError, "^missing or invalid report$"):
+            validate_report(raw, "audit", REVISION)
+        self.assertIn("invalid report", issue_lines(raw, "audit", REVISION)[1][0])
+
+    def test_shared_validation_rejects_invalid_json_modes_and_duplicate_keys(self) -> None:
+        for raw, mode in (
+            ("{", "audit"),
+            ("null", "audit"),
+            ("[" * 2000 + "]" * 2000, "audit"),
+            (self.audit.replace('"version":1', '"version":1,"version":1'), "audit"),
+            (self.audit, "wrong-mode"),
+        ):
+            with (
+                self.subTest(mode=mode, prefix=raw[:30]),
+                self.assertRaisesRegex(ValueError, "^missing or invalid report$"),
+            ):
+                validate_report(raw, mode, REVISION)
+
+    def test_actionable_findings_labelled_info_cannot_close(self) -> None:
+        self.issues.find.return_value = TrackingIssue(123, TITLE, MARKER + "\nold", "open", None)
+        for stage, code in (
+            ("publication", "publication-byte-mismatch"),
+            ("authority", "publication-byte-mismatch"),
+            ("publication", "geofeed-signature-not-verified"),
+        ):
+            with self.subTest(stage=stage, code=code):
+                report = report_fixture("publication", REVISION)
+                report.add(stage, "info", code)
+                raw = report.serialise()
+                with self.assertRaisesRegex(ValueError, "^missing or invalid report$"):
+                    validate_report(raw, "publication", REVISION)
+                self.issues.write.reset_mock()
+                self.assertEqual(
+                    update(self.issues, lambda: True, self.audit, raw, REVISION), "updated"
+                )
+                payload = self.issues.write.call_args.args[1]
+                self.assertEqual(payload["state"], "open")
+                self.assertIn("invalid report", payload["body"])
+
+    def test_known_authority_info_does_not_prevent_recovery(self) -> None:
+        report = report_fixture("audit", REVISION)
+        report.add("authority", "info", "geofeed-signature-not-verified")
+        for code in ("plaintext-whois-url-binding", "lease-supported-by-apnic-irr"):
+            report.add("authority", "info", code, network("8.8.8.0/24"))
+        raw = report.serialise()
+        self.assertEqual(validate_report(raw, "audit", REVISION), "pass")
+        self.assertEqual(issue_lines(raw, "audit", REVISION), (True, []))
 
     def test_run_currency_uses_bounded_pagination_without_ordering_assumption(self) -> None:
         repository = "owner/repo"

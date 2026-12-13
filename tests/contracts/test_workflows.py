@@ -4,6 +4,8 @@ import re
 import unittest
 from pathlib import Path
 
+from tools.live_checks import CHECK_SECONDS, REAP_SECONDS
+
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github" / "workflows"
 NAMES = {
@@ -158,7 +160,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotRegex(workflow, r": +write\b|GH_ISSUE_TOKEN|github\.token|\bsecrets\.")
         self.assertNotRegex(workflow, r"\bscripts/[\w-]+\.py")
 
-    def test_live_audit_has_no_credentials_and_only_verifies_accepted_publication(self) -> None:
+    def test_live_audit_has_no_credentials_and_hands_off_through_strict_adapter(self) -> None:
         preamble, jobs = job_sections(config("live-audit.yml"))
         self.assertEqual(set(jobs), {"live", "publish-issue"})
         self.assertEqual(permission_lines(preamble, 0), [])
@@ -166,22 +168,21 @@ class WorkflowTests(unittest.TestCase):
         live = jobs["live"]
         self.assertEqual(permission_lines(live, 4), ["contents: read"])
         self.assertEqual(job_if(live), f"github.event_name == 'pull_request' || {MAIN}")
+        self.assertIn("timeout-minutes: 140", live)
+        self.assertLess(sum(CHECK_SECONDS.values()) + 2 * REAP_SECONDS, 140 * 60)
         self.assertIn("cancel-in-progress: true", live)
         self.assertNotRegex(live, r"GH_ISSUE_TOKEN|github\.token|\bsecrets\.|reconcile-issue")
         for marker in (
             "--no-cache-dir --no-compile --require-hashes --only-binary=:all: --no-deps -r requirements.txt",
-            "command=verify-publication",
-            './geofeed "$command" --asn 149794',
-            '--revision "$GITHUB_SHA" --json-report "$file" "$@"',
-            "run_check audit || status=$?",
             "audit: ${{ steps.checks.outputs.audit }}",
             "publication: ${{ steps.checks.outputs.publication }}",
         ):
             self.assertIn(marker, live)
-        self.assertRegex(
-            live,
-            r'if \[\[ "\$GITHUB_EVENT_NAME" != pull_request \]\]; then\n'
-            r' +run_check publication --repository "\$GITHUB_REPOSITORY" \|\| status=\$\?\n +fi',
+        checks = [step for step in steps(live) if "id: checks" in step]
+        self.assertEqual(len(checks), 1)
+        self.assertRegex(checks[0], r"(?m)^ +run: \./geofeed ci-live$")
+        self.assertNotRegex(
+            live, r"--json-report\b|\bRUNNER_TEMP\b|\bGITHUB_OUTPUT\b|\brun_check\b"
         )
 
     def test_only_trusted_publisher_can_write_and_only_reconcile_receives_token(self) -> None:

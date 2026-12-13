@@ -16,6 +16,7 @@ from ip_geofeed.authority.registration import (
     whois_ranges,
 )
 from ip_geofeed.authority.routing import Observation, Rpki, Vrp
+from ip_geofeed.domain.common import InputError, timestamp
 from ip_geofeed.domain.networks import Network, Span, network
 from ip_geofeed.domain.policy import Policy
 from ip_geofeed.domain.reports import Report
@@ -29,6 +30,7 @@ from tests.support import Timer, response
 MANAGED = "https://managed.example/feed"
 CHILD = "https://child.example/feed"
 NO_POLICY = Policy((), frozenset())
+OUTSIDE_UTC = ("0001-01-01T00:00:00+14:00", "9999-12-31T23:59:59-12:00")
 
 
 def reg(
@@ -98,6 +100,19 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(merge_reference(remote, [older, newer], transport), MANAGED)
         with self.assertRaisesRegex(FetchError, "ambiguous-registry-reference"):
             merge_reference(remote, [reg(prefix, (CHILD,)), newer], transport)
+
+    def test_registration_rejects_timestamps_outside_utc_range(self) -> None:
+        for value in OUTSIDE_UTC:
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, "^invalid timestamp$"):
+                    timestamp(value)
+                text = (
+                    "% APNIC service\n\ninetnum: 8.8.8.0 - 8.8.8.255\norg: ORG-OWNER\n"
+                    f"last-modified: {value}\nsource: APNIC\n"
+                )
+                with self.assertRaisesRegex(FetchError, "^malformed-whois-registration$"):
+                    whois_ranges(text)
+        self.assertEqual(timestamp("0001-01-01T14:00:00+14:00"), datetime.min.replace(tzinfo=UTC))
 
     def test_real_hierarchy_queries_entire_row_and_covering_envelope(self) -> None:
         transport = Mock()
@@ -281,6 +296,25 @@ class RegistryTests(unittest.TestCase):
                         {finding["code"] for finding in report.findings},
                     )
 
+    def test_fetched_feed_severity_is_not_inferred_from_finding_code(self) -> None:
+        prefix = network("8.8.8.0/24")
+        span = Span.of(prefix)
+        selection = Discovery((Selection(prefix, span, span, MANAGED, False),))
+        transport = Mock()
+        transport.get.return_value = Response(200, b"", {}, MANAGED)
+        for error in (
+            InputError("synthetic-limit"),
+            InputError("synthetic-unavailable", severity="incomplete"),
+        ):
+            with (
+                self.subTest(error=error),
+                patch("ip_geofeed.operations.audit.parse_feed", side_effect=error),
+            ):
+                report = Report("audit")
+                audit_feeds(selection, transport, Timer().deadline, report)
+            self.assertEqual(report.stages["feeds"], error.severity)
+            self.assertEqual(report.findings[0]["code"], f"fetched-{error.code}")
+
 
 class RoutingTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -327,6 +361,8 @@ class RoutingTests(unittest.TestCase):
         for time, route, code in (
             (self.time, dict(valid, path=[None, 149794]), "malformed-bgp-observation"),
             ("2020-01-01T01:01:01Z", valid, "stale-bgp-observation"),
+            (OUTSIDE_UTC[0], valid, "malformed-bgp-observation"),
+            (OUTSIDE_UTC[1], valid, "malformed-bgp-observation"),
         ):
             self.ripe("bgp-state", timestamp=time, bgp_state=[route], nr_routes=1)
             with self.assertRaisesRegex(FetchError, code):
@@ -418,16 +454,63 @@ class AuthorityCommandTests(unittest.TestCase):
         self.assertEqual((document["mode"], document["outcome"]), ("publication", "superseded"))
 
     def test_publication_rejects_missing_revision_and_old_mode_option(self) -> None:
-        for mode, argv in (("publication", []), ("audit", ["--mode", "audit"])):
+        for mode, argv in (
+            ("publication", []),
+            ("audit", ["--mode", "audit"]),
+            ("audit", ["--json-report=report.json"]),
+            ("publication", ["--revision", self.revision, "--json-rep=report.json"]),
+        ):
             with (
                 self.subTest(mode=mode, argv=argv),
                 redirect_stderr(io.StringIO()),
                 patch(f"{self.command}.Transport") as client,
+                patch("builtins.print") as output,
                 self.assertRaises(SystemExit) as exit_status,
             ):
                 main(mode, argv)
             self.assertEqual(exit_status.exception.code, 2)
             client.assert_not_called()
+            output.assert_not_called()
+
+    def test_typed_input_errors_stop_before_creating_transport(self) -> None:
+        for error in (
+            InputError("policy-unavailable", severity="incomplete"),
+            InputError("invalid-policy"),
+            InputError("synthetic-limit"),
+        ):
+            with (
+                self.subTest(error=error),
+                patch(f"{self.command}.load_policy", side_effect=error),
+                patch(f"{self.command}.Transport") as client,
+                patch("builtins.print") as output,
+            ):
+                self.assertEqual(main("audit", []), {"failure": 1, "incomplete": 2}[error.severity])
+            client.assert_not_called()
+            output.assert_called_once()
+            document = json.loads(output.call_args.args[0])
+            self.assertEqual(document["outcome"], error.severity)
+            self.assertEqual(
+                document["findings"],
+                [{"stage": "input", "severity": error.severity, "code": error.code}],
+            )
+
+    def test_unavailable_accepted_blob_is_incomplete_before_transport(self) -> None:
+        with (
+            patch(f"{self.command}.load_policy", return_value=NO_POLICY),
+            patch(f"{self.command}.read_bounded", return_value=self.raw),
+            patch(
+                f"{self.command}.accepted_blob",
+                side_effect=InputError("accepted-feed-unavailable", severity="incomplete"),
+            ),
+            patch(f"{self.command}.Transport") as client,
+            patch("builtins.print") as output,
+        ):
+            self.assertEqual(main("publication", ["--revision", self.revision]), 2)
+        client.assert_not_called()
+        output.assert_called_once()
+        document = json.loads(output.call_args.args[0])
+        self.assertEqual(document["outcome"], "incomplete")
+        self.assertEqual(document["stages"]["currency"], "unevaluated")
 
     def test_publication_byte_mismatch_fails_locally_before_transport(self) -> None:
         with (

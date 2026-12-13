@@ -21,10 +21,24 @@ def response(value: object, *, status: int = 200, url: str = "https://data.examp
     return Response(status, json.dumps(value).encode("utf-8"), {}, url)
 
 
-def report_json(mode: str, revision: str, severity: str | None = None) -> str:
+def report_fixture(mode: str, revision: str, severity: str | None = None) -> Report:
     report = Report(mode, revision)
+    if severity:
+        report.add("input", severity, "input-" + severity)
+    if severity in {"failure", "incomplete"}:
+        return report  # A rejected candidate never reaches the live checks.
     for stage in report.stages:
         report.done(stage)
-    if severity:
-        report.add("input", severity, "input-warning")
-    return json.dumps(report.document())
+    if mode == "audit":
+        report.observations = {
+            "scope": "ripe-ris-bgp-state",
+            "timestamp": "2026-11-21T16:00:00+00:00",
+            "collectors": 2,
+            "matching_paths": 3,
+            "prefixes": 2,
+        }
+    return report
+
+
+def report_json(mode: str, revision: str, severity: str | None = None) -> str:
+    return report_fixture(mode, revision, severity).serialise()

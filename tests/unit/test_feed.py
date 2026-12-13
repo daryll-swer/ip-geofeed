@@ -1,11 +1,12 @@
 import tempfile
 import unittest
 from pathlib import Path
+from subprocess import TimeoutExpired
 from unittest.mock import call, patch
 
 from ip_geofeed.domain.common import BODY_LIMIT, InputError
 from ip_geofeed.domain.networks import network
-from ip_geofeed.geofeed.files import accepted_blob, load_policy, read_revision
+from ip_geofeed.geofeed.files import accepted_blob, load_policy, read_bounded, read_revision
 from ip_geofeed.geofeed.parser import parse_feed
 from ip_geofeed.networking.deadlines import FetchError
 from tests.support import Timer
@@ -52,8 +53,26 @@ class FeedTests(unittest.TestCase):
             (b"8.8.8.8,US,,\x00,", "control-character"),
         )
         for raw, reason in cases:
-            with self.subTest(reason=reason), self.assertRaisesRegex(InputError, reason):
+            with self.subTest(reason=reason), self.assertRaisesRegex(InputError, reason) as error:
                 parse_feed(raw, own=True)
+            self.assertEqual(error.exception.severity, "failure")
+
+    def test_feed_resource_limits_have_explicit_incomplete_severity(self) -> None:
+        with (
+            patch("ip_geofeed.geofeed.parser.BODY_LIMIT", 1),
+            self.assertRaises(InputError) as size_error,
+        ):
+            parse_feed(b"8.8.8.8,,,,\r\n", own=True)
+        self.assertEqual(
+            (size_error.exception.code, size_error.exception.severity),
+            ("input-size-limit", "incomplete"),
+        )
+        with self.assertRaisesRegex(InputError, "^line 1: record-size-limit$") as record_error:
+            parse_feed(b"8.8.8.8,US,," + b"x" * 131072 + b",\r\n", own=True)
+        self.assertEqual(
+            (record_error.exception.code, record_error.exception.severity),
+            ("record-size-limit", "incomplete"),
+        )
 
     def test_canonical_duplicates_and_nesting(self) -> None:
         with self.assertRaisesRegex(InputError, "duplicate-prefix"):
@@ -91,8 +110,36 @@ class FeedTests(unittest.TestCase):
                 '{"version":1,"delegations":[],"https_ports":[],"geofeed_url":"https://example.com"}',
             ):
                 path.write_text(doc, encoding="utf-8")
-                with self.subTest(doc=doc), self.assertRaisesRegex(InputError, "invalid-policy"):
+                with (
+                    self.subTest(doc=doc),
+                    self.assertRaisesRegex(InputError, "invalid-policy") as error,
+                ):
                     load_policy(path)
+                self.assertEqual(error.exception.severity, "failure")
+
+    def test_unavailable_policy_and_resource_limits_are_incomplete(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "policy.json"
+            for unavailable in (path, Path(temp)):
+                with (
+                    self.subTest(path=unavailable),
+                    self.assertRaisesRegex(InputError, "^policy-unavailable$") as error,
+                ):
+                    load_policy(unavailable)
+                self.assertEqual(error.exception.severity, "incomplete")
+            path.write_bytes(b" " * 65537)
+            with self.assertRaisesRegex(InputError, "^input-size-limit$") as size_error:
+                load_policy(path)
+            self.assertEqual(size_error.exception.severity, "incomplete")
+            path.write_bytes(
+                b'{"version":1,"delegations":[' + b"null," * 128 + b'null],"https_ports":[]}'
+            )
+            with self.assertRaisesRegex(InputError, "^policy-entry-limit$") as entry_error:
+                load_policy(path)
+            self.assertEqual(entry_error.exception.severity, "incomplete")
+            with self.assertRaisesRegex(InputError, "^input-size-limit$") as file_error:
+                read_bounded(path, 3)
+            self.assertEqual(file_error.exception.severity, "incomplete")
 
 
 class AcceptedBlobTests(unittest.TestCase):
@@ -107,12 +154,33 @@ class AcceptedBlobTests(unittest.TestCase):
         revision = "a" * 40
         spec = f"{revision}:geofeed.csv"
         with patch(
-            "ip_geofeed.geofeed.files.git_output", side_effect=[b"commit\n", b"2\n", b"\r\n"]
+            "ip_geofeed.geofeed.files.git_output",
+            side_effect=[b"commit\n", b"2\n", b"blob\n", b"\r\n"],
         ) as git:
             self.assertEqual(accepted_blob(revision), b"\r\n")
             self.assertEqual(
-                git.call_args_list, [call("-t", revision), call("-s", spec), call("blob", spec)]
+                git.call_args_list,
+                [call("-t", revision), call("-s", spec), call("-t", spec), call("blob", spec)],
             )
+
+    def test_empty_accepted_blob_is_verified_but_empty_history_is_unusable(self) -> None:
+        revision = "a" * 40
+        spec = f"{revision}:geofeed.csv"
+        with patch(
+            "ip_geofeed.geofeed.files.git_output",
+            side_effect=[b"commit\n", b"0\n", b"blob\n", b""],
+        ) as git:
+            self.assertEqual(accepted_blob(revision), b"")
+            self.assertEqual(
+                git.call_args_list,
+                [call("-t", revision), call("-s", spec), call("-t", spec), call("blob", spec)],
+            )
+        with (
+            patch("ip_geofeed.geofeed.files.git_output", side_effect=[b"commit\n", b"0\n"]) as git,
+            self.assertRaisesRegex(InputError, "^empty-feed$"),
+        ):
+            read_revision(revision)
+        self.assertEqual(git.call_args_list, [call("-t", revision), call("-s", spec)])
 
     def test_invalid_sha_and_tag_never_read_a_blob(self) -> None:
         with patch("ip_geofeed.geofeed.files.git_output", return_value=b"tag\n") as git:
@@ -126,15 +194,16 @@ class AcceptedBlobTests(unittest.TestCase):
 
     def test_bad_or_oversized_object_fails_before_any_blob_read(self) -> None:
         revision = "c" * 40
-        for size in (b"0\n", b"3 ", b"-1\n", f"{BODY_LIMIT + 1}\n".encode("ascii")):
+        for size in (b"3 ", b"-1\n", f"{BODY_LIMIT + 1}\n".encode("ascii")):
             with (
                 self.subTest(size=size),
                 patch(
                     "ip_geofeed.geofeed.files.git_output", side_effect=[b"commit\n", size]
                 ) as git,
             ):
-                with self.assertRaisesRegex(InputError, "^accepted-feed-unavailable$"):
+                with self.assertRaisesRegex(InputError, "^accepted-feed-unavailable$") as error:
                     accepted_blob(revision)
+                self.assertEqual(error.exception.severity, "incomplete")
                 self.assertEqual(
                     git.call_args_list,
                     [call("-t", revision), call("-s", f"{revision}:geofeed.csv")],
@@ -142,7 +211,22 @@ class AcceptedBlobTests(unittest.TestCase):
 
     def test_size_mismatch_is_unavailable(self) -> None:
         with (
-            patch("ip_geofeed.geofeed.files.git_output", side_effect=[b"commit\n", b"2\n", b"x"]),
-            self.assertRaisesRegex(InputError, "^accepted-feed-unavailable$"),
+            patch(
+                "ip_geofeed.geofeed.files.git_output",
+                side_effect=[b"commit\n", b"2\n", b"blob\n", b"x"],
+            ),
+            self.assertRaisesRegex(InputError, "^accepted-feed-unavailable$") as error,
         ):
             accepted_blob("d" * 40)
+        self.assertEqual(error.exception.severity, "incomplete")
+
+    def test_git_timeout_is_incomplete_without_extracting_a_blob(self) -> None:
+        with (
+            patch(
+                "ip_geofeed.geofeed.files.subprocess.run", side_effect=TimeoutExpired("git", 10)
+            ) as git,
+            self.assertRaisesRegex(InputError, "^accepted-feed-unavailable$") as error,
+        ):
+            accepted_blob("d" * 40)
+        self.assertEqual(error.exception.severity, "incomplete")
+        git.assert_called_once()

@@ -55,8 +55,7 @@ def audit_feeds(
         try:
             _audit_feed(choices, transport, deadline, report)
         except InputError as exc:
-            severity = "incomplete" if exc.code.endswith("-limit") else "failure"
-            report.add("feeds", severity, "fetched-" + exc.code, choices[0].prefix)
+            report.add("feeds", exc.severity, "fetched-" + exc.code, choices[0].prefix)
         except FetchError as exc:
             report.add("feeds", "incomplete", exc.code, choices[0].prefix)
             if deadline.clock.now() >= deadline.end:

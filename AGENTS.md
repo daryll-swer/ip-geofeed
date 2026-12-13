@@ -23,7 +23,7 @@ These are descriptive links, not validator inputs or fallback URLs. Discover app
 - Under `src/ip_geofeed/`: `domain/` owns shared types, reports and policy; `geofeed/` owns ISO validation, parsing, file and Git inputs and comparison.
 - `networking/` owns DNS, pinned connections, HTTP, WHOIS and deadlines. `authority/` owns APNIC identity, coverage, selection, lease evidence and RIPEstat results.
 - `operations/` coordinates audits, publication reports and release checks; `publication/` checks exact bytes and convergence. `github/` owns currency, authenticated API operations, safe issue rendering and reconciliation.
-- `tools/bootstrap.py` provisions tooling; `tools/verification.py` runs offline checks. `pyproject.toml` owns lint and typing policy.
+- `tools/bootstrap.py` provisions tooling; `tools/verification.py` runs offline checks. `./geofeed ci-live` dispatches to `tools/live_checks.py` in the unprivileged workflow only. Do not use it as a local operator command. `pyproject.toml` owns lint and typing policy.
 - `geofeed-policy.json`: reviewed prefix delegations and HTTPS-port exceptions, never feed URLs.
 - `requirements.txt`: hash-pinned ISO data. `requirements-dev.txt` and `tools/bootstrap.py` pin the quality tools. Install only inside the ignored `.tooling/` directory.
 - `.python-version` and `src/ip_geofeed/runtime.py`: single supported CPython release and enforcement. `./geofeed check-runtime` checks the published stable release; it never changes the pin.
@@ -68,7 +68,7 @@ Geographic truth remains operator-reviewed. Code membership and successful publi
 4. For third-party data, inspect the supporting authorised routing block and containment. A ROA length restriction on a hypothetical geographic more-specific is not itself a failed real route.
 5. Inspect RIPEstat response shape, timestamps, origin filtering and actual route RPKI states. Do not change ROAs or routing to make this repository's checks pass.
 6. For publication mismatch, confirm the target revision has not been superseded, inspect cache evidence and respect the convergence deadline. Do not rewrite URLs, auto-publish a candidate or roll back.
-7. Inspect the safe report and tracking issue. Never copy raw contact records, credentials, private addresses or unchecked remote text into public diagnostics.
+7. Inspect the separate audit and publication reports. Confirm the revision, stage outcomes and observation counts before diagnosing issue recovery. Treat a missing report or inconsistent process status as incomplete. Never copy raw contact records, credentials, private addresses or unchecked remote text into public diagnostics.
 8. If `publish-issue` fails, check the separate `live` result. Use the operation, status, attempt and throttle classification to distinguish permissions, throttling and missing evidence. For ambiguous writes inspect open and closed bot issues first. Follow [ADR 0003](docs/adr/0003-issue-reconciliation.md#consequences); never replay a write blindly.
 
 Report the failing stage, safe evidence, checks not reached and next action in PLANS.md. Do not weaken security limits, enable ambient credentials/proxies, bypass protections or reinterpret an unavailable lookup as NotFound.
@@ -102,7 +102,9 @@ Only with approval for external checks:
 
 Publication requires the accepted main commit and identical local CSV bytes. Never use it to claim an uncommitted candidate is published. Only the trusted publisher job runs `./geofeed reconcile-issue --apply`. Do not inject a token into other commands.
 
-For structured reports, exit codes are 0 for pass/warning, 1 for failure, 2 for incomplete and 3 for superseded. Inspect stages and findings too. `--json-report PATH` writes the same JSON printed to stdout; if the write fails, exit 2 may have no stdout report. Runtime and argument errors can occur before any report exists.
+For structured reports, exit codes are 0 for pass/warning, 1 for failure, 2 for incomplete and 3 for superseded. Inspect stages and findings too. Both evaluated commands produce one JSON line on stdout; diagnostics belong on stderr. Argument and runtime errors can occur before a report exists. Never reuse a previous report or redirect output over input files.
+
+Unavailable accepted Git data and unreadable policy are incomplete. A proven byte mismatch or malformed policy is a failure. Neither condition changes advisory comparison behaviour. See [ADR 0008](docs/adr/0008-live-reports.md) for evidence and issue-closure rules.
 
 ## Maintenance
 
