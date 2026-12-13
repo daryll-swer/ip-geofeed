@@ -31,13 +31,15 @@ The POSIX [launcher](geofeed) selects the interpreter and executes [src](src/__m
 
 ## Report handoff
 
-The two live operations emit version 1 JSON on stdout. The unprivileged [workflow adapter](tools/live_checks.py) checks the current invocation before passing each result as a separate job output. It never reads a persisted report. The adapter and the privileged publisher each apply the [same report validator](src/ip_geofeed/github/reporting.py). Only the publisher receives issue credentials. A process exit of zero alone cannot establish recovery.
+The two live operations emit version 2 JSON on stdout. The unprivileged [workflow adapter](tools/live_checks.py) checks the current invocation and exit status before passing each result as a separate job output. It never reads a persisted report. The adapter and the privileged publisher each apply the [report validator](src/ip_geofeed/github/reporting.py) to untrusted JSON. Only the publisher receives issue credentials. A process exit of zero alone cannot establish recovery.
 
-[Report](src/ip_geofeed/domain/reports.py) owns bounded, deduplicated findings. Rediscovery replaces the authority stage only. Dropped actionable evidence makes the result incomplete. [ADR 0008](docs/adr/0008-live-reports.md) specifies the limits and failure semantics.
+[Report](src/ip_geofeed/domain/reports.py) tracks planned identities, attempts and conclusive evaluations separately from bounded findings. Its immutable snapshot exposes aggregate counts, not URL work sets. Rediscovery replaces authority and dependent publication evidence. Dropped actionable evidence makes the result incomplete. [ADR 0008](docs/adr/0008-live-reports.md) defines handoff limits; [ADR 0009](docs/adr/0009-execution-evidence.md) defines current stage obligations.
 
-Observation counts determine whether RPKI evidence is required. The producer must not let an unrelated warning hide a missing result. The consumer checks the relationship again because the JSON crosses a privilege boundary. Internal type annotations do not validate incoming JSON or attest that a remote service supplied truthful data.
+Observed prefix counts constrain RPKI work. Discovery distinguishes all selected URLs (audit) from managed URLs (publication). The consumer checks cross-stage evidence and derives the verdict again because JSON crosses a privilege boundary. Internal consistency cannot attest to external truth. [Independent tests](tests/properties/test_completeness.py) construct wire examples without the producer.
 
 ## Offline verification
+
+[Workflow contracts](docs/adr/0010-workflow-contracts.md) parse the three reviewed workflows only in offline tests. They check execution and permission invariants alongside actionlint, without importing the YAML parser into any live command.
 
 [Verification](tools/verification.py) checks the Git and working-tree test inventories before importing the selected suites. It loads modules by qualified name inside the offline guard, then runs the standard library test runner. The [coverage collector](tools/statement_coverage.py) owns monitoring and critical statement thresholds. Both use the [source walker](tools/inventory.py) to reject symlinks and surface directory read failures. The quality commands and limited secret scan remain separate from the test result.
 

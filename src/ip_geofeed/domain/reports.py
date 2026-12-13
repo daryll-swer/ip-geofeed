@@ -1,9 +1,11 @@
-"""Stable, public-safe findings shared by audit, publication and issue rendering."""
+"""Logical work and bounded public findings for the live checks."""
 
 import json
 import re
-from dataclasses import dataclass, field
-from typing import Literal, TypedDict
+from collections.abc import Hashable, Iterable, Mapping
+from dataclasses import asdict, dataclass, field
+from enum import StrEnum
+from typing import Literal
 
 from ip_geofeed.domain.networks import Network, public_ip
 
@@ -11,14 +13,12 @@ type ReportMode = Literal["audit", "publication"]
 type ReportStage = Literal["input", "bgp", "rpki", "authority", "feeds", "currency", "publication"]
 type ReportSeverity = Literal["info", "warning", "failure", "incomplete", "superseded"]
 type ReportOutcome = Literal["pass", "warning", "failure", "incomplete", "superseded"]
-type StageStatus = ReportOutcome | Literal["unevaluated"]
 
 STAGES: dict[ReportMode, tuple[ReportStage, ...]] = {
     "audit": ("input", "bgp", "rpki", "authority", "feeds"),
     "publication": ("input", "currency", "authority", "publication"),
 }
-SEVERITY: dict[StageStatus | ReportSeverity, int] = {
-    "unevaluated": -1,
+SEVERITY: dict[ReportOutcome | ReportSeverity, int] = {
     "info": 0,
     "pass": 0,
     "warning": 1,
@@ -28,19 +28,83 @@ SEVERITY: dict[StageStatus | ReportSeverity, int] = {
 }
 MAX_FINDINGS = 100
 MAX_REPORT_CHARS = 32768
+MAX_CANDIDATES = 1024
+MAX_SELECTIONS = 4096
 RPKI_EVIDENCE_MISSING = "rpki-evidence-missing"
+FINDING_LIMIT = "finding-limit"
+SIZE_LIMIT = "report-size-limit"
+EMPTY_BGP = "no-observed-origin-routes"
+NO_MANAGED = "no-managed-publications"
+OWNED_UNDISCOVERABLE = "owned-reference-undiscoverable"
 CODE = re.compile(r"[a-z][a-z0-9-]{0,62}")
 SHA = re.compile(r"[0-9a-f]{40}")
-_FINDING_LIMIT = "finding-limit"
-_SIZE_LIMIT = "report-size-limit"
 
 
-def stage_outcome(stages: dict[ReportStage, StageStatus]) -> ReportOutcome:
-    """Report the highest finding, or incomplete when a stage still lacks evidence."""
-    maximum = max(stages.values(), key=SEVERITY.__getitem__)
-    if maximum != "pass" and maximum != "unevaluated":
-        return maximum
-    return "incomplete" if "unevaluated" in stages.values() else "pass"
+class StageState(StrEnum):
+    """Execution states independent of the findings' verdicts."""
+
+    COMPLETE = "complete"
+    INCOMPLETE = "incomplete"
+    SKIPPED = "skipped"
+    SUPERSEDED = "superseded"
+
+
+class StageReason(StrEnum):
+    """Closed set of reasons for non-complete execution."""
+
+    WORK_UNKNOWN = "work-unknown"
+    WORK_INCOMPLETE = "work-incomplete"
+    WORK_UNFINISHED = "work-unfinished"
+    WORK_ID_UNKNOWN = "work-id-unknown"
+    WORK_SCOPE_MISMATCH = "work-scope-mismatch"
+    INVALID_INPUT = "invalid-input"
+    UNREADABLE_INPUT = "unreadable-input"
+    NO_OBSERVED_ROUTES = "no-observed-routes"
+    BGP_UNAVAILABLE = "bgp-unavailable"
+    NO_SELECTED_URLS = "no-selected-urls"
+    AUTHORITY_BLOCKED = "authority-blocked"
+    NO_MANAGED_URLS = "no-managed-urls"
+    STALE_REVISION = "stale-revision"
+
+
+_INCOMPLETE_REASONS = {
+    StageReason.WORK_UNKNOWN,
+    StageReason.WORK_INCOMPLETE,
+    StageReason.WORK_UNFINISHED,
+    StageReason.WORK_ID_UNKNOWN,
+    StageReason.WORK_SCOPE_MISMATCH,
+}
+_EMPTY_SCOPES = {
+    StageReason.NO_OBSERVED_ROUTES,
+    StageReason.NO_SELECTED_URLS,
+    StageReason.NO_MANAGED_URLS,
+}
+
+
+@dataclass(frozen=True, slots=True)
+class Work:
+    """Counts of distinct logical work; None means the scope is unknown."""
+
+    expected: int | None
+    attempted: int
+    evaluated: int
+
+
+@dataclass(frozen=True, slots=True)
+class Execution:
+    """Immutable execution evidence for one stage."""
+
+    state: StageState
+    reason: StageReason | None
+    work: Work
+
+
+@dataclass(frozen=True, slots=True)
+class DiscoveryCounts:
+    """Distinct URL totals from completed authority prefixes."""
+
+    selected_urls: int
+    managed_urls: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,26 +117,96 @@ class Finding:
     prefix: str | None = None
 
     def document(self) -> dict[str, str]:
-        """Return a detached version 1 finding dictionary."""
         finding = {"stage": self.stage, "severity": self.severity, "code": self.code}
         if self.prefix is not None:
             finding["prefix"] = self.prefix
         return finding
 
 
-class _Document(TypedDict):
-    version: int
+def report_outcome(
+    stages: Mapping[ReportStage, Execution], findings: Iterable[Finding]
+) -> ReportOutcome:
+    """Derive the report verdict without using findings as execution evidence."""
+    if any(stage.state == StageState.SUPERSEDED for stage in stages.values()):
+        return "superseded"
+    if any(stage.state == StageState.INCOMPLETE for stage in stages.values()):
+        return "incomplete"
+    outcome: ReportOutcome = "pass"
+    for finding in findings:
+        if finding.severity != "info" and SEVERITY[finding.severity] > SEVERITY[outcome]:
+            outcome = finding.severity
+    return outcome
+
+
+@dataclass(frozen=True, slots=True)
+class ReportSnapshot:
+    """Detached immutable evidence for one stdout record and exit status."""
+
     mode: ReportMode
     revision: str | None
-    outcome: ReportOutcome
-    stages: dict[ReportStage, StageStatus]
-    findings: list[dict[str, str]]
-    observations: dict[str, int | str]
+    stages: tuple[tuple[ReportStage, Execution], ...]
+    findings: tuple[Finding, ...]
+    observations: tuple[tuple[str, int | str], ...]
+    discovery: DiscoveryCounts | None
+
+    @property
+    def outcome(self) -> ReportOutcome:
+        return report_outcome(dict(self.stages), self.findings)
+
+    def document(self) -> dict[str, object]:
+        """Return detached JSON fields; caller edits cannot affect this snapshot."""
+        return {
+            "version": 2,
+            "mode": self.mode,
+            "revision": self.revision,
+            "outcome": self.outcome,
+            "stages": {stage: asdict(execution) for stage, execution in self.stages},
+            "findings": [finding.document() for finding in self.findings],
+            "observations": dict(self.observations),
+            "discovery": asdict(self.discovery) if self.discovery is not None else None,
+        }
+
+    def serialise(self) -> str:
+        raw = json.dumps(self.document(), ensure_ascii=True, separators=(",", ":"))
+        if len(raw) > MAX_REPORT_CHARS:
+            raise ValueError("report size invariant violated")
+        return raw
+
+
+@dataclass(slots=True)
+class _Progress:
+    ids: set[Hashable] | None = None
+    attempted: set[Hashable] = field(default_factory=set)
+    evaluated: set[Hashable] = field(default_factory=set)
+    skipped: StageReason | None = None
+    stale: bool = False
+    unknown_id: bool = False
+    finished: bool = False
+
+    def execution(self, corroborated: int | None = None) -> Execution:
+        expected = len(self.ids) if self.ids is not None else corroborated
+        if self.skipped is not None:
+            expected = 0 if self.skipped in _EMPTY_SCOPES else None
+        work = Work(expected, len(self.attempted), len(self.evaluated))
+        if self.stale:
+            return Execution(StageState.SUPERSEDED, StageReason.STALE_REVISION, work)
+        if self.unknown_id:
+            return Execution(StageState.INCOMPLETE, StageReason.WORK_ID_UNKNOWN, work)
+        if self.skipped is not None:
+            return Execution(StageState.SKIPPED, self.skipped, work)
+        if expected is None:
+            return Execution(StageState.INCOMPLETE, StageReason.WORK_UNKNOWN, work)
+        if expected and expected == work.evaluated:
+            if self.finished:
+                return Execution(StageState.COMPLETE, None, work)
+            return Execution(StageState.INCOMPLETE, StageReason.WORK_UNFINISHED, work)
+        if expected == 0:
+            return Execution(StageState.INCOMPLETE, StageReason.WORK_SCOPE_MISMATCH, work)
+        return Execution(StageState.INCOMPLETE, StageReason.WORK_INCOMPLETE, work)
 
 
 def _eviction_index(findings: list[Finding]) -> int:
-    # Keep one decisive finding per stage, rather than letting a flood of
-    # incomplete checks erase every failure already proved for that stage.
+    # Keep decisive evidence per stage, even if incomplete findings fill the report.
     representatives: dict[tuple[ReportStage, ReportSeverity], int] = {}
     for i, finding in enumerate(findings):
         if finding.severity in {"failure", "superseded"}:
@@ -81,7 +215,9 @@ def _eviction_index(findings: list[Finding]) -> int:
     return min(
         range(len(findings)),
         key=lambda i: (
-            findings[i].code in {_SIZE_LIMIT, RPKI_EVIDENCE_MISSING} or i in protected,
+            findings[i].code
+            in {SIZE_LIMIT, RPKI_EVIDENCE_MISSING, EMPTY_BGP, NO_MANAGED, OWNED_UNDISCOVERABLE}
+            or i in protected,
             SEVERITY[findings[i].severity],
             -i,
         ),
@@ -89,73 +225,144 @@ def _eviction_index(findings: list[Finding]) -> int:
 
 
 def _trim(findings: list[Finding], lost: set[ReportStage]) -> None:
-    # Reserve one slot per affected stage, even when reserving it loses another finding.
     while len(findings) + len(lost) > MAX_FINDINGS:
         removed = findings.pop(_eviction_index(findings))
         if removed.severity != "info":
             lost.add(removed.stage)
 
 
-def _compact(document: _Document) -> str:
-    return json.dumps(document, ensure_ascii=True, separators=(",", ":"))
-
-
-def _observations_fit_preflight(observations: dict[str, int | str]) -> bool:
-    # Reject obviously oversized metadata before JSON can expand it. The final
-    # encoded length still decides because escaping adds characters.
+def _observations_fit(observations: dict[str, int | str]) -> bool:
+    # Bound the encoded metadata independently, including the cost of ASCII escaping.
     remaining = MAX_REPORT_CHARS - len(observations)
     for key, value in observations.items():
         remaining -= len(key)
         if isinstance(value, str):
             remaining -= len(value)
         elif value.bit_length() > 1024:
-            return False  # Observation counts are small; never format unbounded integers.
+            return False
         if remaining < 0:
             return False
-    return remaining >= 0
+    return True
 
 
 @dataclass
 class Report:
-    """Accumulate bounded findings without exposing non-public prefixes."""
+    """Track distinct logical work in the current snapshot, not transport attempts."""
 
     mode: ReportMode
     revision: str | None = None
     observations: dict[str, int | str] = field(default_factory=dict)
-    _stages: dict[ReportStage, StageStatus] = field(init=False)
+    _discovery: DiscoveryCounts | None = field(default=None, init=False)
+    _progress: dict[ReportStage, _Progress] = field(init=False)
     _findings: dict[ReportStage, list[Finding]] = field(init=False)
     _lost: set[ReportStage] = field(default_factory=set, init=False)
 
     def __post_init__(self) -> None:
         if self.revision is not None and not SHA.fullmatch(self.revision):
             raise ValueError("invalid report revision")
-        self._stages = dict.fromkeys(STAGES[self.mode], "unevaluated")
-        self._findings = {stage: [] for stage in self._stages}
+        self._progress = {stage: _Progress() for stage in STAGES[self.mode]}
+        self._findings = {stage: [] for stage in self._progress}
 
-    def done(self, stage: ReportStage) -> None:
-        """Mark a stage complete without clearing its findings."""
-        if self._stages[stage] == "unevaluated":
-            self._stages[stage] = "pass"
+    def start(self, stage: ReportStage, ids: Iterable[Hashable]) -> None:
+        """Declare the full logical work set before beginning any of it."""
+        progress = self._progress[stage]
+        if progress.ids is not None or progress.skipped is not None:
+            raise ValueError("stage already planned")
+        progress.ids = set(ids)
 
-    def reset_authority(self) -> None:
-        """Replace the authority snapshot without clearing other stages' evidence."""
-        if self._stages["authority"] == "superseded":
+    def attempt(self, stage: ReportStage, work_id: Hashable) -> None:
+        """Record one logical attempt; repeats do not increase the count."""
+        progress = self._progress[stage]
+        if progress.ids is None or work_id not in progress.ids:
+            progress.unknown_id = True
+        else:
+            progress.attempted.add(work_id)
+
+    def evaluate(self, stage: ReportStage, work_id: Hashable) -> None:
+        """Record a conclusive result, positive or negative, for attempted work."""
+        progress = self._progress[stage]
+        if work_id not in progress.attempted:
+            progress.unknown_id = True
+        else:
+            progress.evaluated.add(work_id)
+
+    def finish(self, stage: ReportStage) -> None:
+        """Finish only after every planned item has been evaluated."""
+        progress = self._progress[stage]
+        if progress.execution().reason == StageReason.WORK_UNFINISHED:
+            progress.finished = True
+
+    def skip(self, stage: ReportStage, reason: StageReason) -> None:
+        """Record zero applicable work with an explicit, verifiable prerequisite."""
+        progress = self._progress[stage]
+        if (
+            reason in _INCOMPLETE_REASONS
+            or progress.ids is not None
+            or progress.unknown_id
+            or progress.skipped is not None
+        ):
+            raise ValueError("cannot skip planned work")
+        progress.skipped = reason
+
+    def supersede(self) -> None:
+        """Record a conclusive negative currency check for the accepted revision."""
+        currency = self._progress["currency"]
+        if currency.execution().work != Work(1, 1, 1):
+            raise ValueError("currency was not evaluated")
+        currency.stale = True
+        self.add("currency", "superseded", "main-revision-superseded")
+        publication = self._progress["publication"]
+        if publication.ids is None:
+            self.skip("publication", StageReason.STALE_REVISION)
+        else:
+            publication.stale = True
+
+    def reset(self, stage: ReportStage) -> None:
+        """Discard stale work and findings; rediscovery invalidates downstream work."""
+        self._progress[stage] = _Progress()
+        self._findings[stage].clear()
+        self._lost.discard(stage)
+        if stage == "authority":
+            self._discovery = None
+            self.reset("feeds" if self.mode == "audit" else "publication")
+
+    def record_discovery(self, selected_urls: int, managed_urls: int) -> None:
+        """Publish distinct URL totals from fully evaluated authority prefixes."""
+        if (
+            self._discovery is not None
+            or type(selected_urls) is not int
+            or type(managed_urls) is not int
+            or not 0 <= managed_urls <= selected_urls <= MAX_SELECTIONS
+        ):
+            raise ValueError("invalid discovery totals")
+        authority = self._progress["authority"].execution()
+        if authority.work.expected is not None and authority.work.expected > MAX_CANDIDATES:
             return
-        self._stages["authority"] = "unevaluated"
-        self._findings["authority"].clear()
-        self._lost.discard("authority")
+        if (
+            authority.state == StageState.COMPLETE
+            or authority.reason == StageReason.WORK_UNFINISHED
+            or (selected_urls and authority.work.evaluated)
+        ):
+            self._discovery = DiscoveryCounts(selected_urls, managed_urls)
+
+    def has_failure(self, stage: ReportStage) -> bool:
+        """Check retained decisive evidence without inspecting the execution state."""
+        return any(finding.severity == "failure" for finding in self._findings[stage])
+
+    def _has_finding(self, stage: ReportStage, code: str, severity: ReportSeverity) -> bool:
+        return any(
+            finding.code == code and finding.severity == severity
+            for finding in self._findings[stage]
+        )
 
     def add(
         self, stage: ReportStage, severity: ReportSeverity, code: str, prefix: Network | None = None
     ) -> None:
-        """Record a classified finding, redacting non-public prefixes."""
-        if not CODE.fullmatch(code) or code in {_FINDING_LIMIT, _SIZE_LIMIT, RPKI_EVIDENCE_MISSING}:
+        """Record a classified finding without changing execution progress."""
+        if not CODE.fullmatch(code) or code in {FINDING_LIMIT, SIZE_LIMIT, RPKI_EVIDENCE_MISSING}:
             raise ValueError("invalid diagnostic code")
         if severity not in {"info", "warning", "failure", "incomplete", "superseded"}:
             raise ValueError("invalid finding severity")
-        rank, current = SEVERITY[severity], SEVERITY[self._stages[stage]]
-        if severity != "info" and rank > current:
-            self._stages[stage] = severity
         safe_prefix = None
         if (
             prefix is not None
@@ -170,101 +377,213 @@ class Report:
             if len(rows) > MAX_FINDINGS and rows.pop(_eviction_index(rows)).severity != "info":
                 self._lost.add(stage)
 
-    def _missing_rpki(self) -> bool:
-        prefixes = self.observations.get("prefixes")
+    def _known_scope(self, stage: ReportStage) -> int | None:
+        if stage == "rpki":
+            prefixes = self.observations.get("prefixes")
+            if type(prefixes) is int and prefixes >= 0:
+                return prefixes
+        if self._discovery is not None:
+            if stage == "feeds":
+                return self._discovery.selected_urls
+            if stage == "publication" and not self.has_failure("authority"):
+                authority = self.execution("authority")
+                if (
+                    authority.state == StageState.COMPLETE
+                    or authority.reason == StageReason.WORK_UNFINISHED
+                ):
+                    return self._discovery.managed_urls
+        return None
+
+    def execution(self, stage: ReportStage) -> Execution:
+        """Inspect execution before finalising or using a dependent result."""
+        progress = self._progress[stage]
+        corroborated = self._known_scope(stage)
+        execution = progress.execution(corroborated or None)
+        if (
+            stage == "authority"
+            and execution.work.expected is not None
+            and execution.work.expected > MAX_CANDIDATES
+        ):
+            return Execution(
+                StageState.INCOMPLETE,
+                StageReason.WORK_INCOMPLETE,
+                Work(execution.work.expected, 0, 0),
+            )
+        if execution.state == StageState.SKIPPED:
+            inconsistent = not self._skip_justified(stage, execution.reason)
+        else:
+            inconsistent = (
+                (
+                    stage == "authority"
+                    and execution.state == StageState.COMPLETE
+                    and (
+                        self._discovery is None
+                        or not (
+                            self._discovery.selected_urls
+                            or self.has_failure(stage)
+                            or self._has_finding(stage, OWNED_UNDISCOVERABLE, "warning")
+                        )
+                    )
+                )
+                or (
+                    corroborated is not None and execution.work.expected not in {None, corroborated}
+                )
+                or (
+                    stage in {"input", "bgp", "currency"}
+                    and progress.ids is not None
+                    and execution.work.expected != 1
+                )
+                or (
+                    stage in {"rpki", "feeds", "publication"}
+                    and progress.ids is not None
+                    and corroborated is None
+                )
+            )
+        if inconsistent or execution.reason == StageReason.WORK_SCOPE_MISMATCH:
+            expected = corroborated
+            if stage in {"input", "bgp", "currency"}:
+                expected = 1
+            if stage == "authority":
+                expected = execution.work.expected
+                return Execution(
+                    StageState.INCOMPLETE,
+                    StageReason.WORK_SCOPE_MISMATCH,
+                    execution.work if expected else Work(None, 0, 0),
+                )
+            # A cardinality disagreement cannot prove that attempts belong to the actual scope.
+            return Execution(
+                StageState.INCOMPLETE, StageReason.WORK_SCOPE_MISMATCH, Work(expected or None, 0, 0)
+            )
+        return execution
+
+    def _skip_justified(self, stage: ReportStage, reason: StageReason | None) -> bool:
+        if stage == "input":
+            return False
+        if reason == StageReason.INVALID_INPUT:
+            candidate = self.execution("input")
+            return (
+                candidate.state == StageState.COMPLETE
+                or candidate.reason == StageReason.WORK_UNFINISHED
+            ) and self.has_failure("input")
+        if reason == StageReason.UNREADABLE_INPUT:
+            return self.execution("input").state == StageState.INCOMPLETE and any(
+                finding.severity == "incomplete" for finding in self._findings["input"]
+            )
+        if reason == StageReason.STALE_REVISION:
+            return (
+                self.mode == "publication"
+                and stage in {"authority", "publication"}
+                and self.execution("currency").state == StageState.SUPERSEDED
+            )
+        if stage == "rpki":
+            if reason == StageReason.BGP_UNAVAILABLE:
+                bgp = self.execution("bgp")
+                return (
+                    not self.observations
+                    and bgp.state == StageState.INCOMPLETE
+                    and bgp.work.attempted == 1
+                    and any(finding.severity == "incomplete" for finding in self._findings["bgp"])
+                )
+            bgp = self.execution("bgp")
+            return (
+                reason == StageReason.NO_OBSERVED_ROUTES
+                and (bgp.state == StageState.COMPLETE or bgp.reason == StageReason.WORK_UNFINISHED)
+                and type(self.observations.get("prefixes")) is int
+                and self.observations["prefixes"] == 0
+                and self._has_finding("bgp", EMPTY_BGP, "warning")
+            )
+        if stage not in {"feeds", "publication"}:
+            return False
+        authority = self.execution("authority")
+        if reason == StageReason.AUTHORITY_BLOCKED:
+            return (
+                authority.state == StageState.INCOMPLETE
+                and (stage == "publication" or self._discovery is None)
+            ) or (stage == "publication" and self.has_failure("authority"))
+        currency = self.execution("currency") if stage == "publication" else None
         return (
-            self.mode == "audit"
-            and self._stages["rpki"] == "unevaluated"
-            and type(prefixes) is int
-            and prefixes > 0
+            (
+                authority.state == StageState.COMPLETE
+                or authority.reason == StageReason.WORK_UNFINISHED
+            )
+            and self._discovery is not None
+            and (
+                (
+                    stage == "feeds"
+                    and reason == StageReason.NO_SELECTED_URLS
+                    and self._discovery.selected_urls == 0
+                )
+                or (
+                    stage == "publication"
+                    and reason == StageReason.NO_MANAGED_URLS
+                    and self._discovery.managed_urls == 0
+                    and not self.has_failure("authority")
+                    and currency is not None
+                    and (
+                        currency.state == StageState.COMPLETE
+                        or currency.reason == StageReason.WORK_UNFINISHED
+                    )
+                    and self._has_finding("publication", NO_MANAGED, "warning")
+                )
+            )
         )
 
-    def _bounded(self) -> tuple[list[Finding], set[ReportStage]]:
-        # Keep each stage's evidence independent of the combined wire limit so
-        # authority refresh cannot permanently evict evidence from other stages.
+    def snapshot(self) -> ReportSnapshot:
+        """Copy the final execution and bound findings without mutating execution."""
+        stages = tuple((stage, self.execution(stage)) for stage in self._progress)
         findings = [finding for rows in self._findings.values() for finding in rows]
-        # Positive BGP observations require RPKI evidence. Record the gap in
-        # the snapshot without changing the producer's actual stage progress.
-        if self._missing_rpki():
-            findings.append(Finding("rpki", "incomplete", RPKI_EVIDENCE_MISSING))
+        if self.mode == "audit":
+            rpki = self.execution("rpki")
+            if rpki.work.expected and not rpki.work.attempted and not self._findings["rpki"]:
+                findings.append(Finding("rpki", "incomplete", RPKI_EVIDENCE_MISSING))
         lost = self._lost.copy()
         _trim(findings, lost)
-        return findings, lost
 
-    def _states(self, lost: set[ReportStage]) -> dict[ReportStage, StageStatus]:
-        stages = self._stages.copy()
-        if self._missing_rpki():
-            stages["rpki"] = "incomplete"
-        for stage in lost:
-            if stages[stage] != "superseded":
-                stages[stage] = "incomplete"
-        return stages
+        def build(observations: tuple[tuple[str, int | str], ...]) -> ReportSnapshot:
+            markers = (
+                Finding(stage, "incomplete", FINDING_LIMIT)
+                for stage in self._progress
+                if stage in lost
+            )
+            return ReportSnapshot(
+                self.mode,
+                self.revision,
+                stages,
+                (*findings, *markers),
+                observations,
+                self._discovery,
+            )
 
-    def _document(
-        self,
-        findings: list[Finding],
-        lost: set[ReportStage],
-        observations: dict[str, int | str],
-        size_stage: ReportStage | None = None,
-    ) -> _Document:
-        stages = self._states(lost | {size_stage} if size_stage is not None else lost)
-        markers = [
-            Finding(stage, "incomplete", _FINDING_LIMIT) for stage in stages if stage in lost
-        ]
-        return {
-            "version": 1,
-            "mode": self.mode,
-            "revision": self.revision,
-            "outcome": stage_outcome(stages),
-            "stages": stages,
-            "findings": [finding.document() for finding in (*findings, *markers)],
-            "observations": observations,
-        }
-
-    def _finalise(self) -> tuple[_Document, str | None]:
-        findings, lost = self._bounded()
-        if not self.observations:
-            return self._document(findings, lost, {}), None
-        if _observations_fit_preflight(self.observations):
-            document = self._document(findings, lost, self.observations.copy())
-            raw = _compact(document)
-            if len(raw) <= MAX_REPORT_CHARS:
-                return document, raw
-
-        # Fixed report fields and 100 bounded finding rows fit without observations.
-        # Retain actionable evidence and surface the loss instead of emitting oversized JSON.
+        if _observations_fit(self.observations):
+            candidate = build(tuple(self.observations.items()))
+            try:
+                candidate.serialise()
+            except ValueError:
+                pass
+            else:
+                return candidate
         stage: ReportStage = "input"
-        if self._stages[stage] in {"pass", "warning"}:
+        if self.execution(stage).state == StageState.COMPLETE and not self.has_failure(stage):
             stage = "bgp" if self.mode == "audit" else "publication"
-        findings.append(Finding(stage, "incomplete", _SIZE_LIMIT))
+        findings.append(Finding(stage, "incomplete", SIZE_LIMIT))
         _trim(findings, lost)
-        return self._document(findings, lost, {}, size_stage=stage), None
+        return build(())
 
     @property
-    def stages(self) -> dict[ReportStage, StageStatus]:
-        """Return a detached snapshot of the final stage states."""
-        if self.observations:
-            return self._finalise()[0]["stages"]
-        return self._states(self._bounded()[1])
+    def stages(self) -> dict[ReportStage, Execution]:
+        """Return detached, typed execution values."""
+        return dict(self.snapshot().stages)
 
     @property
     def findings(self) -> tuple[dict[str, str], ...]:
-        """Return detached, bounded finding dictionaries."""
-        return tuple(self._finalise()[0]["findings"])
+        return tuple(finding.document() for finding in self.snapshot().findings)
 
     @property
     def outcome(self) -> ReportOutcome:
-        """Return the overall outcome across the report's stages."""
-        return stage_outcome(self.stages)
+        return self.snapshot().outcome
 
     def document(self) -> dict[str, object]:
-        """Return the versioned JSON report fields."""
-        return dict(self._finalise()[0])
+        return self.snapshot().document()
 
     def serialise(self) -> str:
-        """Return the final compact ASCII JSON report, without a trailing newline."""
-        document, encoded = self._finalise()
-        raw = encoded if encoded is not None else _compact(document)
-        if len(raw) > MAX_REPORT_CHARS:
-            raise ValueError("report size invariant violated")
-        return raw
+        return self.snapshot().serialise()

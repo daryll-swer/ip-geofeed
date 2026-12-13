@@ -10,12 +10,10 @@ from ip_geofeed.authority.evidence import Evidence
 from ip_geofeed.authority.registration import Registration, merge_reference
 from ip_geofeed.domain.networks import Network, Span, net_key
 from ip_geofeed.domain.policy import Policy
-from ip_geofeed.domain.reports import Report
+from ip_geofeed.domain.reports import MAX_CANDIDATES, MAX_SELECTIONS, Report
 from ip_geofeed.geofeed.parser import Feed
 from ip_geofeed.networking.deadlines import Deadline, FetchError
 
-MAX_CANDIDATES = 1024
-MAX_SELECTIONS = 4096
 _STAGE: Final = "authority"
 
 type _Observations = Callable[[], tuple[Network, ...] | None]
@@ -37,6 +35,11 @@ class Discovery:
     """Corroborated selections, with URLs kept out of reports and logs."""
 
     selected: tuple[Selection, ...]
+
+    @property
+    def urls(self) -> set[str]:
+        """Return distinct selected URL work, including delegated references."""
+        return {choice.url for choice in self.selected}
 
     @property
     def managed(self) -> set[str]:
@@ -163,6 +166,17 @@ class _PrefixDiscovery:
                 yield selected
 
 
+def _prefix_selections(
+    row: _PrefixDiscovery, delegated_spans: list[Span], slots: int, *, explicit_row: bool
+) -> set[Selection]:
+    choices: set[Selection] = set()
+    for choice in row.selections(delegated_spans, explicit_row=explicit_row):
+        choices.add(choice)
+        if len(choices) > slots:
+            raise FetchError("registry-selection-limit")
+    return choices
+
+
 def discover(
     feed: Feed,
     policy: Policy,
@@ -177,28 +191,38 @@ def discover(
     if len(feed.rows) + len(policy.delegations) > MAX_CANDIDATES:
         report.add(_STAGE, "incomplete", "registry-query-count-limit")
         return Discovery(())
+    prefixes = feed.rows.keys() | set(policy.delegations)
+    report.start(_STAGE, prefixes)
     try:
         own_registrant = evidence.as_registrant(deadline)
     except FetchError as exc:
         report.add(_STAGE, "incomplete", exc.code)
         return Discovery(())
     delegated_spans = [Span.of(prefix) for prefix in policy.delegations]
-    for prefix in sorted(feed.rows.keys() | set(policy.delegations), key=net_key):
+    for prefix in sorted(prefixes, key=net_key):
+        if deadline.clock.now() >= deadline.end:
+            break
+        report.attempt(_STAGE, prefix)
         row = _PrefixDiscovery(prefix, own_registrant, evidence, deadline, report, observations)
         try:
-            for choice in row.selections(delegated_spans, explicit_row=prefix in feed.rows):
-                if len(selected) >= MAX_SELECTIONS:
-                    report.add(_STAGE, "incomplete", "registry-selection-limit")
-                    return Discovery(())
-                selected.add(choice)
+            choices = _prefix_selections(
+                row,
+                delegated_spans,
+                MAX_SELECTIONS - len(selected),
+                explicit_row=prefix in feed.rows,
+            )
         except FetchError as exc:
             report.add(_STAGE, "incomplete", exc.code, prefix)
-            if deadline.clock.now() >= deadline.end:
+            if exc.code == "registry-selection-limit" or deadline.clock.now() >= deadline.end:
                 break
+        else:
+            selected.update(choices)
+            report.evaluate(_STAGE, prefix)
     result = Discovery(
         tuple(sorted(selected, key=lambda x: (net_key(x.prefix), x.cell.first, x.url)))
     )
     if result.managed & {item.url for item in selected if item.delegated}:
         report.add(_STAGE, "failure", "managed-and-delegated-reference-collision")
-    report.done(_STAGE)
+    report.finish(_STAGE)
+    report.record_discovery(len(result.urls), len(result.managed))
     return result

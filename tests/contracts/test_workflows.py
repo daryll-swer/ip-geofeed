@@ -1,12 +1,17 @@
-"""Check workflow trust and command contracts; actionlint owns YAML validation."""
+"""Check workflow trust and execution; actionlint still checks Actions syntax."""
 
+import json
 import re
+import stat
 import unittest
 from collections.abc import Callable
-from itertools import zip_longest
+from copy import deepcopy
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from textwrap import indent
 from unittest.mock import patch
 
+from tests.contracts._workflow_yaml import Fields, Value, parse_workflow
 from tools.live_checks import CHECK_SECONDS, REAP_SECONDS
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -16,449 +21,822 @@ NAMES = {
     "live-audit.yml": "Live geofeed checks",
     "python-maintenance.yml": "Python maintenance",
 }
-CHECKOUT = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1"
-SETUP_PYTHON = "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0"
-LIVE_SCHEDULE = "30 6 * * 6"
-MAINTENANCE_SCHEDULE = "0 7 * * 6"
+CHECKOUT = "actions/checkout"
+SETUP_PYTHON = "actions/setup-python"
+REVIEWED_PINS = {
+    CHECKOUT: "3d3c42e5aac5ba805825da76410c181273ba90b1",
+    SETUP_PYTHON: "6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
+}
 MAIN = "github.ref == 'refs/heads/main'"
 REPOSITORY = "github.repository == 'daryll-swer/ip-geofeed'"
-PUBLISHER_BOUNDARY = "\n  publish-issue:\n"
-SETUP_ACTIONS = {
-    "checkout": "persist-credentials: false",
-    "setup-python": "python-version-file: .python-version",
-}
-
-
-def setup_steps(checkout_name: str, *, full_history: bool = False) -> str:
-    depth = "          fetch-depth: 0\n" if full_history else ""
-    return f"""\
-      - name: {checkout_name}
-        uses: {CHECKOUT}
-        with:
-          persist-credentials: false
-{depth}
-      - name: Set up pinned Python
-        uses: {SETUP_PYTHON}
-        with:
-          python-version-file: .python-version
-"""
-
-
-# Review these complete sections with the corresponding workflow. This is an
-# allowlist of source text, not YAML parsing: no unmatched line is ignored.
-VALIDATE_WORKFLOW = (
-    f"""\
-name: {NAMES["validate.yml"]}
-
-on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
-
-permissions:
-  contents: read
-
-jobs:
-  validate:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-"""
-    + setup_steps("Check out candidate", full_history=True)
-    + """
-      - name: Bootstrap pinned dependencies and tools
-        run: ./geofeed bootstrap
-
-      - name: Validate candidate and policy
-        run: ./geofeed validate
-
-      - name: Compare with the previous publication
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: ./geofeed compare --base-revision="$BASE_SHA"
-
-      - name: Run offline checks and report coverage
-        run: ./geofeed check
-"""
+MAIN_EVENTS: Fields = {event: {"branches": ["main"]} for event in ("push", "pull_request")}
+READ_ONLY: Fields = {"contents": "read"}
+INSTALL_ISO = (
+    "python -I -B -bb -X dev -X warn_default_encoding -W error -m venv --without-pip .tooling\n"
+    "python -I -B -bb -X dev -X warn_default_encoding -W error -m pip --python .tooling/bin/python install \\\n"
+    "  --no-cache-dir --no-compile --require-hashes --only-binary=:all: --no-deps -r requirements.txt\n"
 )
-LIVE_WORKFLOW_START = (
-    f"""\
-name: {NAMES["live-audit.yml"]}
+LIVE_TIMEOUT = 140
+RECONCILE = "./geofeed reconcile-issue --apply"
+type EditPath = tuple[str | int, ...]
+type Edit = Callable[[Fields], None]
+VALIDATE_JOB = ("jobs", "validate")
+LIVE_JOB = ("jobs", "live")
+PUBLISHER_JOB = ("jobs", "publish-issue")
+MAINTENANCE_JOB = ("jobs", "check-python")
 
-on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
-  schedule:
-    - cron: '{LIVE_SCHEDULE}'
-  workflow_dispatch:
 
-permissions: {{}}
+def _workflow_directory() -> Path:
+    # Check the parent first: lstat does not prevent following intermediate symlinks.
+    for path in (WORKFLOWS.parent, WORKFLOWS):
+        if not stat.S_ISDIR(path.lstat().st_mode):
+            raise AssertionError(f"{path.name!r}: expected a non-symlink directory")
+    return WORKFLOWS
 
-jobs:
-  live:
-    if: github.event_name == 'pull_request' || {MAIN}
-    runs-on: ubuntu-latest
-    timeout-minutes: 140
-"""
-    """\
-    concurrency:
-      group: geofeed-live-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
-      cancel-in-progress: true
-    permissions:
-      contents: read
-    outputs:
-      audit: ${{ steps.checks.outputs.audit }}
-      publication: ${{ steps.checks.outputs.publication }}
-    steps:
-"""
-    + setup_steps("Check out run revision")
-    + """
-      - name: Install pinned ISO data
-        run: |
-          python -I -B -bb -X dev -X warn_default_encoding -W error -m venv --without-pip .tooling
-          python -I -B -bb -X dev -X warn_default_encoding -W error -m pip --python .tooling/bin/python install \\
-            --no-cache-dir --no-compile --require-hashes --only-binary=:all: --no-deps -r requirements.txt
 
-      - name: Audit and verify accepted publication
-        id: checks
-        run: ./geofeed ci-live
-"""
-)
-PUBLISHER_JOB = (
-    PUBLISHER_BOUNDARY
-    + """\
-    needs: live
-    if: >-
-      ${{ always() && !cancelled() && github.repository == 'daryll-swer/ip-geofeed'
-        && github.ref == 'refs/heads/main' && (github.event_name == 'push'
-        || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    concurrency:
-      group: geofeed-trusted-issue-publisher
-      cancel-in-progress: false
-    permissions:
-      contents: read
-      actions: read
-      issues: write
-    steps:
-"""
-    + setup_steps("Check out trusted run revision")
-    + """
-      - name: Reconcile tracking issue
-        env:
-          AUDIT_REPORT: ${{ needs.live.outputs.audit }}
-          PUBLICATION_REPORT: ${{ needs.live.outputs.publication }}
-          GH_ISSUE_TOKEN: ${{ github.token }}
-        run: ./geofeed reconcile-issue --apply
-"""
-)
-MAINTENANCE_WORKFLOW = (
-    f"""\
-name: {NAMES["python-maintenance.yml"]}
+def _regular_workflow(path: Path) -> Path:
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise AssertionError(f"{path.name!r}: expected a regular non-symlink file")
+    return path
 
-on:
-  schedule:
-    - cron: '{MAINTENANCE_SCHEDULE}'
-  workflow_dispatch:
 
-permissions:
-  contents: read
-
-jobs:
-  check-python:
-    if: {REPOSITORY} && {MAIN}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-"""
-    + setup_steps("Check out trusted main revision")
-    + """
-      - name: Check for newer stable Python
-        shell: bash
-        run: |
-          ./geofeed check-runtime 2>&1 \\
-            | tee -a "$GITHUB_STEP_SUMMARY"
-"""
-)
+def _workflow_names() -> set[str]:
+    return {
+        _regular_workflow(path).name
+        for path in _workflow_directory().iterdir()
+        if path.suffix in {".yaml", ".yml"}
+    }
 
 
 def config(name: str) -> str:
-    return (WORKFLOWS / name).read_text(encoding="utf-8")
+    return _regular_workflow(_workflow_directory() / name).read_text(encoding="utf-8")
 
 
-def live_sections(workflow: str) -> tuple[str, str]:
-    live, boundary, publisher = workflow.partition(PUBLISHER_BOUNDARY)
-    return live, boundary + publisher
+def _mapping(value: Value, where: str) -> Fields:
+    if not isinstance(value, dict):
+        raise AssertionError(f"{where}: expected a mapping")
+    return value
+
+
+def _sequence(value: Value, where: str) -> list[Value]:
+    if not isinstance(value, list):
+        raise AssertionError(f"{where}: expected a sequence")
+    return value
+
+
+def _expect(found: Value, expected: Value, where: str) -> None:
+    if isinstance(expected, dict):
+        _fields(found, where, expected)
+    elif isinstance(expected, list):
+        items = _sequence(found, where)
+        if len(items) != len(expected):
+            raise AssertionError(f"{where}: incorrect sequence length")
+        for index, (item, reviewed) in enumerate(zip(items, expected, strict=True), 1):
+            _expect(item, reviewed, f"{where}[{index}]")
+    elif type(found) is not type(expected) or found != expected:
+        # bool is an int subclass: false must never satisfy a zero fetch depth.
+        raise AssertionError(f"{where}: differs from the reviewed value or type")
+
+
+def _fields(value: Value, where: str, expected: Fields, *, inspect: tuple[str, ...] = ()) -> Fields:
+    found = _mapping(value, where)
+    if found.keys() != expected.keys() | set(inspect):
+        raise AssertionError(f"{where}: unexpected or missing keys")
+    for key, reviewed in expected.items():
+        _expect(found[key], reviewed, f"{where}.{key}")
+    return found
+
+
+def _step(value: Value, where: str, fields: Fields, *, inspect: tuple[str, ...] = ()) -> Fields:
+    step = _fields(value, where, fields, inspect=("name", *inspect))
+    name = step["name"]
+    if not isinstance(name, str) or not name.strip() or "${{" in name:
+        raise AssertionError(f"{where}.name: expected a literal step label")
+    return step
+
+
+def _pin(ref: Value, action: str, where: str) -> str:
+    if isinstance(ref, str):
+        repo, _, sha = ref.partition("@")
+        if repo == action and len(sha) == 40 and all(c in "0123456789abcdef" for c in sha):
+            return sha
+    raise AssertionError(f"{where}: {action} requires an immutable SHA")
+
+
+def _setup(steps: list[Value], where: str, *, full_history: bool = False) -> tuple[str, str]:
+    inputs: Fields = {"persist-credentials": False}
+    if full_history:
+        inputs["fetch-depth"] = 0
+    if len(steps) < 2:
+        raise AssertionError(f"{where}: missing required setup steps")
+    checkout = _step(steps[0], f"{where}.checkout", {"with": inputs}, inspect=("uses",))
+    setup_python = _step(
+        steps[1],
+        f"{where}.setup-python",
+        {"with": {"python-version-file": ".python-version"}},
+        inspect=("uses",),
+    )
+    for value in steps[2:]:
+        if "uses" in _mapping(value, f"{where}.steps"):
+            raise AssertionError(f"{where}: action outside the two required setup steps")
+    return (
+        _pin(checkout["uses"], CHECKOUT, f"{where}.checkout.uses"),
+        _pin(setup_python["uses"], SETUP_PYTHON, f"{where}.setup-python.uses"),
+    )
+
+
+def _consistent_pins(pins: list[tuple[str, str]]) -> tuple[str, str]:
+    reviewed = pins[0]
+    for pair in pins[1:]:
+        if pair != reviewed:
+            raise AssertionError("setup invariant: action pins must agree across jobs")
+    return reviewed
+
+
+def _workflow(
+    filename: str, document: Fields, events: Fields, permissions: Fields, *jobs: str
+) -> Fields:
+    _fields(
+        document,
+        filename,
+        {"name": NAMES[filename], "on": events, "permissions": permissions},
+        inspect=("jobs",),
+    )
+    return _fields(document["jobs"], f"{filename}.jobs", {}, inspect=jobs)
+
+
+def _job(
+    value: Value,
+    where: str,
+    timeout: int,
+    steps: tuple[Fields, ...],
+    *,
+    options: Fields | None = None,
+    full_history: bool = False,
+) -> None:
+    fields: Fields = {"runs-on": "ubuntu-latest", "timeout-minutes": timeout}
+    fields.update(options or {})
+    job = _fields(value, where, fields, inspect=("steps",))
+    found = _sequence(job["steps"], f"{where}.steps")
+    if len(found) != 2 + len(steps):
+        raise AssertionError(f"{where}.steps: incorrect step count")
+    _setup(found, where, full_history=full_history)
+    for index, (step, reviewed) in enumerate(zip(found[2:], steps, strict=True), 3):
+        _step(step, f"{where}.steps[{index}]", reviewed)
+
+
+def _validate(document: Fields) -> None:
+    jobs = _workflow("validate.yml", document, MAIN_EVENTS, READ_ONLY, "validate")
+    _job(
+        jobs["validate"],
+        "validate",
+        10,
+        (
+            {"run": "./geofeed bootstrap"},
+            {"run": "./geofeed validate"},
+            {
+                "run": './geofeed compare --base-revision="$BASE_SHA"',
+                "env": {
+                    "BASE_SHA": "${{ github.event.pull_request.base.sha || github.event.before }}"
+                },
+            },
+            {"run": "./geofeed check"},
+        ),
+        full_history=True,
+    )
+
+
+def _scheduled(cron: str) -> Fields:
+    return {"schedule": [{"cron": cron}], "workflow_dispatch": None}
+
+
+def _live_jobs(document: Fields) -> Fields:
+    return _workflow(
+        "live-audit.yml",
+        document,
+        MAIN_EVENTS | _scheduled("30 6 * * 6"),
+        {},
+        "live",
+        "publish-issue",
+    )
+
+
+def _live(document: Fields) -> None:
+    _job(
+        _live_jobs(document)["live"],
+        "live",
+        LIVE_TIMEOUT,
+        ({"run": INSTALL_ISO}, {"id": "checks", "run": "./geofeed ci-live"}),
+        options={
+            "if": f"github.event_name == 'pull_request' || {MAIN}",
+            "permissions": READ_ONLY,
+            "outputs": {
+                kind: f"${{{{ steps.checks.outputs.{kind} }}}}" for kind in ("audit", "publication")
+            },
+            "concurrency": {
+                "group": "geofeed-live-${{ github.event_name == 'pull_request' && "
+                "format('pr-{0}', github.event.pull_request.number) || github.ref }}",
+                "cancel-in-progress": True,
+            },
+        },
+    )
+
+
+def _publisher(document: Fields) -> None:
+    _job(
+        _live_jobs(document)["publish-issue"],
+        "publish-issue",
+        5,
+        (
+            {
+                "run": RECONCILE,
+                "env": {
+                    "AUDIT_REPORT": "${{ needs.live.outputs.audit }}",
+                    "PUBLICATION_REPORT": "${{ needs.live.outputs.publication }}",
+                    "GH_ISSUE_TOKEN": "${{ github.token }}",
+                },
+            },
+        ),
+        options={
+            "needs": "live",
+            # The more-indented lines of the folded YAML scalar retain newlines.
+            "if": f"${{{{ always() && !cancelled() && {REPOSITORY}\n"
+            f"  && {MAIN} && (github.event_name == 'push'\n"
+            "  || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}",
+            "permissions": READ_ONLY | {"actions": "read", "issues": "write"},
+            "concurrency": {
+                "group": "geofeed-trusted-issue-publisher",
+                "cancel-in-progress": False,
+            },
+        },
+    )
+
+
+def _maintenance(document: Fields) -> None:
+    jobs = _workflow(
+        "python-maintenance.yml", document, _scheduled("0 7 * * 6"), READ_ONLY, "check-python"
+    )
+    _job(
+        jobs["check-python"],
+        "check-python",
+        5,
+        (
+            {
+                "shell": "bash",
+                "run": './geofeed check-runtime 2>&1 \\\n  | tee -a "$GITHUB_STEP_SUMMARY"\n',
+            },
+        ),
+        options={"if": f"{REPOSITORY} && {MAIN}"},
+    )
+
+
+def _reverse_mappings(value: Value) -> Value:
+    if isinstance(value, dict):
+        return {key: _reverse_mappings(item) for key, item in reversed(value.items())}
+    if isinstance(value, list):
+        return [_reverse_mappings(item) for item in value]
+    return value
+
+
+def _at(document: Fields, path: EditPath) -> Value:
+    item: Value = document
+    for part in path:
+        item = (
+            _mapping(item, "mutation target")[part]
+            if isinstance(part, str)
+            else _sequence(item, "mutation target")[part]
+        )
+    return item
+
+
+def _set(path: EditPath, value: Value) -> Edit:
+    def edit(document: Fields) -> None:
+        parent = _at(document, path[:-1])
+        key = path[-1]
+        if isinstance(key, str):
+            _mapping(parent, "mutation target")[key] = value
+        else:
+            _sequence(parent, "mutation target")[key] = value
+
+    return edit
+
+
+def _delete(path: EditPath, key: str) -> Edit:
+    def edit(document: Fields) -> None:
+        del _mapping(_at(document, path), "mutation target")[key]
+
+    return edit
+
+
+def _append(path: EditPath, step: Value) -> Edit:
+    def edit(document: Fields) -> None:
+        _sequence(_at(document, path), "mutation target").append(step)
+
+    return edit
+
+
+def _fixture_step(source: str) -> Value:
+    return _sequence(parse_workflow(f"steps:\n  {source}\n")["steps"], "fixture steps")[0]
+
+
+def _swap_checks(document: Fields) -> None:
+    steps = _sequence(_at(document, ("jobs", "validate", "steps")), "mutation target")
+    steps[2], steps[3] = steps[3], steps[2]
 
 
 class WorkflowTests(unittest.TestCase):
-    def assert_canonical(self, actual: str, expected: str, section: str) -> None:
-        # Report a location without echoing unreviewed workflow contents.
-        for line, (found, reviewed) in enumerate(
-            zip_longest(actual.split("\n"), expected.split("\n")), 1
-        ):
-            if found != reviewed:
-                self.fail(f"{section} differs from reviewed workflow at section line {line}")
-
-    def assert_pinned_actions(self, workflow: str) -> None:
-        # Cover both uses-only steps and uses mappings in named steps.
-        self.assertNotRegex(workflow, r"(?m)^ *(?:- *)?(?:\{|['\"]uses['\"] *:)")
-        actions = re.findall(r"(?m)^ *(?:- +)?uses: *([^#\n]+)", workflow)
-        self.assertTrue(actions, "workflow has no Actions references")
-        for action in actions:
-            ref = action.strip().strip("'\"")
-            self.assertRegex(ref, r"^[\w.-]+/[\w./-]+@[a-f0-9]{40}$")
-
     def test_action_pin_check_covers_step_and_mapping_forms(self) -> None:
-        for key in ("      - uses:", "        uses:"):
-            with self.subTest(key=key):
-                self.assert_pinned_actions(f"{key} actions/checkout@{'a' * 40}\n")
-                with self.assertRaises(AssertionError):
-                    self.assert_pinned_actions(f"{key} 'actions/checkout@v7'\n")
-        pinned = f"        uses: actions/checkout@{'a' * 40}\n"
-        for unsupported in (
-            "      - {uses: actions/checkout@v7}\n",
-            "        'uses': actions/checkout@v7\n",
+        for form in (
+            "- uses: {}",
+            "- name: Checkout\n    uses: {}",
+            "- {{uses: {}}}",
+            "- 'uses': '{}'",
         ):
-            with self.subTest(unsupported=unsupported), self.assertRaises(AssertionError):
-                self.assert_pinned_actions(pinned + unsupported)
+            with self.subTest(form=form):
+                pin = "a" * 40
+                good = _mapping(_fixture_step(form.format(f"{CHECKOUT}@{pin}")), "probe")
+                bad = _mapping(_fixture_step(form.format(f"{CHECKOUT}@v7")), "probe")
+                self.assertEqual(_pin(good["uses"], CHECKOUT, "probe"), pin)
+                with self.assertRaisesRegex(AssertionError, "requires an immutable SHA"):
+                    _pin(bad["uses"], CHECKOUT, "probe")
 
     def test_workflow_names_and_agent_file_map(self) -> None:
         agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8").splitlines()
-        self.assertEqual(
-            {path.name for path in WORKFLOWS.iterdir() if path.suffix in {".yaml", ".yml"}},
-            set(NAMES),
-        )
-        for file, name in NAMES.items():
-            with self.subTest(workflow=file):
-                self.assertRegex(config(file), rf"(?m)^name: {re.escape(name)}[ \t]*$")
+        self.assertEqual(_workflow_names(), set(NAMES))
+        for filename, name in NAMES.items():
+            with self.subTest(workflow=filename):
+                _expect(parse_workflow(config(filename)).get("name"), name, filename)
                 self.assertTrue(
-                    any(name in line and f".github/workflows/{file}" in line for line in agents),
-                    f"AGENTS.md must map {name!r} to {file}",
+                    any(
+                        name in line and f".github/workflows/{filename}" in line for line in agents
+                    ),
+                    f"AGENTS.md must map {name!r} to {filename}",
                 )
+
+    def test_workflow_paths_require_regular_files_and_non_symlink_directories(self) -> None:
+        filename = "validate.yml"
+        source = "name: Probe\n"
+        for changed in (None, ".github", "workflows", filename, "directory at file path"):
+            with self.subTest(changed=changed), TemporaryDirectory() as directory:
+                root = Path(directory)
+                workflows = root / ".github" / "workflows"
+                workflow = workflows / filename
+                workflows.mkdir(parents=True)
+                workflow.write_text(source, encoding="utf-8")
+                with patch(f"{__name__}.WORKFLOWS", workflows):
+                    if changed is None:
+                        self.assertEqual(_workflow_names(), {filename})
+                        self.assertEqual(config(filename), source)
+                        continue
+                    if changed == "directory at file path":
+                        workflow.unlink()
+                        workflow.mkdir()
+                        path = workflow
+                    else:
+                        path = {
+                            ".github": workflows.parent,
+                            "workflows": workflows,
+                            filename: workflow,
+                        }[changed]
+                        target = root / "target"
+                        path.rename(target)
+                        path.symlink_to(target, target_is_directory=changed != filename)
+                    kind = (
+                        "regular non-symlink file" if path == workflow else "non-symlink directory"
+                    )
+                    reason = re.escape(f"{path.name!r}: expected a {kind}")
+                    with self.assertRaisesRegex(AssertionError, reason):
+                        _workflow_names()
+                    with self.assertRaisesRegex(AssertionError, reason):
+                        config(filename)
+
+    def _setup_pins(self, filename: str, document: Fields) -> list[tuple[str, str]]:
+        return [
+            _setup(
+                _sequence(_mapping(value, job).get("steps"), job),
+                job,
+                full_history=job == "validate",
+            )
+            for job, value in _mapping(document.get("jobs"), filename).items()
+        ]
 
     def test_checkout_and_python_setup_are_immutable_isolated_and_consistently_pinned(self) -> None:
-        pins: dict[str, set[str]] = {action: set() for action in SETUP_ACTIONS}
-        for file in NAMES:
-            workflow = config(file)
-            self.assert_pinned_actions(workflow)
-            self.assertNotRegex(workflow, r"(?m)^\s*python-version:", "use the shared pin")
-            self.assertNotRegex(workflow, r"\bpull_request_target\b")
-            jobs = live_sections(workflow) if file == "live-audit.yml" else (workflow,)
-            for index, job in enumerate(jobs, 1):
-                self._check_setup(job, f"{file} job {index}", pins)
-        for action, refs in pins.items():
-            self.assertEqual(len(refs), 1, f"setup invariant: actions/{action} pins must agree")
-
-    def _check_setup(self, job: str, scope: str, pins: dict[str, set[str]]) -> None:
-        # Inspect the canonical step form independently of the expected text.
-        steps = re.split(r"(?m)^ {6}- ", job)[1:]
-        for action, setting in SETUP_ACTIONS.items():
-            references = [
-                (pin, step)
-                for step in steps
-                for pin in re.findall(
-                    rf"(?m)^(?: {{8}})?uses: actions/{action}@([0-9a-f]{{40}})(?: +#[^\n]*)?$",
-                    step,
-                )
-            ]
-            label = f"setup invariant: {scope}, actions/{action}"
-            self.assertEqual(len(references), 1, f"{label} must appear once with an immutable pin")
-            pin, step = references[0]
-            _, _, inputs = step.partition("\n        with:\n")
-            key = setting.partition(":")[0]
-            matches = [line for line in inputs.splitlines() if line.startswith(f"          {key}:")]
-            self.assertTrue(matches == [f"          {setting}"], f"{label} must set {setting}")
-            pins[action].add(pin)
+        all_pins = [
+            pin
+            for filename in NAMES
+            for pin in self._setup_pins(filename, parse_workflow(config(filename)))
+        ]
+        actual = _consistent_pins(all_pins)
+        self.assertEqual(actual, (REVIEWED_PINS[CHECKOUT], REVIEWED_PINS[SETUP_PYTHON]))
 
     def test_validate_keeps_required_job_and_calls_only_local_checks(self) -> None:
-        workflow = config("validate.yml")
-        self.assert_canonical(workflow, VALIDATE_WORKFLOW, "validate.yml")
-        self.assertNotRegex(workflow, r": +write\b|GH_ISSUE_TOKEN|github\.token|\bsecrets\.")
-        self.assertNotRegex(workflow, r"\bscripts/[\w-]+\.py")
+        _validate(parse_workflow(config("validate.yml")))
 
     def test_live_audit_has_no_credentials_and_hands_off_through_strict_adapter(self) -> None:
-        live, _ = live_sections(config("live-audit.yml"))
-        self.assert_canonical(live, LIVE_WORKFLOW_START, "live-audit.yml preamble and live job")
-        self.assertLess(sum(CHECK_SECONDS.values()) + 2 * REAP_SECONDS, 140 * 60)
-        self.assertNotRegex(live, r"GH_ISSUE_TOKEN|github\.token|\bsecrets\.|reconcile-issue")
-        self.assertNotRegex(
-            live, r"--json-report\b|\bRUNNER_TEMP\b|\bGITHUB_OUTPUT\b|\brun_check\b"
-        )
+        _live(parse_workflow(config("live-audit.yml")))
+        self.assertLess(sum(CHECK_SECONDS.values()) + 2 * REAP_SECONDS, LIVE_TIMEOUT * 60)
 
     def test_only_trusted_publisher_can_write_and_only_reconcile_receives_token(self) -> None:
-        workflow = config("live-audit.yml")
-        _, publisher = live_sections(workflow)
-        self.assert_canonical(publisher, PUBLISHER_JOB, "live-audit.yml publisher job")
-        self.assertEqual(re.findall(r"(?m)^ *([\w-]+): write[ \t]*$", workflow), ["issues"])
-        self.assertEqual(workflow.count("github.token"), 1)
-        self.assertEqual(workflow.count("GH_ISSUE_TOKEN"), 1)
-        self.assertNotRegex(publisher, r"\bsecrets\.")
+        _publisher(parse_workflow(config("live-audit.yml")))
 
     def test_maintenance_is_advisory_main_only_and_uses_step_summary(self) -> None:
-        workflow = config("python-maintenance.yml")
-        self.assert_canonical(workflow, MAINTENANCE_WORKFLOW, "python-maintenance.yml")
-        self.assertNotRegex(workflow, r": +write\b|GH_ISSUE_TOKEN|github\.token|\bsecrets\.")
+        _maintenance(parse_workflow(config("python-maintenance.yml")))
 
     def _reject_workflow_changes(
         self,
-        name: str,
-        check: Callable[[], None],
-        changes: dict[str, tuple[str, str]],
-        *,
-        diagnostics: dict[str, str] | None = None,
+        filename: str,
+        check: Callable[[Fields], None],
+        changes: dict[str, tuple[Edit, str]],
     ) -> None:
-        read_config = config
-        workflow = read_config(name)
-        for change, (before, after) in changes.items():
-            with self.subTest(workflow=name, change=change):
-                self.assertEqual(workflow.count(before), 1, "ambiguous mutation target")
-                candidate = workflow.replace(before, after, 1)
-                self.assertNotEqual(workflow, candidate)
-                diagnostic = (
-                    "differs from reviewed workflow" if diagnostics is None else diagnostics[change]
-                )
-                with (
-                    patch(
-                        f"{__name__}.config",
-                        side_effect=lambda file, candidate=candidate: (
-                            candidate if file == name else read_config(file)
-                        ),
-                    ),
-                    self.assertRaisesRegex(AssertionError, re.escape(diagnostic)),
-                ):
-                    check()
+        control = parse_workflow(config(filename))
+        check(control)
+        for case, (edit, reason) in changes.items():
+            with self.subTest(workflow=filename, case=case):
+                candidate = deepcopy(control)
+                edit(candidate)
+                # JSON distinguishes false from zero, unlike Python equality.
+                self.assertNotEqual(json.dumps(candidate), json.dumps(control))
+                with self.assertRaisesRegex(AssertionError, re.escape(reason)):
+                    check(candidate)
 
     def test_setup_invariants_reject_drift_without_the_canonical_comparison(self) -> None:
-        setup_action = "uses: actions/setup-python@"
-        other_pin = "a" * 40
-        offline = "        run: ./geofeed check\n"
-        job = "setup invariant: validate.yml job 1,"
+        filename = "validate.yml"
+        steps = (*VALIDATE_JOB, "steps")
+        known = self._setup_pins("live-audit.yml", parse_workflow(config("live-audit.yml")))
+
+        def check(candidate: Fields) -> None:
+            _consistent_pins(known + self._setup_pins(filename, candidate))
+
         self._reject_workflow_changes(
-            "validate.yml",
-            self.test_checkout_and_python_setup_are_immutable_isolated_and_consistently_pinned,
+            filename,
+            check,
             {
                 "persisted checkout credentials": (
-                    "persist-credentials: false",
-                    "persist-credentials: true",
-                ),
-                "different immutable action": ("actions/checkout@", "actions/other@"),
-                "inconsistent immutable pin": (setup_action, f"{setup_action}{other_pin} # was "),
-                "different Python pin file": (
-                    "python-version-file: .python-version",
-                    "python-version-file: other-version",
-                ),
-                "duplicate Python setup": (
-                    offline,
-                    offline + f"      - {setup_action}{other_pin}\n",
-                ),
-            },
-            diagnostics={
-                "persisted checkout credentials": (
-                    f"{job} actions/checkout must set persist-credentials: false"
+                    _set((*steps, 0, "with", "persist-credentials"), True),
+                    "checkout.with.persist-credentials",
                 ),
                 "different immutable action": (
-                    f"{job} actions/checkout must appear once with an immutable pin"
+                    _set((*steps, 0, "uses"), f"actions/other@{'a' * 40}"),
+                    "checkout.uses",
                 ),
-                "inconsistent immutable pin": "setup invariant: actions/setup-python pins must agree",
+                "inconsistent immutable pin": (
+                    _set((*steps, 1, "uses"), f"{SETUP_PYTHON}@{'a' * 40}"),
+                    "action pins must agree",
+                ),
                 "different Python pin file": (
-                    f"{job} actions/setup-python must set python-version-file: .python-version"
+                    _set((*steps, 1, "with", "python-version-file"), "other-version"),
+                    "setup-python.with.python-version-file",
                 ),
                 "duplicate Python setup": (
-                    f"{job} actions/setup-python must appear once with an immutable pin"
+                    _append(steps, {"uses": f"{SETUP_PYTHON}@{'a' * 40}"}),
+                    "action outside the two required setup steps",
                 ),
             },
         )
 
     def test_validate_rejects_unreviewed_steps_and_skipped_or_tolerated_checks(self) -> None:
-        offline = "        run: ./geofeed check\n"
-        bootstrap_step = (
-            "      - name: Bootstrap pinned dependencies and tools\n"
-            "        run: ./geofeed bootstrap\n"
-        )
-        validate_step = (
-            "      - name: Validate candidate and policy\n        run: ./geofeed validate\n"
-        )
+        steps = (*VALIDATE_JOB, "steps")
+        fixtures = {
+            "unnamed run": "- run: echo unexpected",
+            "quoted run key": "- 'run': echo unexpected",
+            "flow step": "- {run: echo unexpected}",
+            "bare list marker": "-\n    run: echo unexpected",
+            "extra pinned action": f"- uses: {CHECKOUT}@{'a' * 40}",
+        }
         self._reject_workflow_changes(
             "validate.yml",
-            self.test_validate_keeps_required_job_and_calls_only_local_checks,
+            _validate,
             {
-                "unnamed run": (offline, offline + "      - run: echo unexpected\n"),
-                "quoted run key": (offline, offline + "      - 'run': echo unexpected\n"),
-                "flow step": (offline, offline + "      - {run: echo unexpected}\n"),
-                "bare list marker": (offline, offline + "      -\n        run: echo unexpected\n"),
-                "extra pinned action": (
-                    offline,
-                    offline + f"      - uses: actions/checkout@{'a' * 40}\n",
-                ),
-                "reordered required steps": (
-                    bootstrap_step + "\n" + validate_step,
-                    validate_step + "\n" + bootstrap_step,
-                ),
+                **{
+                    case: (
+                        _append(steps, _fixture_step(step)),
+                        "validate.steps: incorrect step count",
+                    )
+                    for case, step in fixtures.items()
+                },
+                "reordered required steps": (_swap_checks, "validate.steps[3].run"),
                 "unexpected workflow defaults": (
-                    "\njobs:\n",
-                    "\ndefaults:\n  run:\n    shell: sh\n\njobs:\n",
+                    _set(("defaults",), {"run": {"shell": "sh"}}),
+                    "validate.yml: unexpected or missing keys",
                 ),
-                "disabled step": (offline, "        if: ${{ false }}\n" + offline),
-                "tolerated step failure": (offline, "        continue-on-error: true\n" + offline),
-                "disabled job": ("  validate:\n", "  validate:\n    if: ${{ false }}\n"),
+                "disabled step": (
+                    _set((*steps, 5, "if"), "${{ false }}"),
+                    "validate.steps[6]: unexpected or missing keys",
+                ),
+                "tolerated step failure": (
+                    _set((*steps, 5, "continue-on-error"), True),
+                    "validate.steps[6]: unexpected or missing keys",
+                ),
+                "disabled job": (
+                    _set((*VALIDATE_JOB, "if"), "${{ false }}"),
+                    "validate: unexpected or missing keys",
+                ),
                 "tolerated job failure": (
-                    "  validate:\n",
-                    "  validate:\n    continue-on-error: true\n",
+                    _set((*VALIDATE_JOB, "continue-on-error"), True),
+                    "validate: unexpected or missing keys",
                 ),
             },
         )
 
     def test_live_audit_rejects_unreviewed_commands_and_skipped_or_tolerated_checks(self) -> None:
-        install = "--only-binary=:all: --no-deps -r requirements.txt\n"
-        checks = "        id: checks\n        run: ./geofeed ci-live\n"
+        steps = (*LIVE_JOB, "steps")
+
+        def before_install(document: Fields) -> None:
+            _sequence(_at(document, steps), "mutation target").insert(2, {"run": "echo unexpected"})
+
         self._reject_workflow_changes(
             "live-audit.yml",
-            self.test_live_audit_has_no_credentials_and_hands_off_through_strict_adapter,
+            _live,
             {
-                "extra multiline command": (install, install + "          echo unexpected\n"),
-                "extra unnamed command": (checks, checks + "      - run: echo unexpected\n"),
-                "command before ISO installation": (
-                    "      - name: Install pinned ISO data\n",
-                    "      - run: echo unexpected\n\n      - name: Install pinned ISO data\n",
+                "extra multiline command": (
+                    _set((*steps, 2, "run"), INSTALL_ISO + "echo unexpected\n"),
+                    "live.steps[3].run",
                 ),
-                "disabled step": (checks, "        if: ${{ false }}\n" + checks),
-                "tolerated job failure": ("  live:\n", "  live:\n    continue-on-error: true\n"),
+                "extra unnamed command": (
+                    _append(steps, {"run": "echo unexpected"}),
+                    "live.steps: incorrect step count",
+                ),
+                "command before ISO installation": (
+                    before_install,
+                    "live.steps: incorrect step count",
+                ),
+                "disabled step": (
+                    _set((*steps, 3, "if"), "${{ false }}"),
+                    "live.steps[4]: unexpected or missing keys",
+                ),
+                "tolerated job failure": (
+                    _set((*LIVE_JOB, "continue-on-error"), True),
+                    "live: unexpected or missing keys",
+                ),
             },
         )
 
     def test_publisher_rejects_unreviewed_commands_and_tolerated_failures(self) -> None:
-        reconcile = "        run: ./geofeed reconcile-issue --apply\n"
+        steps = (*PUBLISHER_JOB, "steps")
         self._reject_workflow_changes(
             "live-audit.yml",
-            self.test_only_trusted_publisher_can_write_and_only_reconcile_receives_token,
+            _publisher,
             {
-                "unnamed run": (reconcile, reconcile + "      - run: echo unexpected\n"),
+                "unnamed run": (
+                    _append(steps, {"run": "echo unexpected"}),
+                    "publish-issue.steps: incorrect step count",
+                ),
                 "tolerated step failure": (
-                    reconcile,
-                    "        continue-on-error: true\n" + reconcile,
+                    _set((*steps, 2, "continue-on-error"), True),
+                    "publish-issue.steps[3]: unexpected or missing keys",
                 ),
                 "tolerated job failure": (
-                    "  publish-issue:\n",
-                    "  publish-issue:\n    continue-on-error: true\n",
+                    _set((*PUBLISHER_JOB, "continue-on-error"), True),
+                    "publish-issue: unexpected or missing keys",
                 ),
             },
         )
 
     def test_maintenance_rejects_extra_commands_and_tolerated_failures(self) -> None:
-        summary = '            | tee -a "$GITHUB_STEP_SUMMARY"\n'
+        run = (*MAINTENANCE_JOB, "steps", 2, "run")
+
+        def append_command(document: Fields) -> None:
+            original = _at(document, run)
+            assert isinstance(original, str)
+            _set(run, original + "echo unexpected\n")(document)
+
         self._reject_workflow_changes(
             "python-maintenance.yml",
-            self.test_maintenance_is_advisory_main_only_and_uses_step_summary,
+            _maintenance,
             {
-                "extra multiline command": (summary, summary + "          echo unexpected\n"),
+                "extra multiline command": (append_command, "check-python.steps[3].run"),
                 "tolerated job failure": (
-                    "  check-python:\n",
-                    "  check-python:\n    continue-on-error: true\n",
+                    _set((*MAINTENANCE_JOB, "continue-on-error"), True),
+                    "check-python: unexpected or missing keys",
+                ),
+            },
+        )
+
+    def test_yaml_rejects_unsupported_constructs_before_contract_checks(self) -> None:
+        cases = {
+            "duplicate nested key": (
+                'on: {push: {branches: [main], "branches": [main]}}',
+                "duplicate mapping key",
+            ),
+            "anchor": ("name: &unused Probe", "anchors"),
+            "alias": ("name: *alias", "aliases"),
+            "merge": ("jobs: {<<: {}}", "merge keys"),
+            "quoted merge": ("jobs: {'<<': {}}", "merge keys"),
+            "version directive": ("%YAML 1.1\n---\non: {}", "directives"),
+            "unknown directive": ("%IGNORED value\n---\nname: Probe", "directives"),
+            "tag directive": ("%TAG !p! tag:example.org,2026:\n---\nname: Probe", "directives"),
+            "tag": ("name: !!str Probe", "tags"),
+            "non-specific tag": ("name: ! Probe", "tags"),
+            "multiple documents": ("name: One\n---\nname: Two", "one well-formed document"),
+            "invalid syntax": ("jobs: {", "one well-formed document"),
+            "invalid root": ("[name, Probe]", "workflow must be a mapping"),
+            "boolean key": ("true: value", "mapping keys must be strings"),
+            "legacy boolean": ("persist-credentials: off", "ambiguous plain scalar"),
+            "case-variant boolean": ("persist-credentials: FALSE", "non-canonical scalar"),
+            "zero-padded integer": ("timeout-minutes: 010", "non-canonical scalar"),
+            "non-decimal integer": ("timeout-minutes: 0xa", "non-canonical scalar"),
+            "float": ("timeout-minutes: 10.0", "non-canonical scalar"),
+            "timestamp": ("name: 2026-12-13", "non-canonical scalar"),
+        }
+        self.assertEqual(
+            parse_workflow('on: {workflow_dispatch: null}\nname: "off"'),
+            {"on": {"workflow_dispatch": None}, "name": "off"},
+        )
+        for case, (source, reason) in cases.items():
+            with self.subTest(case=case), self.assertRaisesRegex(AssertionError, reason):
+                parse_workflow(source)
+
+    def test_workflow_contracts_accept_formatting_and_mapping_order_changes(self) -> None:
+        checks = {
+            "validate.yml": (_validate,),
+            "live-audit.yml": (_live, _publisher),
+            "python-maintenance.yml": (_maintenance,),
+        }
+        for filename, checkers in checks.items():
+            with self.subTest(workflow=filename):
+                control = parse_workflow(config(filename))
+                relabelled = deepcopy(control)
+                for job in _mapping(relabelled["jobs"], "jobs").values():
+                    for step in _sequence(_mapping(job, "job")["steps"], "steps"):
+                        _mapping(step, "step")["name"] = "A different literal label"
+                for reformatted in (
+                    "---\n# YAML formatting only\n" + json.dumps(control, indent=2) + "\n...\n",
+                    json.dumps(_reverse_mappings(relabelled), indent=2),
+                ):
+                    candidate = parse_workflow(reformatted)
+                    for checker in checkers:
+                        checker(candidate)
+                    self.assertEqual(
+                        self._setup_pins(filename, candidate), self._setup_pins(filename, control)
+                    )
+
+    def test_setup_rejects_extra_credentials_and_type_confusion(self) -> None:
+        inputs = (*VALIDATE_JOB, "steps", 0, "with")
+        self._reject_workflow_changes(
+            "validate.yml",
+            _validate,
+            {
+                "missing disable": (
+                    _delete(inputs, "persist-credentials"),
+                    "checkout.with: unexpected or missing keys",
+                ),
+                "quoted boolean": (
+                    _set((*inputs, "persist-credentials"), "false"),
+                    "checkout.with.persist-credentials",
+                ),
+                "boolean equals integer": (
+                    _set((*inputs, "fetch-depth"), False),
+                    "checkout.with.fetch-depth",
+                ),
+                "integer equals boolean": (
+                    _set((*inputs, "persist-credentials"), 0),
+                    "checkout.with.persist-credentials",
+                ),
+                "checkout token input": (
+                    _set((*inputs, "token"), "${{ github.token }}"),
+                    "checkout.with: unexpected or missing keys",
+                ),
+                "checkout SSH key": (
+                    _set((*inputs, "ssh-key"), "${{ secrets.TEST_SSH_KEY }}"),
+                    "checkout.with: unexpected or missing keys",
+                ),
+                "mutable checkout ref": (
+                    _set((*VALIDATE_JOB, "steps", 0, "uses"), f"{CHECKOUT}@v7"),
+                    "checkout.uses: actions/checkout requires an immutable SHA",
+                ),
+            },
+        )
+
+    def test_privilege_and_token_scope_fail_closed(self) -> None:
+        write_step = (*PUBLISHER_JOB, "steps", 2)
+        read_step = (*LIVE_JOB, "steps", 3)
+        token_env: Fields = {"GH_ISSUE_TOKEN": "${{ github.token }}"}
+        condition = (*PUBLISHER_JOB, "if")
+
+        def change_condition(old: str, new: str) -> Edit:
+            def edit(document: Fields) -> None:
+                original = _at(document, condition)
+                assert isinstance(original, str) and original.count(old) == 1
+                _set(condition, original.replace(old, new, 1))(document)
+
+            return edit
+
+        self._reject_workflow_changes(
+            "live-audit.yml",
+            _publisher,
+            {
+                "workflow write-all": (
+                    _set(("permissions",), "write-all"),
+                    "live-audit.yml.permissions: expected a mapping",
+                ),
+                "job token": (
+                    _set((*PUBLISHER_JOB, "env"), token_env),
+                    "publish-issue: unexpected or missing keys",
+                ),
+                "wrong token": (
+                    _set((*write_step, "env", "GH_ISSUE_TOKEN"), "${{ secrets.TEST_TOKEN }}"),
+                    "publish-issue.steps[3].env.GH_ISSUE_TOKEN",
+                ),
+                "wrong output": (
+                    _set(
+                        (*write_step, "env", "PUBLICATION_REPORT"),
+                        "${{ needs.live.outputs.audit }}",
+                    ),
+                    "publish-issue.steps[3].env.PUBLICATION_REPORT",
+                ),
+                "missing repository gate": (
+                    change_condition(REPOSITORY + "\n  && ", ""),
+                    "publish-issue.if",
+                ),
+                "missing main gate": (change_condition(MAIN + " && ", ""), "publish-issue.if"),
+                "fork pull request admitted": (
+                    change_condition(
+                        "github.event_name == 'push'", "github.event_name == 'pull_request'"
+                    ),
+                    "publish-issue.if",
+                ),
+                "extra publisher grant": (
+                    _set((*PUBLISHER_JOB, "permissions", "pull-requests"), "write"),
+                    "publish-issue.permissions: unexpected or missing keys",
+                ),
+            },
+        )
+        self._reject_workflow_changes(
+            "live-audit.yml",
+            _live,
+            {
+                "live write grant": (
+                    _set((*LIVE_JOB, "permissions", "contents"), "write"),
+                    "live.permissions.contents",
+                ),
+                "live step token": (
+                    _set((*read_step, "env"), token_env),
+                    "live.steps[4]: unexpected or missing keys",
+                ),
+                "token in step label": (
+                    _set((*read_step, "name"), "${{ github.token }}"),
+                    "live.steps[4].name: expected a literal step label",
+                ),
+                "live output swapped": (
+                    _set(
+                        (*LIVE_JOB, "outputs", "publication"), "${{ steps.checks.outputs.audit }}"
+                    ),
+                    "live.outputs.publication",
+                ),
+                "extra event": (
+                    _set(("on", "pull_request_target"), None),
+                    "live-audit.yml.on: unexpected or missing keys",
+                ),
+            },
+        )
+
+    def test_execution_contract_checks_exact_settings_and_multiline_commands(self) -> None:
+        self._reject_workflow_changes(
+            "validate.yml",
+            _validate,
+            {
+                "changed PR branch": (
+                    _set(("on", "pull_request", "branches"), ["*"]),
+                    "validate.yml.on.pull_request.branches[1]",
+                ),
+            },
+        )
+        self._reject_workflow_changes(
+            "live-audit.yml",
+            _live,
+            {
+                "changed schedule": (
+                    _set(("on", "schedule", 0, "cron"), "31 6 * * 6"),
+                    "live-audit.yml.on.schedule[1].cron",
+                ),
+                "changed timeout": (
+                    _set((*LIVE_JOB, "timeout-minutes"), 139),
+                    "live.timeout-minutes",
+                ),
+                "changed cancellation": (
+                    _set((*LIVE_JOB, "concurrency", "cancel-in-progress"), False),
+                    "live.concurrency.cancel-in-progress",
+                ),
+                "multiline folded into shell command": (
+                    _set(
+                        (*LIVE_JOB, "steps", 2, "run"),
+                        _fixture_step("- >\n" + indent(INSTALL_ISO, "    ")),
+                    ),
+                    "live.steps[3].run",
+                ),
+            },
+        )
+        self._reject_workflow_changes(
+            "python-maintenance.yml",
+            _maintenance,
+            {
+                "wrong summary shell": (
+                    _set((*MAINTENANCE_JOB, "steps", 2, "shell"), "sh"),
+                    "check-python.steps[3].shell",
+                ),
+                "changed dispatch shape": (
+                    _set(("on", "workflow_dispatch"), {}),
+                    "python-maintenance.yml.on.workflow_dispatch",
                 ),
             },
         )

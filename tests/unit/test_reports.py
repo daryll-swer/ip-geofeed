@@ -15,13 +15,14 @@ from ip_geofeed.domain.reports import (
     Report,
     ReportMode,
     ReportStage,
+    Work,
 )
 from ip_geofeed.github.reporting import issue_lines, validate_report
 from ip_geofeed.networking.deadlines import Deadline, FetchError
 from ip_geofeed.networking.transport import Response
 from ip_geofeed.operations.publication import EXIT
 from ip_geofeed.publication.verification import WINDOW, verify_publication
-from tests.support import Timer
+from tests.support import Timer, complete_discovery, complete_work, report_fixture
 
 REVISION = "a" * 40
 PREFIX = network("8.8.8.0/24")
@@ -30,18 +31,14 @@ STALE = b"8.8.8.0/24,US,,,0002\r\n"
 
 
 def complete_report(mode: ReportMode = "publication") -> Report:
-    report = Report(mode, REVISION)
-    for stage in report.stages:
-        report.done(stage)
-    if mode == "audit":
-        report.observations = {
-            "scope": "ripe-ris-bgp-state",
-            "timestamp": "2026-11-21T00:00:00+00:00",
-            "collectors": 1,
-            "matching_paths": 1,
-            "prefixes": 1,
-        }
-    return report
+    return report_fixture(mode, REVISION)
+
+
+def partial_work(report: Report, stage: ReportStage) -> None:
+    report.start(stage, ("done", "unavailable"))
+    report.attempt(stage, "done")
+    report.evaluate(stage, "done")
+    report.attempt(stage, "unavailable")
 
 
 def selection(url: str) -> Discovery:
@@ -51,26 +48,25 @@ def selection(url: str) -> Discovery:
 
 class ReportTests(unittest.TestCase):
     def test_completing_rpki_removes_snapshot_only_missing_evidence(self) -> None:
-        report = Report("audit", REVISION)
-        report.observations = complete_report("audit").observations
-        for stage in ("input", "bgp", "authority", "feeds"):
-            report.done(stage)
+        report = report_fixture("audit", REVISION, rpki=False)
         missing = {"stage": "rpki", "severity": "incomplete", "code": "rpki-evidence-missing"}
         self.assertIn(missing, report.findings)
         self.assertEqual(report.outcome, "incomplete")
-        report.done("rpki")
+        complete_work(report, "rpki", "route-one", "route-two")
         self.assertNotIn(missing, report.findings)
-        self.assertEqual(report.stages["rpki"], "pass")
+        self.assertEqual(report.stages["rpki"].state, "complete")
         self.assertEqual(validate_report(report.serialise(), "audit", REVISION), "pass")
 
     def test_missing_required_rpki_round_trips_with_other_findings_and_truncation(self) -> None:
         for severity in ("warning", "failure", "incomplete"):
             for limit in (None, "findings", "size"):
                 with self.subTest(severity=severity, limit=limit):
-                    report = Report("audit", REVISION)
-                    report.done("input")
-                    report.done("bgp")
-                    report.observations = complete_report("audit").observations
+                    report = report_fixture("audit", REVISION, rpki=False)
+                    if severity == "incomplete":
+                        report.reset("authority")
+                        partial_work(report, "authority")
+                        report.record_discovery(1, 1)
+                        complete_work(report, "feeds")
                     report.add("authority", severity, "other-finding")
                     if limit == "findings":
                         for index in range(MAX_FINDINGS):
@@ -78,7 +74,7 @@ class ReportTests(unittest.TestCase):
                     elif limit == "size":
                         report.observations["timestamp"] = "x" * MAX_REPORT_CHARS
                     raw = report.serialise()
-                    self.assertEqual(report.stages["rpki"], "incomplete")
+                    self.assertEqual(report.stages["rpki"].state, "incomplete")
                     self.assertEqual(EXIT[report.outcome], 2)
                     self.assertEqual(validate_report(raw, "audit", REVISION), "incomplete")
                     self.assertIn(
@@ -87,10 +83,11 @@ class ReportTests(unittest.TestCase):
                     )
 
     def test_equal_severity_overflow_retains_missing_rpki_and_proven_failures(self) -> None:
-        report = Report("audit", REVISION)
-        report.done("input")
-        report.done("bgp")
-        report.observations = complete_report("audit").observations
+        report = report_fixture("audit", REVISION, rpki=False)
+        report.reset("authority")
+        partial_work(report, "authority")
+        report.record_discovery(2, 1)
+        partial_work(report, "feeds")
         other_stages: tuple[ReportStage, ...] = ("authority", "feeds")
         for stage in other_stages:
             report.add(stage, "failure", f"proved-{stage}")
@@ -161,15 +158,22 @@ class ReportTests(unittest.TestCase):
             {"stage": "publication", "severity": "failure", "code": "safe-failure"},
         )
         baseline = report.serialise()
+        snapshot = report.snapshot()
+        snapshot.document()["findings"] = []
         report.findings[-1]["code"] = "caller-change"
-        report.stages["publication"] = "pass"
+        report.stages.clear()
+        self.assertEqual(snapshot.serialise(), baseline)
         self.assertEqual(report.serialise(), baseline)
         _, lines = issue_lines(baseline, "publication", REVISION)
         self.assertTrue(any("safe-failure" in line for line in lines))
 
     def test_overflow_preserves_a_proven_failure_per_stage(self) -> None:
-        report = complete_report()
-        stages: tuple[ReportStage, ...] = ("authority", "publication")
+        report = complete_report("audit")
+        report.reset("authority")
+        partial_work(report, "authority")
+        report.record_discovery(2, 1)
+        partial_work(report, "feeds")
+        stages: tuple[ReportStage, ...] = ("authority", "feeds")
         for stage in stages:
             report.add(stage, "failure", f"proved-{stage}", PREFIX)
         for index in range(MAX_FINDINGS * 2):
@@ -191,7 +195,7 @@ class ReportTests(unittest.TestCase):
                 },
                 report.findings,
             )
-        complete, lines = issue_lines(report.serialise(), "publication", REVISION)
+        complete, lines = issue_lines(report.serialise(), "audit", REVISION)
         self.assertFalse(complete)
         self.assertTrue(all(any(f"proved-{stage}" in line for line in lines) for stage in stages))
 
@@ -200,14 +204,16 @@ class ReportTests(unittest.TestCase):
         report.add("input", "warning", "keep-input")
         for index in range(MAX_FINDINGS):
             report.add("authority", "failure", f"prior-{index}")
-        self.assertEqual(report.stages["input"], "incomplete")
+        self.assertEqual(report.stages["input"].state, "complete")
+        self.assertEqual(report.outcome, "incomplete")
         for index in range(3):
-            report.reset_authority()
+            report.reset("authority")
             report.add(
                 "authority", "info", "plaintext-whois-url-binding", network(f"2001:4860::{index:x}")
             )
-            report.done("authority")
-            self.assertEqual(report.stages["input"], "warning")
+            complete_discovery(report)
+            complete_work(report, "publication")
+            self.assertEqual(report.stages["input"].state, "complete")
             self.assertEqual(report.outcome, "warning")
             self.assertEqual(
                 [row["code"] for row in report.findings],
@@ -217,11 +223,12 @@ class ReportTests(unittest.TestCase):
 
     def test_overflow_does_not_mask_superseded(self) -> None:
         report = Report("publication", REVISION)
-        report.done("input")
-        report.done("currency")
+        complete_work(report, "input")
+        complete_work(report, "currency")
+        partial_work(report, "authority")
         for index in range(MAX_FINDINGS + 1):
             report.add("authority", "failure", f"failure-{index}")
-        report.add("currency", "superseded", "main-revision-superseded")
+        report.supersede()
         self.assertEqual(report.outcome, "superseded")
         self.assertEqual(issue_lines(report.serialise(), "publication", REVISION), (False, []))
 
@@ -236,8 +243,9 @@ class ReportTests(unittest.TestCase):
         self.assertLess(len(raw), MAX_REPORT_CHARS)
         self.assertEqual(report.outcome, "incomplete")
         self.assertEqual(json.loads(raw)["observations"], {})
-        self.assertEqual(report.stages["input"], "pass")
-        self.assertEqual(report.stages["publication"], "incomplete")
+        self.assertEqual(report.stages["input"].state, "complete")
+        self.assertEqual(report.stages["publication"].state, "complete")
+        self.assertIn("report-size-limit", {row["code"] for row in report.findings})
 
     def test_oversized_metadata_round_trips_without_wiping_other_evidence(self) -> None:
         cases: tuple[tuple[ReportMode, ReportStage], ...] = (
@@ -252,9 +260,9 @@ class ReportTests(unittest.TestCase):
                 raw = report.serialise()
                 self.assertLessEqual(len(raw), MAX_REPORT_CHARS)
                 self.assertNotIn("xxxxx", raw)
-                self.assertEqual(report.stages[stage], "incomplete")
+                self.assertEqual(report.stages[stage].state, "complete")
                 if mode == "audit":
-                    self.assertEqual(report.stages["rpki"], "pass")
+                    self.assertEqual(report.stages["rpki"].state, "complete")
                 complete, lines = issue_lines(raw, mode, REVISION)
                 self.assertFalse(complete)
                 self.assertTrue(any("report-size-limit" in line for line in lines))
@@ -268,7 +276,7 @@ class PublicationReportTests(unittest.TestCase):
         visits: list[str] = []
         timer = Timer(WINDOW)
         report = Report("publication", REVISION)
-        report.done("input")
+        complete_work(report, "input")
         for index in range(MAX_FINDINGS - 1):
             report.add("input", "warning", f"input-context-{index}")
 
@@ -283,6 +291,7 @@ class PublicationReportTests(unittest.TestCase):
                     network(f"2001:4860::{index:x}"),
                 )
             status.add("authority", "warning", code)
+            complete_discovery(status)
             return selection(url)
 
         def fetch(url: str, _deadline: Deadline, *, cached: Response | None) -> Response:
@@ -292,7 +301,8 @@ class PublicationReportTests(unittest.TestCase):
         transport.get.side_effect = fetch
         verify_publication(EXPECTED, discover, lambda _: True, transport, timer.deadline, report)
         self.assertEqual(visits, [first, second])
-        self.assertEqual(report.stages["publication"], "pass")
+        self.assertEqual(report.stages["publication"].state, "complete")
+        self.assertEqual(report.stages["publication"].work, Work(1, 1, 1))
         self.assertEqual(len(report.findings), MAX_FINDINGS)
         complete, lines = issue_lines(report.serialise(), "publication", REVISION)
         self.assertFalse(complete)
@@ -302,13 +312,13 @@ class PublicationReportTests(unittest.TestCase):
     def test_complete_byte_mismatch_stays_a_failure_when_optional_parse_is_incomplete(self) -> None:
         timer = Timer(WINDOW)
         report = Report("publication", REVISION)
-        report.done("input")
+        complete_work(report, "input")
         url = "https://managed.example/feed"
         transport = Mock()
         transport.get.return_value = Response(200, STALE, {}, url)
 
         def discover(_deadline: Deadline, status: Report) -> Discovery:
-            status.done("authority")
+            complete_discovery(status)
             return selection(url)
 
         with patch(
@@ -318,7 +328,8 @@ class PublicationReportTests(unittest.TestCase):
             verify_publication(
                 EXPECTED, discover, lambda _: True, transport, timer.deadline, report
             )
-        self.assertEqual(report.stages["publication"], "failure")
+        self.assertEqual(report.stages["publication"].state, "complete")
+        self.assertEqual(report.stages["publication"].work, Work(1, 1, 1))
         self.assertEqual(report.outcome, "failure")
         self.assertEqual(EXIT[report.outcome], 1)
         self.assertEqual(
@@ -344,13 +355,13 @@ class PublicationReportTests(unittest.TestCase):
     def test_optional_parse_exhausting_the_final_budget_cannot_report_a_mismatch(self) -> None:
         timer = Timer(WINDOW)
         report = Report("publication", REVISION)
-        report.done("input")
+        complete_work(report, "input")
         url = "https://managed.example/feed"
         transport = Mock()
         transport.get.return_value = Response(200, STALE, {}, url)
 
         def discover(_deadline: Deadline, status: Report) -> Discovery:
-            status.done("authority")
+            complete_discovery(status)
             return selection(url)
 
         def parse(_body: bytes, *, own: bool, check_budget: Callable[[], float]) -> Never:
@@ -370,14 +381,15 @@ class PublicationReportTests(unittest.TestCase):
     def test_polling_without_a_body_cannot_claim_byte_mismatch(self) -> None:
         timer = Timer(WINDOW)
         report = Report("publication", REVISION)
-        report.done("input")
+        complete_work(report, "input")
         transport = Mock()
         transport.get.side_effect = FetchError("response-unavailable")
 
         def discover(_deadline: Deadline, status: Report) -> Discovery:
-            status.done("authority")
+            complete_discovery(status)
             return selection("https://managed.example/feed")
 
         verify_publication(EXPECTED, discover, lambda _: True, transport, timer.deadline, report)
-        self.assertEqual(report.stages["publication"], "incomplete")
+        self.assertEqual(report.stages["publication"].state, "incomplete")
+        self.assertEqual(report.stages["publication"].work, Work(1, 1, 0))
         self.assertEqual([row["code"] for row in report.findings], ["response-unavailable"])

@@ -11,7 +11,7 @@ from ip_geofeed.authority.evidence import Evidence
 from ip_geofeed.domain.common import InputError
 from ip_geofeed.domain.networks import Network
 from ip_geofeed.domain.policy import Policy
-from ip_geofeed.domain.reports import SHA, Report, ReportMode
+from ip_geofeed.domain.reports import SHA, STAGES, Report, ReportMode, StageReason
 from ip_geofeed.geofeed.files import POLICY_PATH, accepted_blob, load_policy, read_bounded
 from ip_geofeed.geofeed.parser import Feed, parse_feed
 from ip_geofeed.github.currency import current_main, repository_name
@@ -82,6 +82,9 @@ def _discover_publication(
 def _local_input(
     mode: ReportMode, args: _Arguments, deadline: Deadline, report: Report
 ) -> tuple[Policy, bytes, Feed] | None:
+    report.start("input", ("candidate",))
+    report.attempt("input", "candidate")
+    blocked: StageReason | None = None
     try:
         policy = load_policy(args.policy)
         raw = read_bounded(args.geofeed)
@@ -90,15 +93,26 @@ def _local_input(
             raise InputError("candidate-not-accepted-revision")
         for code, _ in feed.warnings:
             report.add("input", "warning", code)
-        report.done("input")
     except OSError:
         report.add("input", "incomplete", "local-file-unavailable")
+        blocked = StageReason.UNREADABLE_INPUT
     except InputError as exc:
         report.add("input", exc.severity, exc.code)
+        if exc.severity == "failure":
+            report.evaluate("input", "candidate")
+            report.finish("input")
+            blocked = StageReason.INVALID_INPUT
+        else:
+            blocked = StageReason.UNREADABLE_INPUT
     except FetchError as exc:
         report.add("input", "incomplete", exc.code)
     else:
+        report.evaluate("input", "candidate")
+        report.finish("input")
         return policy, raw, feed
+    if blocked is not None:
+        for stage in STAGES[mode][1:]:
+            report.skip(stage, blocked)
     return None
 
 
@@ -143,7 +157,8 @@ def main(mode: ReportMode, argv: list[str]) -> int:
     clock = Clock()
     deadline = Deadline(clock, clock.now() + (AUDIT_SECONDS if mode == "audit" else WINDOW))
     candidate = _local_input(mode, args, deadline, report)
-    if candidate is not None and report.stages["input"] in {"pass", "warning"}:
+    if candidate is not None:
         _run_checks(mode, args, candidate, deadline, report)
-    print(report.serialise())
-    return EXIT[report.outcome]
+    snapshot = report.snapshot()
+    print(snapshot.serialise())
+    return EXIT[snapshot.outcome]

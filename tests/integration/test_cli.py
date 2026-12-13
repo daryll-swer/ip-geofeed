@@ -319,11 +319,14 @@ class CliTests(unittest.TestCase):
         severity = {1: "failure", 2: "incomplete"}[status]
         self.assertEqual(
             (document["version"], document["mode"], document["revision"], document["outcome"]),
-            (1, mode, revision, severity),
+            (2, mode, revision, severity),
         )
-        self.assertEqual(document["stages"]["input"], severity)
         self.assertEqual(
-            {value for key, value in document["stages"].items() if key != "input"}, {"unevaluated"}
+            document["stages"]["input"]["state"], "complete" if status == 1 else "incomplete"
+        )
+        self.assertEqual(
+            {value["reason"] for key, value in document["stages"].items() if key != "input"},
+            {"invalid-input" if status == 1 else "unreadable-input"},
         )
         self.assertEqual(
             document["findings"], [{"stage": "input", "severity": severity, "code": code}]

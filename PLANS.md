@@ -2,7 +2,51 @@
 
 Read [AGENTS.md](AGENTS.md), [architecture](ARCHITECTURE.md) and the applicable ADR before editing. Recheck the actual checkout, protection and current workflow results; recorded observations are not live health.
 
-## Verification changes ready for review
+## PR verification: evidence v2 and workflow contracts
+
+Based on merged PR #12 (`3189419`). Commit, feature branch push, PR and
+CI verification authorised; merge and deployment are not. Baseline: 290 test IDs. In v1 a warning
+could conceal missing authority, feeds or publication without closing
+an issue. All three counterexamples reproduced before migration.
+
+- [Evidence v2](docs/adr/0009-execution-evidence.md): both operations,
+  adapter and publisher now use v2 only. Independent tests cover omitted
+  finalisation, partial work, justified skips and mixed-version recovery.
+  Architecture and security follow-up confirmed the finalisation, deadline,
+  supersession, unknown scope, mismatch, currency and symlink corrections.
+  A fresh reader recovered the decisions, constraints and approval gates.
+- [Workflow contracts](docs/adr/0010-workflow-contracts.md): independent
+  offline change to development dependencies and tests, not production YAML.
+  Fresh macOS arm64 bootstrap passed; Linux not verified here.
+- Combined working tree: validation, comparison with HEAD, whitespace
+  checks and `./geofeed check` passed. All 290 baseline IDs retained,
+  315 tests passed. Statement lines 2,696/3,053 (88.3%); informational
+  bytecode arms 2,226/3,586 (62.1%). Ruff lint and format, strict mypy
+  (74 files), actionlint and limited pattern scan passed. The CSV, policy
+  and three workflow files matched baseline bytes.
+- Additional offline checks: 150 audit and 288 publication simulations;
+  15 report/recovery and 11 workflow guard removals caught in memory.
+  All 18 workflow tests passed with reformatted and reordered workflow
+  inputs. These are not hosted results or proof of remote evidence.
+- Tested snapshot (not a Git commit): SHA-256
+  `d2789f9b0f81be1d8356ff53c7601696f7e4c91f61e9828b16ff21b7dfffd90c`.
+  Hash the concatenation of each sorted repository-relative path, NUL
+  and binary SHA-256 of its bytes for the 100 tracked and non-ignored
+  untracked files excluding this changing status record.
+
+**Review order:** first review report code, adapter, fixtures, non-workflow
+tests and ADRs 0008/0009. Separately review the development pin, workflow
+tests and parser with ADRs 0005/0010. The four root documents and ADR
+inventory test integrate both changes. No production YAML edits.
+
+**Next:** hosted checks pending at commit time. See the
+[feature PR](https://github.com/daryll-swer/ip-geofeed/pulls?q=is%3Apr+head%3Afix%2Fgeofeed-report-v2-and-workflow-contracts)
+for results tied to the exact head. Require Linux bootstrap and validation,
+review the live audit and confirm the trusted publisher was skipped.
+Stop for explicit merge approval. Production verification is separate;
+follow the [deployment gates](#deployment-gates).
+
+## Previous verification record (superseded by PR #12)
 
 The 280-test candidate [`9d8223b`](https://github.com/daryll-swer/ip-geofeed/commit/9d8223bd9399af71ededa3ba4403b6b5ef777cf3)
 was committed and pushed. The remote feature ref matched the full local
@@ -26,14 +70,12 @@ workflow, dependency, policy or geofeed changes relative to `9d8223b`.
 - The three extra mypy restrictions passed across 72 files. Expression-level
   checks remain diagnostic, not a CI gate. No typing policy change.
 
-**Next:** confirm the remote head and review the
-[feature PR](https://github.com/daryll-swer/ip-geofeed/pulls?q=is%3Apr+head%3Afix%2Fgeofeed-evidence-and-reconciliation).
-Hosted results are pending at this commit. Use the PR verification record
-and Actions runs for the exact candidate. Require a passing `validate`,
-review the read-only live audit and confirm the privileged publisher was
-skipped. Stop for explicit merge approval. No deployment is authorised.
+[PR #12](https://github.com/daryll-swer/ip-geofeed/pull/12) merged at
+`3189419`. Its [validation](https://github.com/daryll-swer/ip-geofeed/actions/runs/49086001383)
+and [live checks](https://github.com/daryll-swer/ip-geofeed/actions/runs/49086001364)
+are historical evidence for v1 only.
 
-## Published branch checkpoint
+### Earlier branch checkpoint
 
 Branch `fix/geofeed-evidence-and-reconciliation` starts at `d423998` (264 tests).
 The four fixes cover missing RPKI evidence on observed routes, malformed

@@ -3,6 +3,7 @@
 Date: 2026-12-13
 
 Status: Accepted. Extends [ADR 0004](0004-source-package.md).
+[ADR 0010](0010-workflow-contracts.md) supersedes whole-workflow text matching only.
 
 ## Decision
 
@@ -49,10 +50,10 @@ valid, invalid, unavailable, contradictory and boundary cases before editing.
   requests to publish or fetch.
 - Workflow syntax alone cannot establish command order or whether required
   steps run. Check the [workflow contracts](../../tests/contracts/test_workflows.py)
-  against the reviewed jobs and reject unsupported structures. The three small
-  workflows have explicit text expectations, including multiline commands.
-  Even a formatting change needs review. Never regenerate the expectations
-  automatically. Keep setup pins and checkout credential settings independently
+  against the reviewed jobs and reject unsupported structures. The original
+  full-text checks caught skipped steps but coupled tests to YAML formatting.
+  Preserve exact command contents, including multiline commands, under ADR 0010.
+  Never regenerate expectations automatically. Keep pins and checkout credentials independently
   checked. Use in-memory negative cases, never an experimental privileged workflow.
 
 Keep new infrastructure only when it protects a measured gap. Independent

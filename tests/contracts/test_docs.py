@@ -65,7 +65,7 @@ class DocumentationTests(unittest.TestCase):
         for name in sorted(ROOT_DOCS):
             with self.subTest(document=name):
                 self.assertTrue((ROOT / name).is_file())
-        for number in range(1, 9):
+        for number in range(1, 11):
             with self.subTest(adr=number):
                 self.assertEqual(len(read_adrs(number)), 1, "expected exactly one numbered ADR")
 
@@ -153,7 +153,7 @@ class DocumentationTests(unittest.TestCase):
         return text(paths[0])
 
     def test_documented_live_report_bounds_match_code(self) -> None:
-        decision = " ".join(self._decision(8).split())
+        decision = " ".join(self._decision(9).split())
         self.assertEqual((MAX_REPORT_CHARS, MAX_FINDINGS), (32768, 100))
         self.assertIn(f"{MAX_REPORT_CHARS:,} characters", decision)
         self.assertRegex(decision, rf"\b(?:{MAX_FINDINGS} findings|findings to {MAX_FINDINGS})\b")
