@@ -27,6 +27,10 @@ class Scope:
     def required(self) -> frozenset[str]:
         return self.candidates | self.delegations
 
+    @property
+    def ordered(self) -> tuple[str, ...]:
+        return tuple(sorted(self.required, key=_query_order))
+
 
 def derive(candidates: Iterable[str], delegations: Iterable[str]) -> Scope:
     """Compare intersections of accepted prefixes; never infer a scope from a plan."""

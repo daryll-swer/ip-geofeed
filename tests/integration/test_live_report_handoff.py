@@ -17,7 +17,8 @@ from ip_geofeed.domain.reports import (
 )
 from ip_geofeed.github.reporting import validate_report
 from ip_geofeed.operations.publication import AUDIT_SECONDS
-from tests.support.fixtures import report_window
+from tests.reference.obligations import accepted_inputs
+from tests.support.fixtures import report_window, serialise_fixture
 from tests.support.live import (
     _CURRENT_RECEIPT,
     _FEED,
@@ -51,6 +52,7 @@ class LiveChecksTests(LiveChecksFixture):
                     (self.work / name).write_bytes(feed)
                 for mode, command, stage in modes:
                     report = json.loads(line(report_fields(mode)))
+                    del report["receipts"]
                     report["discovery"] = {"selected_urls": 2, "managed_urls": 2}
                     report["stages"][stage]["work"] = {
                         "expected": 2,
@@ -111,10 +113,13 @@ class LiveChecksTests(LiveChecksFixture):
                 self.output.unlink(missing_ok=True)
                 for name in ("event-policy", "geofeed-policy.json"):
                     (self.work / name).write_bytes(policy)
+                self.reference_mode("no-managed" if fully_delegated else "normal")
+                scope = accepted_inputs(_FEED, policy)
                 audit = json.loads(line(report_fields()))
                 publication = json.loads(line(report_fields("publication")))
                 required = 3 if fully_delegated else 2
                 for report in (audit, publication):
+                    del report["receipts"]
                     report["stages"]["authority"]["work"] = {
                         "expected": required,
                         "attempted": required,
@@ -144,12 +149,13 @@ class LiveChecksTests(LiveChecksFixture):
                         "evaluated": 3,
                     }
                     publication["discovery"] = {"selected_urls": 2, "managed_urls": 1}
-                self.reply("audit", line(audit))
-                self.reply("verify-publication", line(publication))
+                self.reply("audit", line(audit, scope=scope))
+                self.reply("verify-publication", line(publication, scope=scope))
                 result = self.adapter(TRUSTED_AUTH)
                 self.assertEqual(result.returncode, 0, result.stderr.decode("ascii"))
                 self.assertEqual(
-                    result.stdout, forwarded(line(audit)) + forwarded(line(publication))
+                    result.stdout,
+                    forwarded(line(audit, scope=scope)) + forwarded(line(publication, scope=scope)),
                 )
 
     def test_adapter_matches_producer_commands_size_fields_and_exit_contract(self) -> None:
@@ -236,6 +242,7 @@ class LiveChecksTests(LiveChecksFixture):
         self.assertEqual(self.adapter().stdout, forwarded(good))
         self.output.unlink()
         wrong = json.loads(good)
+        del wrong["receipts"]
         wrong["stages"]["authority"]["work"] = {"expected": 2, "attempted": 2, "evaluated": 2}
         self.reply("audit", line(wrong))
         result = self.adapter()
@@ -318,7 +325,7 @@ class LiveChecksTests(LiveChecksFixture):
 
     def test_adapter_rejects_warning_exit_with_positive_bgp_and_unevaluated_rpki(self) -> None:
         report = make_report(outcome="warning")
-        document = json.loads(report.serialise())
+        document = json.loads(serialise_fixture(report))
         document["stages"]["rpki"] = {
             "state": "incomplete",
             "reason": "work-unknown",

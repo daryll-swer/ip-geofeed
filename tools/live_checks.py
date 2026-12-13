@@ -23,8 +23,17 @@ from ip_geofeed.domain.reports import (
     PUBLICATION_WINDOW,
     REPORT_EXIT,
     SHA,
+    Report,
     RunBinding,
+    StageReason,
     StageState,
+)
+from ip_geofeed.evidence.encoding import serialise_report
+from ip_geofeed.evidence.validation import (
+    DecodedReport,
+    ScopeProblem,
+    authority_scope_problem,
+    decode_report,
 )
 from ip_geofeed.geofeed.scope import matches_working_inputs, revision_obligations
 from ip_geofeed.github.client import ApiError, Operation, Receipt
@@ -36,21 +45,19 @@ from ip_geofeed.github.currency import (
     workflow_binding,
 )
 from ip_geofeed.github.ref_channel import (
+    BEFORE_SWEEP,
     CHECK,
     CURRENT,
+    DISCOVER,
     END_ENV,
     FD_ENV,
     FINAL,
+    POLL,
+    START_SWEEP,
     SUPERSEDED,
     UNAVAILABLE,
 )
-from ip_geofeed.github.reporting import (
-    DecodedReport,
-    ScopeProblem,
-    authority_scope_problem,
-    decode_report,
-    render_issue_lines,
-)
+from ip_geofeed.github.reporting import render_issue_lines
 from ip_geofeed.networking.deadlines import Clock, Deadline, FetchError
 from ip_geofeed.networking.transport import Transport, validate_github_token
 from ip_geofeed.runtime import ROOT
@@ -149,16 +156,23 @@ def _report(
     if session is not None:
         session.verify(status, report)
     if problem := authority_scope_problem(report, obligations):
-        raise _ScopeError(problem, report)
-    if run is not None:
-        # Decode above already proved this is an unbound compact JSON object.
-        # Attach only the trusted keys while preserving the producer's other bytes.
-        identity = {"id": run.id, "attempt": run.attempt}
-        stamp = json.dumps(identity, separators=(",", ":"))
-        line = f'{line[:-1]},"run":{stamp}}}'
-        if len(line) > MAX_REPORT_CHARS:
-            raise ValueError
-    return line
+        if status == 0:
+            raise _ScopeError(problem, report)
+        # Forward structurally valid negative evidence for independent
+        # qualification by the publisher; never forward a disputed success.
+        for finding in render_issue_lines(report, mode, problem=problem, obligations=obligations):
+            _stderr(finding)
+    return _stamp(line, run)
+
+
+def _stamp(line: str, run: RunBinding | None) -> str:
+    if run is None:
+        return line
+    stamp = json.dumps({"id": run.id, "attempt": run.attempt}, separators=(",", ":"))
+    bound = f'{line[:-1]},"run":{stamp}}}'
+    if len(bound) > MAX_REPORT_CHARS:
+        raise ValueError
+    return bound
 
 
 def _wall_utc() -> datetime:
@@ -183,6 +197,9 @@ class _ReferenceSession:
     final_accepted: bool = False
     terminal: bytes | None = None
     rejected: bool = False
+    discoveries: int = 0
+    sweep_polls: int = 0
+    waiting_to_start: bool = False
 
     def serve(self, channel: socket.socket) -> bool:
         """Serve one selected request; close the channel on EOF or terminal results."""
@@ -190,14 +207,15 @@ class _ReferenceSession:
             request = channel.recv(2)
             if not request:
                 return False
-            if (
-                request not in {CHECK, FINAL}
-                or self.final_accepted
-                or (request == FINAL and self.current_answers == 0)
-            ):
+            if not self._allows(request):
                 self.rejected = True
                 _stderr(_IDLE_RECEIPT.message("main-reference-ipc-invalid"))
                 return False
+            if request == START_SWEEP:
+                channel.sendall(CURRENT)
+                self.waiting_to_start = False
+                self.sweep_polls = 1
+                return True
             try:
                 answer = CURRENT if self.reader.current() else SUPERSEDED
             except ApiError as exc:
@@ -206,18 +224,41 @@ class _ReferenceSession:
                 )
                 _stderr(exc.receipt.message(code))
                 answer = UNAVAILABLE
+            if answer != CURRENT:
+                self.terminal = answer
             channel.sendall(answer)
         except OSError:
             self.rejected = True
             return False
         if answer != CURRENT:
-            self.terminal = answer
             return False
         if request == FINAL:
             self.final_accepted = True
         else:
             self.current_answers += 1
+            self._record(request)
         return True
+
+    def _allows(self, request: bytes) -> bool:
+        if self.final_accepted or self.terminal is not None:
+            return False
+        return (
+            request == CHECK
+            or (request == DISCOVER and self.discoveries < 2)
+            or (request in {BEFORE_SWEEP, FINAL} and self.discoveries > 0)
+            or (request == START_SWEEP and self.waiting_to_start)
+            or (request == POLL and not self.waiting_to_start and self.sweep_polls > 0)
+        )
+
+    def _record(self, request: bytes) -> None:
+        if request == DISCOVER:
+            self.discoveries += 1
+            self.sweep_polls = 0
+            self.waiting_to_start = False
+        elif request == BEFORE_SWEEP:
+            self.waiting_to_start = True
+        elif request == POLL:
+            self.sweep_polls += 1
 
     def verify(self, status: int, report: DecodedReport) -> None:
         """Corroborate conclusive child verdicts with this invocation's replies."""
@@ -230,14 +271,19 @@ class _ReferenceSession:
         stages = report.stages
         if status == 1 and stages["currency"].state != StageState.COMPLETE:
             return  # Invalid local input can fail before any guard.
+        if report.receipts is None or self.discoveries != report.receipts.generation:
+            raise ValueError
+        required = self.discoveries
         if status == 1 and stages["publication"].state == StageState.SKIPPED:
             final = False  # Authority failed after the initial guard, before any poll.
-            required = 1
         else:
             final = True
-            required = 1
             if stages["publication"].state == StageState.COMPLETE:
-                if report.discovery is None:
+                if (
+                    report.discovery is None
+                    or self.sweep_polls < report.discovery.managed_urls
+                    or (status == 0 and self.waiting_to_start)
+                ):
                     raise ValueError
                 required += report.discovery.managed_urls
         if (
@@ -333,6 +379,54 @@ def _capture(
                 child.wait(timeout=REAP_SECONDS)
 
 
+def _obsolete_report(revision: str, run: RunBinding) -> str:
+    """Retain the trusted parent ref decision without asserting child work."""
+    report = Report("publication", revision)
+    report.start("currency", ("head",))
+    report.attempt("currency", "head")
+    report.evaluate("currency", "head")
+    report.supersede()
+    report.skip("authority", StageReason.STALE_REVISION)
+    line, _ = serialise_report(report.snapshot())
+    return _stamp(line, run)
+
+
+def _capture_report(
+    command: list[str],
+    mode: Mode,
+    revision: str,
+    cancel: _Cancellation,
+    session: _ReferenceSession | None,
+    run: RunBinding,
+) -> tuple[str, int]:
+    obligations = revision_obligations(revision)
+    matched_before = obligations is not None and matches_working_inputs(obligations, ROOT)
+    cancel.check()
+    try:
+        raw, status, window = _capture(command, CHECK_SECONDS[mode], cancel, session)
+        cancel.check()
+        if session is not None and session.terminal == SUPERSEDED and status != 3:
+            return _obsolete_report(revision, run), 3
+        if status == 0 and not (
+            matched_before and obligations is not None and matches_working_inputs(obligations, ROOT)
+        ):
+            obligations = None
+        return _report(
+            raw,
+            mode,
+            revision,
+            status,
+            obligations=obligations,
+            audit_window=window,
+            session=session,
+            run=run,
+        ), status
+    except OSError, ValueError, RecursionError, subprocess.TimeoutExpired:
+        if session is not None and session.terminal == SUPERSEDED:
+            return _obsolete_report(revision, run), 3
+        raise
+
+
 def _check(
     mode: Mode,
     revision: str,
@@ -347,25 +441,7 @@ def _check(
         command.extend(("--repository", PUBLICATION_REPOSITORY))
     session = _ReferenceSession(reader) if reader is not None else None
     try:
-        obligations = revision_obligations(revision)
-        matched_before = obligations is not None and matches_working_inputs(obligations, ROOT)
-        cancel.check()
-        raw, status, window = _capture(command, CHECK_SECONDS[mode], cancel, session)
-        cancel.check()
-        if status != 0 or not (
-            matched_before and obligations is not None and matches_working_inputs(obligations, ROOT)
-        ):
-            obligations = None
-        report = _report(
-            raw,
-            mode,
-            revision,
-            status,
-            obligations=obligations,
-            audit_window=window,
-            session=session,
-            run=run,
-        )
+        report, status = _capture_report(command, mode, revision, cancel, session, run)
         cancel.check()
     except TimeoutError, subprocess.TimeoutExpired:
         cancel.check()
@@ -374,7 +450,9 @@ def _check(
     except _ScopeError as exc:
         cancel.check()
         print(f"ERROR: {mode} {exc.code}", file=sys.stderr)
-        for finding in render_issue_lines(exc.report, mode, obligations=obligations):
+        for finding in render_issue_lines(
+            exc.report, mode, obligations=revision_obligations(revision)
+        ):
             _stderr(finding)
         return 2
     except OSError, ValueError, RecursionError:

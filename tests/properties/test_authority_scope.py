@@ -1,4 +1,4 @@
-"""Independent input, adapter and publisher controls for v3 authority scope."""
+"""Independent input, adapter and publisher controls for authority scope."""
 
 import os
 import subprocess
@@ -10,6 +10,7 @@ from ip_geofeed.domain.observations import EvaluationWindow
 from ip_geofeed.geofeed.scope import revision_obligations
 from ip_geofeed.github import issues
 from ip_geofeed.github.reporting import authority_scope_problem, decode_report
+from tests.reference.obligations import accepted_inputs
 from tests.support import wire
 from tests.support.scope import (
     _CLOSE,
@@ -182,11 +183,23 @@ class RevisionScopeTests(RevisionScopeFixture):
                     selected=selected,
                     managed=managed,
                 )
-                decoded = decode_report(wire.encode(raw), "audit", wire.REVISION)
-                self.assertEqual(
-                    authority_scope_problem(decoded, obligations),
-                    None if allowed else "authority-scope-mismatch",
-                )
+                encoded = wire.encode(raw, scope=accepted_inputs(feed, policy))
+                if allowed:
+                    self.assertIsNone(
+                        authority_scope_problem(
+                            decode_report(encoded, "audit", wire.REVISION), obligations
+                        )
+                    )
+                else:
+                    with self.assertRaises(ValueError):
+                        live_checks._report(
+                            wire.child_output(encoded),
+                            "audit",
+                            wire.REVISION,
+                            0,
+                            obligations=obligations,
+                            audit_window=wire.ATTEMPT,
+                        )
 
     def test_cells_bound_each_class_without_combining_nested_queries(self) -> None:
         delegated_block = b'{"version":1,"delegations":["8.8.9.0/30"],"https_ports":[]}'
@@ -209,7 +222,9 @@ class RevisionScopeTests(RevisionScopeFixture):
                     selected=selected,
                     managed=managed,
                 )
-                report = decode_report(wire.encode(raw), "audit", wire.REVISION)
+                report = decode_report(
+                    wire.encode(raw, scope=accepted_inputs(feed, policy)), "audit", wire.REVISION
+                )
                 self.assertEqual(
                     authority_scope_problem(report, inputs),
                     None if allowed else "authority-scope-mismatch",
@@ -237,7 +252,9 @@ class RevisionScopeTests(RevisionScopeFixture):
                     for prefix in prefixes
                 ]
                 doc = raw | {"outcome": "warning", "findings": findings}
-                decoded = decode_report(wire.encode(doc), "audit", wire.REVISION)
+                decoded = decode_report(
+                    wire.encode(doc, scope=accepted_inputs(feed, mixed)), "audit", wire.REVISION
+                )
                 self.assertEqual(
                     authority_scope_problem(decoded, obligations),
                     None if allowed else "authority-scope-mismatch",
@@ -259,7 +276,14 @@ class RevisionScopeTests(RevisionScopeFixture):
             ],
         }
         self.assertIsNone(
-            authority_scope_problem(decode_report(wire.encode(doc), "audit", wire.REVISION), opaque)
+            authority_scope_problem(
+                decode_report(
+                    wire.encode(doc, scope=accepted_inputs(opaque.feed_bytes, opaque.policy_bytes)),
+                    "audit",
+                    wire.REVISION,
+                ),
+                opaque,
+            )
         )
 
     def test_collision_and_authority_conflicts_cannot_be_relabelled_as_warnings(self) -> None:
@@ -296,7 +320,7 @@ class RevisionScopeTests(RevisionScopeFixture):
                 }
             ],
         }
-        decoded = decode_report(wire.encode(failure), "audit", wire.REVISION)
+        decoded = decode_report(wire.unprojectable(failure), "audit", wire.REVISION)
         self.assertIsNone(authority_scope_problem(decoded, None))
 
     def test_publisher_reads_exact_event_blobs_with_isolated_git_and_no_fallback(self) -> None:

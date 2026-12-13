@@ -14,7 +14,7 @@ case ${1-} in
         cd "$root"
         python=python3
         ;;
-    reconcile-issue|check-runtime|ci-live)
+    reconcile-issue|check-runtime|ci-live|inspect-evidence)
         if [ "${CI-}" = true ] || [ "${GITHUB_ACTIONS-}" = true ]; then
             python=python3
         fi

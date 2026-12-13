@@ -30,6 +30,7 @@ from tests.support.fixtures import (
     complete_work,
     issue_lines,
     report_fixture,
+    serialise_fixture,
 )
 
 REVISION = "a" * 40
@@ -63,7 +64,7 @@ class ReportTests(unittest.TestCase):
         complete_work(report, "rpki", "route-one", "route-two")
         self.assertNotIn(missing, report.findings)
         self.assertEqual(report.stages["rpki"].state, "complete")
-        self.assertEqual(validate_report(report.serialise(), "audit", REVISION), "pass")
+        self.assertEqual(validate_report(serialise_fixture(report), "audit", REVISION), "pass")
 
     def test_missing_required_rpki_round_trips_with_other_findings_and_truncation(self) -> None:
         for severity in ("warning", "failure", "incomplete"):
@@ -81,7 +82,7 @@ class ReportTests(unittest.TestCase):
                             report.add("feeds", "warning", f"feed-warning-{index}")
                     elif limit == "size":
                         report.observations["oversized"] = "x" * MAX_REPORT_CHARS
-                    raw = report.serialise()
+                    raw = serialise_fixture(report)
                     self.assertEqual(report.stages["rpki"].state, "incomplete")
                     self.assertEqual(REPORT_EXIT[report.outcome], 2)
                     self.assertEqual(validate_report(raw, "audit", REVISION), "incomplete")
@@ -103,7 +104,7 @@ class ReportTests(unittest.TestCase):
             stage = other_stages[index % len(other_stages)]
             report.add(stage, "incomplete", f"unavailable-{index}")
 
-        raw = report.serialise()
+        raw = serialise_fixture(report)
         self.assertEqual(len(report.findings), MAX_FINDINGS)
         self.assertIn(
             {"stage": "rpki", "severity": "incomplete", "code": "rpki-evidence-missing"},
@@ -122,15 +123,17 @@ class ReportTests(unittest.TestCase):
                 report = complete_report()
                 for index in range(count):
                     report.add("publication", "failure", f"finding-{index}", PREFIX)
-                raw = report.serialise()
+                raw = serialise_fixture(report)
                 rows = json.loads(raw)["findings"]
                 self.assertEqual(len(rows), min(count, MAX_FINDINGS))
                 self.assertEqual(len({row["code"] for row in rows}), len(rows))
                 self.assertLessEqual(len(raw), MAX_REPORT_CHARS)
-                self.assertEqual(raw, report.serialise())
+                self.assertEqual(raw, serialise_fixture(report))
                 self.assertNotIn("\n", raw)
                 self.assertTrue(raw.isascii())
-                self.assertEqual(json.loads(raw), report.document())
+                document = json.loads(raw)
+                self.assertIsInstance(document.pop("receipts"), dict)
+                self.assertEqual(document, report.document())
                 complete, lines = issue_lines(raw, "publication", REVISION)
                 self.assertEqual(complete, count == 0)
                 self.assertFalse(any("invalid report" in line for line in lines))
@@ -165,13 +168,13 @@ class ReportTests(unittest.TestCase):
             report.findings[-1],
             {"stage": "publication", "severity": "failure", "code": "safe-failure"},
         )
-        baseline = report.serialise()
+        baseline = serialise_fixture(report)
         snapshot = report.snapshot()
         snapshot.document()["findings"] = []
         report.findings[-1]["code"] = "caller-change"
         report.stages.clear()
-        self.assertEqual(snapshot.serialise(), baseline)
-        self.assertEqual(report.serialise(), baseline)
+        self.assertEqual(serialise_fixture(snapshot), baseline)
+        self.assertEqual(serialise_fixture(report), baseline)
         _, lines = issue_lines(baseline, "publication", REVISION)
         self.assertTrue(any("safe-failure" in line for line in lines))
 
@@ -203,7 +206,7 @@ class ReportTests(unittest.TestCase):
                 },
                 report.findings,
             )
-        complete, lines = issue_lines(report.serialise(), "audit", REVISION)
+        complete, lines = issue_lines(serialise_fixture(report), "audit", REVISION)
         self.assertFalse(complete)
         self.assertTrue(all(any(f"proved-{stage}" in line for line in lines) for stage in stages))
 
@@ -238,16 +241,23 @@ class ReportTests(unittest.TestCase):
             report.add("authority", "failure", f"failure-{index}")
         report.supersede()
         self.assertEqual(report.outcome, "superseded")
-        self.assertEqual(issue_lines(report.serialise(), "publication", REVISION), (False, []))
+        self.assertEqual(
+            issue_lines(serialise_fixture(report), "publication", REVISION), (False, [])
+        )
 
     def test_serialised_cap_is_measured_after_ascii_escaping(self) -> None:
         report = complete_report()
         report.observations = {"sample": ""}
-        padding = MAX_REPORT_CHARS - len(report.serialise())
+        padding = MAX_REPORT_CHARS - len(
+            json.dumps(report.document(), ensure_ascii=True, separators=(",", ":"))
+        )
         report.observations["sample"] = "x" * padding
-        self.assertEqual(len(report.serialise()), MAX_REPORT_CHARS)
+        self.assertEqual(
+            len(json.dumps(report.document(), ensure_ascii=True, separators=(",", ":"))),
+            MAX_REPORT_CHARS,
+        )
         report.observations["sample"] = "x" * (padding - 1) + "\u2603"
-        raw = report.serialise()
+        raw = serialise_fixture(report)
         self.assertLess(len(raw), MAX_REPORT_CHARS)
         self.assertEqual(report.outcome, "incomplete")
         self.assertEqual(json.loads(raw)["observations"], {})
@@ -265,7 +275,7 @@ class ReportTests(unittest.TestCase):
                 report = complete_report(mode)
                 report.add("authority", "warning", "keep-authority", PREFIX)
                 report.observations["sample"] = "x" * (MAX_REPORT_CHARS * 10)
-                raw = report.serialise()
+                raw = serialise_fixture(report)
                 self.assertLessEqual(len(raw), MAX_REPORT_CHARS)
                 self.assertNotIn("xxxxx", raw)
                 self.assertEqual(report.stages[stage].state, "complete")
@@ -312,7 +322,7 @@ class PublicationReportTests(unittest.TestCase):
         self.assertEqual(report.stages["publication"].state, "complete")
         self.assertEqual(report.stages["publication"].work, Work(1, 1, 1))
         self.assertEqual(len(report.findings), MAX_FINDINGS)
-        complete, lines = issue_lines(report.serialise(), "publication", REVISION)
+        complete, lines = issue_lines(serialise_fixture(report), "publication", REVISION)
         self.assertFalse(complete)
         self.assertTrue(any("new-reference" in line for line in lines))
         self.assertFalse(any("old-reference" in line or "invalid report" in line for line in lines))
@@ -349,7 +359,7 @@ class PublicationReportTests(unittest.TestCase):
         )
         self.assertGreaterEqual(timer.tick, PUBLICATION_WINDOW - 600)
         self.assertEqual(
-            issue_lines(report.serialise(), "publication", REVISION),
+            issue_lines(serialise_fixture(report), "publication", REVISION),
             (
                 False,
                 [
@@ -429,7 +439,9 @@ class PublicationReportTests(unittest.TestCase):
             )
         self.assertEqual(timer.tick, PUBLICATION_WINDOW - CURRENCY_CHECK_SECONDS)
         final.assert_called_once_with(timer.deadline)
-        self.assertEqual(validate_report(report.serialise(), "publication", REVISION), "failure")
+        self.assertEqual(
+            validate_report(serialise_fixture(report), "publication", REVISION), "failure"
+        )
         self.assertEqual(report.stages["publication"].work, Work(1, 1, 1))
         self.assertEqual(
             {(row["code"], row["severity"]) for row in report.findings},

@@ -1,4 +1,4 @@
-"""Independent v3 wire and recovery oracles; do not use the report producer."""
+"""Independent v4 wire and recovery oracles; retain the previous test IDs."""
 
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -111,9 +111,9 @@ class EvidenceV3Tests(unittest.TestCase):
     def test_only_integer_v3_accepted_in_both_modes(self) -> None:
         for mode in ("audit", "publication"):
             good = wire_document(mode, observations=OBSERVED if mode == "audit" else {})
-            with self.subTest(mode=mode, version=3):
+            with self.subTest(mode=mode, version=4):
                 self.accepted(mode, good, window=ATTEMPT if mode == "audit" else None)
-            for version in (2, 3.0, "3", True, None, 4):
+            for version in (2, 3, 4.0, "4", True, None, 5):
                 with self.subTest(mode=mode, version=version):
                     self.rejected(mode, encode(good | {"version": version}))
             with self.subTest(mode=mode, version="legacy report"):
@@ -217,7 +217,7 @@ class EvidenceV3Tests(unittest.TestCase):
                 self.rejected("audit", encode(wire_document("audit", observations=observation)))
         raw = encode(wire_document("audit", observations=OBSERVED))
         for before, after in (
-            ('"version":3', '"version":3,"version":3'),
+            ('"version":4', '"version":4,"version":4'),
             ('"snapshot_rows":20', '"snapshot_rows":20,"snapshot_rows":20'),
             ('"snapshot_rows":20', '"snapshot_rows":0,"snapshot_rows":20'),
         ):

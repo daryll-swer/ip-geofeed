@@ -4,7 +4,8 @@ Date: 2026-12-13
 
 Status: Accepted. Clarifies [publication](0002-independent-validation-and-publication.md),
 [revision currency](0011-publication-currency.md) and [issue reconciliation](0003-issue-reconciliation.md).
-Retains the [v3 contract](../evidence-contract.md).
+Originally retained v3. [ADR 0021](0021-execution-receipts.md) replaces
+the wire format, not the byte comparison or currency rules.
 
 ## Context
 

@@ -6,6 +6,7 @@ from typing import Final
 
 from ip_geofeed.authority.discovery import Discovery
 from ip_geofeed.domain.common import InputError
+from ip_geofeed.domain.execution import Disposition
 from ip_geofeed.domain.reports import (
     CURRENCY_CHECK_SECONDS,
     Report,
@@ -14,6 +15,7 @@ from ip_geofeed.domain.reports import (
     StageState,
 )
 from ip_geofeed.geofeed.parser import parse_feed
+from ip_geofeed.github.ref_channel import MainRefChecks
 from ip_geofeed.networking.deadlines import Deadline, FetchError
 from ip_geofeed.networking.transport import Transport
 from ip_geofeed.publication.cache import BACKOFF_CAP, cache_delay
@@ -45,15 +47,16 @@ class _Poll:
     report: Report
     final_currency: _Current | None = None
     results: dict[str, _PollResult] = field(default_factory=dict)
+    checkpoints: MainRefChecks | None = None
 
-    def guard(self, *, final: bool = False) -> bool:
+    def guard(self, *, final: bool = False, check: _Current | None = None) -> bool:
         # Every guard replaces the prior currency proof, including a failed final check.
         self.report.reset("currency")
         self.report.start("currency", ("head",))
         try:
             self.deadline.remaining()
             self.report.attempt("currency", "head")
-            check = (self.final_currency or self.current) if final else self.current
+            check = (self.final_currency or self.current) if final else check or self.current
             try:
                 current = check(self.deadline)
             except OSError:
@@ -72,7 +75,7 @@ class _Poll:
         self.report.finish("currency")
         return True
 
-    def discover(self) -> set[str]:
+    def discover(self) -> set[str] | None:
         self.report.reset("authority")
         self.results.clear()
         try:
@@ -81,6 +84,9 @@ class _Poll:
         except FetchError as exc:
             self.report.add("authority", "incomplete", exc.code)
             selected = Discovery(())
+        if not self.report.matches_selection(choice.witness() for choice in selected.selected):
+            self.report.add("publication", "incomplete", "authority-selection-mismatch")
+            return None
         return selected.managed
 
     def fetch(self, url: str, budget: Deadline) -> _PollResult:
@@ -123,14 +129,35 @@ class _Poll:
         for url in sorted(urls):
             if budget.clock.now() >= min(budget.end, latest_guard):
                 break
-            if not self.guard():
+            check = None
+            if self.checkpoints is not None:
+                check = self.checkpoints.poll if sweep else self.checkpoints.before_sweep
+            if not self.guard(check=check):
                 return False
             if budget.clock.now() >= budget.end:
                 break
+            if not sweep:
+                self.report.reset(_STAGE)
+                self.report.start(_STAGE, urls)
+                self.results = sweep
+                if not self._start_sweep(budget):
+                    return False
             self.report.attempt(_STAGE, url)
             self.results = sweep
             sweep[url] = self.fetch(url, budget)
         return True
+
+    def _start_sweep(self, budget: Deadline) -> bool:
+        if self.checkpoints is None:
+            return True
+        try:
+            if self.checkpoints.start_sweep(budget):
+                return True
+        except FetchError as exc:
+            self.report.add(_STAGE, "incomplete", exc.code)
+        else:
+            self.report.add(_STAGE, "incomplete", "main-reference-ipc-unavailable")
+        return False
 
     def matched(self, urls: set[str]) -> bool:
         if not all(url in self.results and self.results[url].outcome == "pass" for url in urls):
@@ -176,7 +203,11 @@ class _Poll:
                 self.report.add(_STAGE, "incomplete", "publication-final-check-unavailable")
                 continue
             if verdict.outcome != "incomplete" or verdict.byte_mismatch:
-                self.report.evaluate(_STAGE, url)
+                self.report.evaluate(
+                    _STAGE,
+                    url,
+                    Disposition.COMPLETE if verdict.outcome == "pass" else Disposition.FAILURE,
+                )
             if verdict.outcome != "pass":
                 # Once complete bytes prove divergence, the optional parse cannot
                 # invalidate that evidence. Missing bodies still remain incomplete.
@@ -204,9 +235,11 @@ class _Poll:
 
     def select(self) -> set[str] | None:
         # A regular currency check still uses the true deadline and IPC budget.
-        if not self.guard():
+        if not self.guard(check=self.checkpoints.discover if self.checkpoints else None):
             return None
         urls = self.discover()
+        if urls is None:
+            return None
         return urls if self.plan(urls) else None
 
 
@@ -219,9 +252,19 @@ def verify_publication(
     report: Report,
     *,
     final_currency: _Current | None = None,
+    checkpoints: MainRefChecks | None = None,
 ) -> None:
     """Poll managed publications and refresh discovery before final mismatch findings."""
-    poll = _Poll(expected, discovery, current, transport, deadline, report, final_currency)
+    poll = _Poll(
+        expected,
+        discovery,
+        current,
+        transport,
+        deadline,
+        report,
+        final_currency,
+        checkpoints=checkpoints,
+    )
     refresh_reserve = min(_DISCOVERY_REFRESH_RESERVE, (deadline.end - deadline.clock.now()) / 4)
     refresh_time = deadline.end - refresh_reserve
     # Leave room for one ordinary guard, the last downloads, and final confirmation.

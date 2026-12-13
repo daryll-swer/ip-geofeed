@@ -1,4 +1,4 @@
-"""Handwritten v3 wire fixtures; no calls to report producers or the adapter."""
+"""Handwritten wire fixtures; no calls to report producers or the adapter."""
 
 import json
 from datetime import UTC, datetime, timedelta
@@ -8,6 +8,8 @@ from ip_geofeed.domain.networks import network
 from ip_geofeed.domain.obligations import InputObligations
 from ip_geofeed.domain.observations import EvaluationWindow
 from ip_geofeed.domain.reports import RunBinding
+from tests.reference.obligations import Scope, accepted_inputs
+from tests.support.packed import fields, packed
 
 type Mode = Literal["audit", "publication"]
 type Outcome = Literal["pass", "warning", "incomplete"]
@@ -58,6 +60,8 @@ MANAGED_OBLIGATIONS = InputObligations.derive(
     b"8.8.8.0/24,,,,\r\n",
     b'{"version":1,"delegations":[],"https_ports":[]}',
 )
+_SCOPE = accepted_inputs(SCOPE_FEED, POLICY)
+_MANAGED = accepted_inputs(MANAGED_OBLIGATIONS.feed_bytes, MANAGED_OBLIGATIONS.policy_bytes)
 
 
 def execution(
@@ -103,7 +107,7 @@ def document(
                 {"stage": "bgp", "severity": "warning", "code": "no-observed-origin-routes"}
             )
     return {
-        "version": 3,
+        "version": 4,
         "mode": mode,
         "revision": REVISION,
         "outcome": outcome,
@@ -114,13 +118,45 @@ def document(
     }
 
 
-def encode(document: Object) -> str:
+def encode(
+    document: Object, *, scope: Scope | None = None, omit: frozenset[tuple[str, int]] = frozenset()
+) -> str:
+    if document.get("version") == 4 and "receipts" not in document:
+        if scope is None:
+            stages = fields(document.get("stages"))
+            count = fields(fields(stages.get("authority")).get("work")).get("expected")
+            totals = fields(document.get("discovery"))
+            all_managed = totals.get("selected_urls") == totals.get("managed_urls")
+            scope = _SCOPE if count == 9 else _MANAGED if count == 1 and all_managed else None
+        document = document | {"receipts": packed(document, scope, omit=omit)}
     return json.dumps(document, separators=(",", ":"))
 
 
-def forwarded(document: Object, stamp: object = RUN_STAMP) -> str:
+def forwarded(document: Object, stamp: object = RUN_STAMP, *, scope: Scope | None = None) -> str:
     # Do not use the adapter to construct evidence for the receiver oracle.
-    return encode(document | {"run": stamp})
+    raw = encode(document, scope=scope)
+    return raw[:-1] + ',"run":' + json.dumps(stamp, separators=(",", ":")) + "}"
+
+
+def unprojectable(document: Object) -> str:
+    """Model a bounded negative report without a usable receipt projection."""
+    findings = document.get("findings")
+    rows = findings if isinstance(findings, list) else []
+    return encode(
+        document
+        | {
+            "outcome": "incomplete",
+            "receipts": None,
+            "findings": [
+                *rows,
+                {
+                    "stage": "authority",
+                    "severity": "incomplete",
+                    "code": "receipt-evidence-unavailable",
+                },
+            ],
+        }
+    )
 
 
 def child_output(raw: str) -> bytes:

@@ -67,7 +67,7 @@ class DocumentationTests(unittest.TestCase):
         for name in sorted(ROOT_DOCS):
             with self.subTest(document=name):
                 self.assertTrue((ROOT / name).is_file())
-        for number in range(1, 21):
+        for number in range(1, 22):
             with self.subTest(adr=number):
                 self.assertEqual(len(read_adrs(number)), 1, "expected exactly one numbered ADR")
 
@@ -192,7 +192,7 @@ class DocumentationTests(unittest.TestCase):
         from ip_geofeed.domain.reports import REPORT_VERSION
 
         contract = text(ROOT / "docs" / "evidence-contract.md")
-        self.assertEqual(REPORT_VERSION, 3)
+        self.assertEqual(REPORT_VERSION, 4)
         self.assertIn(f"**version {REPORT_VERSION}**", text(ROOT / "README.md"))
         for field in OBSERVATION_FIELDS:
             self.assertIn(f"`{field}`", contract)

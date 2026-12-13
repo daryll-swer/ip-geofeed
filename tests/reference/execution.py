@@ -1,4 +1,4 @@
-"""Identity, prerequisite and outcome rules independent of the v3 counter schema."""
+"""Identity, prerequisite and outcome rules independent of the wire schema."""
 
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass

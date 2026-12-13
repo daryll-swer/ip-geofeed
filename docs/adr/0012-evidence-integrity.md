@@ -6,7 +6,8 @@ Status: Accepted. Supersedes the wire version and observation format of
 [ADR 0009](0009-execution-evidence.md) and [ADR 0008](0008-live-reports.md).
 Retains the stage decision table and [revision isolation](0011-publication-currency.md).
 [ADR 0015](0015-authority-scope.md) supersedes aggregate-only authority
-validation for recovery. The v3 fields and timing rules remain in force.
+validation for recovery. [ADR 0021](0021-execution-receipts.md) replaces
+the v3 envelope with v4; observation timing and run binding still apply.
 
 ## Context
 

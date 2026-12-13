@@ -19,7 +19,13 @@ from ip_geofeed.networking.http import Reader, headers, read_body
 from ip_geofeed.networking.transport import GITHUB_TOKEN_LIMIT, GitHubWireError, Response, Transport
 from ip_geofeed.operations.audit import audit_feeds
 from ip_geofeed.publication.verification import verify_publication
-from tests.support.fixtures import Timer, complete_discovery, complete_work, report_fixture
+from tests.support.fixtures import (
+    Timer,
+    complete_discovery,
+    complete_work,
+    report_fixture,
+    serialise_fixture,
+)
 from tests.support.http import A_FEED, B_FEED, FEED, Wire, feed_wire, http_wire, redirect_wire
 
 REVISION = "a" * 40
@@ -364,8 +370,8 @@ class TransportTests(unittest.TestCase):
         )
         self.assertTrue(second.sendall.call_args.args[0].startswith(b"GET /moved HTTP/1.1\r\n"))
         self.assertEqual(report.execution("feeds").work, Work(2, 2, 1))
-        raw = report.serialise()
-        self.assertEqual(json.loads(raw)["version"], 3)
+        raw = serialise_fixture(report)
+        self.assertEqual(json.loads(raw)["version"], 4)
         self.assertEqual(validate_report(raw, "audit", REVISION), "incomplete")
         self.assertEqual(REPORT_EXIT[report.outcome], 2)
         self.assertEqual(report.findings[0]["code"], "unsafe-https-url")
@@ -399,8 +405,8 @@ class TransportTests(unittest.TestCase):
             ["first.example", "second.example"],
         )
         self.assertEqual(report.execution("publication").work, Work(2, 2, 1))
-        raw = report.serialise()
-        self.assertEqual(json.loads(raw)["version"], 3)
+        raw = serialise_fixture(report)
+        self.assertEqual(json.loads(raw)["version"], 4)
         self.assertEqual(validate_report(raw, "publication", REVISION), "incomplete")
         self.assertEqual(REPORT_EXIT[report.outcome], 2)
         self.assertEqual(
@@ -458,7 +464,7 @@ class TransportTests(unittest.TestCase):
                     requested, ["first.example", "second.example"] * (len(requested) // 2)
                 )
                 self.assertEqual(report.execution(stage).work, Work(2, 2, 1))
-                raw = report.serialise()
+                raw = serialise_fixture(report)
                 expected = {("unsafe-https-url", "incomplete")}
                 if failure is not None:
                     expected.add((failure, "failure"))

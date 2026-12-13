@@ -15,7 +15,7 @@ from ip_geofeed.geofeed.parser import Feed
 from ip_geofeed.networking.deadlines import FetchError
 from ip_geofeed.networking.transport import Response
 from ip_geofeed.operations.audit import audit
-from tests.support.fixtures import Timer, complete_work, issue_lines, response
+from tests.support.fixtures import Timer, complete_work, issue_lines, response, serialise_fixture
 
 ASN = 149794
 REVISION = "a" * 40
@@ -193,7 +193,7 @@ class RoutingCorroborationTests(unittest.TestCase):
                         ],
                         [("rpki-invalid-asn", str(route)), ("rpki-invalid-length", str(route))],
                     )
-                    complete, lines = issue_lines(report.serialise(), "audit", REVISION)
+                    complete, lines = issue_lines(serialise_fixture(report), "audit", REVISION)
                     self.assertFalse(complete)
                     self.assertTrue(any("rpki-invalid-asn" in line for line in lines))
                     self.assertTrue(any("rpki-invalid-length" in line for line in lines))

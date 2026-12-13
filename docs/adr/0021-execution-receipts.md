@@ -1,0 +1,92 @@
+# ADR 0021: Schema v4 execution receipts and recovery verification
+
+Date: 2026-12-13
+
+Status: Accepted. Replaces the wire version in [ADR 0012](0012-evidence-integrity.md)
+and the use of aggregate feasibility alone in [ADR 0018](0018-policy-obligations.md).
+Keep the Git-derived scope, observation windows and [stage prerequisites](0009-execution-evidence.md#decision-table).
+
+## Context
+
+Two reports can agree on an impossible result. With no independent
+delegations, two selected URLs cannot include just one managed URL.
+Even a feasible total does not say which prefix or partition was
+evaluated. Counting attempts is not evidence that the obligations and
+the completed work coincide.
+
+## Decision
+
+Use the [v4 contract](../evidence-contract.md). Keep plans, attempts,
+conclusive evaluations and explicit finalisation separate from diagnostic
+severity. Bind private work to its actual identities. Replace dependent
+evidence on rediscovery; never combine two generations to get a pass.
+
+Keep the execution record compact, not the trust decision. The adapter
+and publisher each read the accepted CSV and policy from Git. Rebuild
+the canonical union and policy boundaries before trusting the supplied
+dispositions, selected groups or counts. A managed aggregate can contain
+multiple independent delegations and intervening managed ranges. A
+single label on the aggregate cannot describe this.
+
+Do not include URL values or URL hashes in a public receipt. Number
+groups locally and retain their relationship to the policy partitions.
+For public origin prefixes compare separate commitments to the observed
+and actually evaluated identity sets. Use the existing trusted channel
+for revision checks, not a child-supplied assertion of run identity.
+
+## Size and failure behaviour
+
+Keep the [handoff limits](0008-live-reports.md). Separate Base64 fields
+have separate padding costs:
+
+| Component | Maximum raw bytes | Encoded characters |
+| --- | ---: | ---: |
+| 1,024 prefix dispositions | 1,024 | 1,368 |
+| 4,096 selection records | 16,384 | 21,848 |
+| 4,096 group states | 2,048 | 2,732 |
+| Total | 19,456 | 25,948 |
+
+Of 32,768 ASCII characters, 6,820 remain for the rest of the JSON,
+including field names and punctuation. Reserve up to 65 for the
+adapter's run binding. Fit mandatory evidence and decisive findings
+before optional diagnostics. The 100-finding limit is a ceiling, not
+a guarantee that 100 entries fit. If necessary report incomplete;
+never remove evidence to produce a pass.
+
+## Revision checkpoints
+
+Counting responses across the whole process could allow the first
+sweep to mask a missing guard in a later sweep. Keep the fixed-origin
+read and the [inherited socket](0011-publication-currency.md), but
+distinguish discovery, the first URL guard, actual sweep start, further
+URL guards, waiting and final confirmation. The start notification is
+an acknowledgement, not a second GitHub read. A guard that used up
+the budget before a new sweep started does not discard the previous
+sweep. Starting a replacement invalidates its predecessor.
+
+For a conclusive managed publication, the parent checks the discovery
+generation, confirmations in the last sweep and separate final reply.
+This cannot attest to the timing of a private HTTP operation between
+messages. If the trusted parent observes supersession and the child
+cannot report it, forward a stop-only superseded report. Do not
+fabricate child evaluations. Dropping this signal could allow issue
+mutation if the branch subsequently returned to the same commit.
+Cancellation and inability to deliver an output remain separate
+failure modes. Keep the publisher's own run and revision checks.
+
+## Consequences
+
+A parser can validate encoding and consistency, not the truth of
+registry data, actual network activity or the honesty of a compromised
+producer. Changing a private URL while preserving the same public
+group relationships may be indistinguishable. A pair of matching
+commitments is not a signature. The publisher stays site-free and
+does not perform a second external audit.
+
+Exercise the [independent model](0020-independent-verification.md)
+against actual handoffs, not only local round trips. Include malformed
+encodings, substitutions, omissions, competing findings, limits and
+valid controls. Treat v3, mixed versions and stale outputs as
+ineligible for recovery. Roll back both producers, receivers and
+tests together through a protected revert PR. Run a fresh workflow;
+never reuse a previous attempt's evidence.

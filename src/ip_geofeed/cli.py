@@ -15,8 +15,9 @@ COMMANDS = (
     "test",
     "check",
     "ci-live",
+    "inspect-evidence",
 )
-SITE_FREE = {"reconcile-issue", "check-runtime", "ci-live"}
+SITE_FREE = {"reconcile-issue", "check-runtime", "ci-live", "inspect-evidence"}
 USAGE = f"usage: geofeed {{{','.join(COMMANDS)}}} ..."
 
 
@@ -33,6 +34,10 @@ def _operational(command: str, argv: list[str]) -> int:
         from ip_geofeed.github.issues import main as issues_main
 
         return issues_main(argv)
+    if command == "inspect-evidence":
+        from ip_geofeed.operations.inspection import main as inspect_main
+
+        return inspect_main(argv)
     from ip_geofeed.operations.maintenance import main as maintenance_main
 
     return maintenance_main(argv)

@@ -15,6 +15,12 @@ from ip_geofeed.domain.common import object_fields
 from ip_geofeed.domain.obligations import InputObligations
 from ip_geofeed.domain.observations import EvaluationWindow
 from ip_geofeed.domain.reports import SHA, ReportMode, RunBinding
+from ip_geofeed.evidence.validation import (
+    DecodedReport,
+    EvidenceProblem,
+    authority_scope_problem,
+    decode_report,
+)
 from ip_geofeed.geofeed.scope import revision_obligations
 from ip_geofeed.github.client import (
     PUBLISHER_SECONDS,
@@ -32,13 +38,7 @@ from ip_geofeed.github.currency import (
     repository_name,
     workflow_binding,
 )
-from ip_geofeed.github.reporting import (
-    DecodedReport,
-    EvidenceProblem,
-    authority_scope_problem,
-    decode_report,
-    render_issue_lines,
-)
+from ip_geofeed.github.reporting import render_issue_lines
 from ip_geofeed.networking.deadlines import Clock, Deadline, FetchError
 from ip_geofeed.networking.transport import Transport, validate_github_token
 

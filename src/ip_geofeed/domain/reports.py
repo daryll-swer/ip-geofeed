@@ -4,17 +4,42 @@ import json
 import re
 from collections.abc import Collection, Hashable, Iterable, Mapping
 from dataclasses import dataclass, field
-from enum import StrEnum
 from typing import Literal
 
+from ip_geofeed.domain.execution import (
+    INCOMPLETE_REASONS,
+    Active,
+    Disposition,
+    IdentityEvidence,
+    Plan,
+    Progress,
+    Terminal,
+    describe,
+    freeze,
+    identities,
+    terminal,
+)
+from ip_geofeed.domain.execution import Execution as Execution
+from ip_geofeed.domain.execution import ReportStage as ReportStage
+from ip_geofeed.domain.execution import StageReason as StageReason
+from ip_geofeed.domain.execution import StageState as StageState
+from ip_geofeed.domain.execution import Work as Work
+from ip_geofeed.domain.findings import CODE as CODE
+from ip_geofeed.domain.findings import EMPTY_BGP as EMPTY_BGP
+from ip_geofeed.domain.findings import FINDING_LIMIT as FINDING_LIMIT
+from ip_geofeed.domain.findings import NO_MANAGED as NO_MANAGED
+from ip_geofeed.domain.findings import OWNED_UNDISCOVERABLE as OWNED_UNDISCOVERABLE
+from ip_geofeed.domain.findings import RPKI_EVIDENCE_MISSING as RPKI_EVIDENCE_MISSING
+from ip_geofeed.domain.findings import SEVERITY as SEVERITY
+from ip_geofeed.domain.findings import SIZE_LIMIT as SIZE_LIMIT
+from ip_geofeed.domain.findings import Finding as Finding
+from ip_geofeed.domain.findings import ReportOutcome as ReportOutcome
+from ip_geofeed.domain.findings import ReportSeverity as ReportSeverity
 from ip_geofeed.domain.networks import Network, public_ip
+from ip_geofeed.domain.obligations import AuthorityScope, CellWitness, PrefixWitness
 from ip_geofeed.domain.observations import OBSERVATION_FIELDS, ObservationEvidence
 
 type ReportMode = Literal["audit", "publication"]
-type ReportStage = Literal["input", "bgp", "rpki", "authority", "feeds", "currency", "publication"]
-type ReportSeverity = Literal["info", "warning", "failure", "incomplete", "superseded"]
-type ReportOutcome = Literal["pass", "warning", "failure", "incomplete", "superseded"]
-
 REPORT_EXIT: dict[ReportOutcome, int] = {
     "pass": 0,
     "warning": 0,
@@ -29,92 +54,12 @@ STAGES: dict[ReportMode, tuple[ReportStage, ...]] = {
     "audit": ("input", "bgp", "rpki", "authority", "feeds"),
     "publication": ("input", "currency", "authority", "publication"),
 }
-SEVERITY: dict[ReportOutcome | ReportSeverity, int] = {
-    "info": 0,
-    "pass": 0,
-    "warning": 1,
-    "failure": 2,
-    "incomplete": 3,
-    "superseded": 4,
-}
 MAX_FINDINGS = 100
 MAX_REPORT_CHARS = 32768
-REPORT_VERSION = 3
+REPORT_VERSION = 4
 MAX_CANDIDATES = 1024
 MAX_SELECTIONS = 4096
-RPKI_EVIDENCE_MISSING = "rpki-evidence-missing"
-FINDING_LIMIT = "finding-limit"
-SIZE_LIMIT = "report-size-limit"
-EMPTY_BGP = "no-observed-origin-routes"
-NO_MANAGED = "no-managed-publications"
-OWNED_UNDISCOVERABLE = "owned-reference-undiscoverable"
-CODE = re.compile(r"[a-z][a-z0-9-]{0,62}")
 SHA = re.compile(r"[0-9a-f]{40}")
-
-
-class StageState(StrEnum):
-    """Execution states independent of the findings' verdicts."""
-
-    COMPLETE = "complete"
-    INCOMPLETE = "incomplete"
-    SKIPPED = "skipped"
-    SUPERSEDED = "superseded"
-
-
-class StageReason(StrEnum):
-    """Closed set of reasons for non-complete execution."""
-
-    WORK_UNKNOWN = "work-unknown"
-    WORK_INCOMPLETE = "work-incomplete"
-    WORK_UNFINISHED = "work-unfinished"
-    WORK_ID_UNKNOWN = "work-id-unknown"
-    WORK_SCOPE_MISMATCH = "work-scope-mismatch"
-    INVALID_INPUT = "invalid-input"
-    UNREADABLE_INPUT = "unreadable-input"
-    NO_OBSERVED_ROUTES = "no-observed-routes"
-    BGP_UNAVAILABLE = "bgp-unavailable"
-    NO_SELECTED_URLS = "no-selected-urls"
-    AUTHORITY_BLOCKED = "authority-blocked"
-    NO_MANAGED_URLS = "no-managed-urls"
-    STALE_REVISION = "stale-revision"
-
-
-_INCOMPLETE_REASONS = {
-    StageReason.WORK_UNKNOWN,
-    StageReason.WORK_INCOMPLETE,
-    StageReason.WORK_UNFINISHED,
-    StageReason.WORK_ID_UNKNOWN,
-    StageReason.WORK_SCOPE_MISMATCH,
-}
-_EMPTY_SCOPES = {
-    StageReason.NO_OBSERVED_ROUTES,
-    StageReason.NO_SELECTED_URLS,
-    StageReason.NO_MANAGED_URLS,
-}
-
-
-@dataclass(frozen=True, slots=True)
-class Work:
-    """Counts of distinct logical work; None means the scope is unknown."""
-
-    expected: int | None
-    attempted: int
-    evaluated: int
-
-    def document(self) -> dict[str, int | None]:
-        return {"expected": self.expected, "attempted": self.attempted, "evaluated": self.evaluated}
-
-
-@dataclass(frozen=True, slots=True)
-class Execution:
-    """Immutable execution evidence for one stage."""
-
-    state: StageState
-    reason: StageReason | None
-    work: Work
-
-    def document(self) -> dict[str, object]:
-        return {"state": self.state, "reason": self.reason, "work": self.work.document()}
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,24 +85,9 @@ class RunBinding:
             type(self.id) is not int
             or type(self.attempt) is not int
             or min(self.id, self.attempt) < 1
+            or max(self.id, self.attempt) >= 10**20
         ):
             raise ValueError("invalid run binding")
-
-
-@dataclass(frozen=True, slots=True)
-class Finding:
-    """An immutable public finding with an optional canonical prefix."""
-
-    stage: ReportStage
-    severity: ReportSeverity
-    code: str
-    prefix: str | None = None
-
-    def document(self) -> dict[str, str]:
-        finding = {"stage": self.stage, "severity": self.severity, "code": self.code}
-        if self.prefix is not None:
-            finding["prefix"] = self.prefix
-        return finding
 
 
 def report_outcome(
@@ -176,6 +106,19 @@ def report_outcome(
 
 
 @dataclass(frozen=True, slots=True)
+class ReceiptSource:
+    """Frozen private input to the opaque wire projection."""
+
+    generation: int
+    scope: AuthorityScope | None
+    prefixes: tuple[PrefixWitness, ...]
+    authority: IdentityEvidence
+    downstream: IdentityEvidence
+    observed: frozenset[Network] | None
+    rpki: IdentityEvidence
+
+
+@dataclass(frozen=True, slots=True)
 class ReportSnapshot:
     """Detached immutable evidence for one stdout record and exit status."""
 
@@ -185,6 +128,7 @@ class ReportSnapshot:
     findings: tuple[Finding, ...]
     observations: tuple[tuple[str, int | str], ...]
     discovery: DiscoveryCounts | None
+    source: ReceiptSource = field(repr=False)
 
     @property
     def outcome(self) -> ReportOutcome:
@@ -203,65 +147,30 @@ class ReportSnapshot:
             "discovery": self.discovery.document() if self.discovery is not None else None,
         }
 
-    def serialise(self) -> str:
-        raw = json.dumps(self.document(), ensure_ascii=True, separators=(",", ":"))
-        if len(raw) > MAX_REPORT_CHARS:
-            raise ValueError("report size invariant violated")
-        return raw
-
-
-@dataclass(slots=True)
-class _Progress:
-    ids: set[Hashable] | None = None
-    attempted: set[Hashable] = field(default_factory=set)
-    evaluated: set[Hashable] = field(default_factory=set)
-    skipped: StageReason | None = None
-    stale: bool = False
-    unknown_id: bool = False
-    wrong_plan: bool = False
-    finished: bool = False
-
-    def execution(self, corroborated: int | None = None) -> Execution:
-        expected = len(self.ids) if self.ids is not None else corroborated
-        if self.skipped is not None:
-            expected = 0 if self.skipped in _EMPTY_SCOPES else None
-        work = Work(expected, len(self.attempted), len(self.evaluated))
-        if self.stale:
-            return Execution(StageState.SUPERSEDED, StageReason.STALE_REVISION, work)
-        if self.wrong_plan:
-            return Execution(StageState.INCOMPLETE, StageReason.WORK_SCOPE_MISMATCH, work)
-        if self.unknown_id:
-            return Execution(StageState.INCOMPLETE, StageReason.WORK_ID_UNKNOWN, work)
-        if self.skipped is not None:
-            return Execution(StageState.SKIPPED, self.skipped, work)
-        if expected is None:
-            return Execution(StageState.INCOMPLETE, StageReason.WORK_UNKNOWN, work)
-        if self.ids and self.ids == self.attempted == self.evaluated:
-            if self.finished:
-                return Execution(StageState.COMPLETE, None, work)
-            return Execution(StageState.INCOMPLETE, StageReason.WORK_UNFINISHED, work)
-        if expected == 0:
-            return Execution(StageState.INCOMPLETE, StageReason.WORK_SCOPE_MISMATCH, work)
-        return Execution(StageState.INCOMPLETE, StageReason.WORK_INCOMPLETE, work)
-
 
 def _eviction_index(findings: list[Finding]) -> int:
     # Keep decisive evidence per stage, even if incomplete findings fill the report.
     representatives: dict[tuple[ReportStage, ReportSeverity], int] = {}
+    prerequisites: dict[tuple[ReportStage, str], int] = {}
     for i, finding in enumerate(findings):
-        if finding.severity in {"failure", "superseded"}:
+        if finding.severity != "info":
             representatives.setdefault((finding.stage, finding.severity), i)
-    protected = set(representatives.values())
+        if finding.code in {
+            SIZE_LIMIT,
+            FINDING_LIMIT,
+            RPKI_EVIDENCE_MISSING,
+            EMPTY_BGP,
+            NO_MANAGED,
+            "receipt-evidence-unavailable",
+            "managed-and-delegated-reference-collision",
+        }:
+            prerequisites.setdefault((finding.stage, finding.code), i)
+    protected = set(representatives.values()) | set(prerequisites.values())
 
-    def eviction_key(index: int) -> tuple[bool, int, int]:
+    def eviction_key(index: int) -> tuple[int, int, int]:
         finding = findings[index]
-        return (
-            finding.code
-            in {SIZE_LIMIT, RPKI_EVIDENCE_MISSING, EMPTY_BGP, NO_MANAGED, OWNED_UNDISCOVERABLE}
-            or index in protected,
-            SEVERITY[finding.severity],
-            -index,
-        )
+        priority = 2 if index in protected else int(finding.code == OWNED_UNDISCOVERABLE)
+        return priority, SEVERITY[finding.severity], -index
 
     return min(range(len(findings)), key=eviction_key)
 
@@ -309,85 +218,166 @@ class Report:
     revision: str | None = None
     observations: dict[str, int | str] = field(default_factory=dict)
     _discovery: DiscoveryCounts | None = field(default=None, init=False)
-    _progress: dict[ReportStage, _Progress] = field(init=False)
+    _progress: dict[ReportStage, Progress] = field(init=False)
     _findings: dict[ReportStage, list[Finding]] = field(init=False)
     _lost: set[ReportStage] = field(default_factory=set, init=False)
+    _generation: int = field(default=0, init=False)
+    _scope: AuthorityScope | None = field(default=None, init=False)
+    _prefixes: dict[Network, PrefixWitness] = field(default_factory=dict, init=False)
+    _observed: frozenset[Network] | None = field(default=None, init=False)
 
     def __post_init__(self) -> None:
         if self.revision is not None and not SHA.fullmatch(self.revision):
             raise ValueError("invalid report revision")
-        self._progress = {stage: _Progress() for stage in STAGES[self.mode]}
+        self._progress = dict.fromkeys(STAGES[self.mode])
         self._findings = {stage: [] for stage in self._progress}
 
     def start(self, stage: ReportStage, ids: Iterable[Hashable]) -> None:
         """Declare the full logical work set before beginning any of it."""
-        progress = self._progress[stage]
-        if progress.ids is not None or progress.skipped is not None:
+        if self._progress[stage] is not None:
             raise ValueError("stage already planned")
-        progress.ids = set(ids)
+        self._progress[stage] = Plan(frozenset(ids))
 
-    def plan_authority(self, required: frozenset[Network], planned: Collection[Network]) -> bool:
+    def plan_authority(
+        self,
+        required: frozenset[Network],
+        planned: Collection[Network],
+        *,
+        scope: AuthorityScope | None = None,
+    ) -> bool:
         """Track the input obligation and refuse an unequal registry query plan."""
         self.start("authority", required)
-        matches = len(planned) == len(required) and required == set(planned)
-        self._progress["authority"].wrong_plan = not matches
-        return matches
+        self._generation += 1
+        if (
+            len(planned) == len(required)
+            and required == set(planned)
+            and (scope is None or required == set(scope.required_prefixes))
+        ):
+            self._scope = scope
+            return True
+        self._progress["authority"] = terminal(
+            self._progress["authority"], StageState.INCOMPLETE, StageReason.WORK_SCOPE_MISMATCH
+        )
+        return False
 
     def attempt(self, stage: ReportStage, work_id: Hashable) -> None:
         """Record one logical attempt; repeats do not increase the count."""
         progress = self._progress[stage]
-        if progress.ids is None or work_id not in progress.ids:
-            progress.unknown_id = True
-        else:
+        if isinstance(progress, Terminal):
+            if progress.state != StageState.INCOMPLETE:
+                raise ValueError("cannot attempt terminal work")
+            return
+        if isinstance(progress, Plan) and work_id in progress.ids:
+            self._progress[stage] = Active(progress, {work_id})
+        elif isinstance(progress, Active) and work_id in progress.plan.ids:
             progress.attempted.add(work_id)
-
-    def evaluate(self, stage: ReportStage, work_id: Hashable) -> None:
-        """Record a conclusive result, positive or negative, for attempted work."""
-        progress = self._progress[stage]
-        if work_id not in progress.attempted:
-            progress.unknown_id = True
         else:
-            progress.evaluated.add(work_id)
+            self._progress[stage] = terminal(
+                progress, StageState.INCOMPLETE, StageReason.WORK_ID_UNKNOWN
+            )
+
+    def evaluate(
+        self, stage: ReportStage, work_id: Hashable, result: Disposition = Disposition.COMPLETE
+    ) -> None:
+        """Record a conclusive result, positive or negative, for attempted work."""
+        if not result.evaluated:
+            raise ValueError("evaluation must be conclusive")
+        progress = self._progress[stage]
+        if isinstance(progress, Terminal):
+            if progress.state != StageState.INCOMPLETE:
+                raise ValueError("cannot evaluate terminal work")
+            return
+        if (
+            isinstance(progress, Active)
+            and work_id in progress.attempted
+            and progress.results.get(work_id, result) == result
+        ):
+            progress.results[work_id] = result
+        else:
+            self._progress[stage] = terminal(
+                progress, StageState.INCOMPLETE, StageReason.WORK_ID_UNKNOWN
+            )
 
     def finish(self, stage: ReportStage) -> None:
-        """Finish only after every planned item has been evaluated."""
+        """Freeze completed or interrupted work without counting retries as results."""
         progress = self._progress[stage]
-        if progress.execution().reason == StageReason.WORK_UNFINISHED:
-            progress.finished = True
+        if not isinstance(progress, Terminal):
+            view = describe(progress)
+            if view.reason == StageReason.WORK_UNFINISHED:
+                self._progress[stage] = terminal(progress, StageState.COMPLETE, None)
+            else:
+                self._progress[stage] = terminal(progress, view.state, view.reason)
 
     def skip(self, stage: ReportStage, reason: StageReason) -> None:
         """Record zero applicable work with an explicit, verifiable prerequisite."""
-        progress = self._progress[stage]
-        if (
-            reason in _INCOMPLETE_REASONS
-            or progress.ids is not None
-            or progress.unknown_id
-            or progress.skipped is not None
-        ):
+        if reason in INCOMPLETE_REASONS or self._progress[stage] is not None:
             raise ValueError("cannot skip planned work")
-        progress.skipped = reason
+        self._progress[stage] = terminal(None, StageState.SKIPPED, reason)
 
     def supersede(self) -> None:
         """Record a conclusive negative currency check for the accepted revision."""
         currency = self._progress["currency"]
-        if currency.execution().work != Work(1, 1, 1):
+        if describe(currency).work != Work(1, 1, 1):
             raise ValueError("currency was not evaluated")
-        currency.stale = True
+        self._progress["currency"] = terminal(
+            currency, StageState.SUPERSEDED, StageReason.STALE_REVISION
+        )
         self.add("currency", "superseded", "main-revision-superseded")
         publication = self._progress["publication"]
-        if publication.ids is None:
+        plan, _, _ = identities(publication)
+        if plan is None:
             self.skip("publication", StageReason.STALE_REVISION)
         else:
-            publication.stale = True
+            self._progress["publication"] = terminal(
+                publication, StageState.SUPERSEDED, StageReason.STALE_REVISION
+            )
 
     def reset(self, stage: ReportStage) -> None:
         """Discard stale work and findings; rediscovery invalidates downstream work."""
-        self._progress[stage] = _Progress()
+        self._progress[stage] = None
         self._findings[stage].clear()
         self._lost.discard(stage)
         if stage == "authority":
             self._discovery = None
+            self._scope = None
+            self._prefixes.clear()
             self.reset("feeds" if self.mode == "audit" else "publication")
+        elif stage == "bgp":
+            self._observed = None
+            self.observations.clear()
+            self.reset("rpki")
+
+    def record_prefix(self, witness: PrefixWitness, result: Disposition) -> None:
+        """Commit one actual query, only after its entire registration coverage."""
+        prefix = witness.prefix
+        progress = self._progress["authority"]
+        if (
+            not isinstance(progress, Active)
+            or prefix not in progress.attempted
+            or prefix in self._prefixes
+        ):
+            raise ValueError("authority receipt has no active query")
+        self.evaluate("authority", prefix, result)
+        self._prefixes[prefix] = witness
+
+    def matches_selection(self, cells: Iterable[tuple[Network, CellWitness]]) -> bool:
+        """Check actual fetch and delegated-cell identities against this discovery."""
+        if self._scope is None:
+            return not self._prefixes
+        expected = {
+            (prefix, cell)
+            for prefix, witness in self._prefixes.items()
+            for cell in witness.cells
+            if cell.reference is not None
+        }
+        selected = tuple(cells)
+        return len(selected) == len(expected) and set(selected) == expected
+
+    def record_origins(self, origins: Iterable[Network]) -> None:
+        """Bind the observed identity set before separately evaluating routes."""
+        if self.mode != "audit" or self._observed is not None:
+            raise ValueError("observed origins already recorded or unavailable in this mode")
+        self._observed = frozenset(origins)
 
     def record_discovery(self, selected_urls: int, managed_urls: int) -> None:
         """Publish distinct URL totals from fully evaluated authority prefixes."""
@@ -398,7 +388,7 @@ class Report:
             or not 0 <= managed_urls <= selected_urls <= MAX_SELECTIONS
         ):
             raise ValueError("invalid discovery totals")
-        authority = self._progress["authority"].execution()
+        authority = describe(self._progress["authority"])
         if authority.work.expected is not None and authority.work.expected > MAX_CANDIDATES:
             return
         if (
@@ -461,7 +451,7 @@ class Report:
         """Inspect execution before finalising or using a dependent result."""
         progress = self._progress[stage]
         corroborated = self._known_scope(stage)
-        execution = progress.execution(corroborated or None)
+        execution = describe(progress, corroborated or None)
         if (
             stage == "authority"
             and execution.work.expected is not None
@@ -493,12 +483,12 @@ class Report:
                 )
                 or (
                     stage in {"input", "bgp", "currency"}
-                    and progress.ids is not None
+                    and identities(progress)[0] is not None
                     and execution.work.expected != 1
                 )
                 or (
                     stage in {"rpki", "feeds", "publication"}
-                    and progress.ids is not None
+                    and identities(progress)[0] is not None
                     and corroborated is None
                 )
             )
@@ -601,6 +591,16 @@ class Report:
                 findings.append(Finding("rpki", "incomplete", RPKI_EVIDENCE_MISSING))
         lost = self._lost.copy()
         _trim(findings, lost)
+        downstream: ReportStage = "feeds" if self.mode == "audit" else "publication"
+        source = ReceiptSource(
+            self._generation,
+            self._scope,
+            tuple(self._prefixes.values()),
+            freeze(self._progress["authority"]),
+            freeze(self._progress[downstream]),
+            self._observed,
+            freeze(self._progress.get("rpki")),
+        )
 
         def build(observations: tuple[tuple[str, int | str], ...]) -> ReportSnapshot:
             markers = (
@@ -615,15 +615,15 @@ class Report:
                 (*findings, *markers),
                 observations,
                 self._discovery,
+                source,
             )
 
         if _observations_fit(self.observations):
             candidate = build(tuple(self.observations.items()))
-            try:
-                candidate.serialise()
-            except ValueError:
-                pass
-            else:
+            if (
+                len(json.dumps(candidate.document(), ensure_ascii=True, separators=(",", ":")))
+                <= MAX_REPORT_CHARS
+            ):
                 return candidate
         stage: ReportStage = "input"
         if self.execution(stage).state == StageState.COMPLETE and not self.has_failure(stage):
@@ -647,6 +647,3 @@ class Report:
 
     def document(self) -> dict[str, object]:
         return self.snapshot().document()
-
-    def serialise(self) -> str:
-        return self.snapshot().serialise()

@@ -7,9 +7,18 @@ from datetime import timedelta
 from unittest.mock import Mock, patch
 
 from ip_geofeed.domain.observations import EvaluationWindow, ObservationEvidence
-from ip_geofeed.github import issues, reporting
+from ip_geofeed.evidence import validation as reporting
+from ip_geofeed.github import issues
 from ip_geofeed.github.currency import MainRefReader
-from ip_geofeed.github.ref_channel import CHECK, CURRENT, FINAL
+from ip_geofeed.github.ref_channel import (
+    BEFORE_SWEEP,
+    CHECK,
+    CURRENT,
+    DISCOVER,
+    FINAL,
+    POLL,
+    START_SWEEP,
+)
 from ip_geofeed.networking.deadlines import FetchError
 from tests.support import wire
 from tools import live_checks
@@ -180,7 +189,7 @@ class GuardSensitivityTests(unittest.TestCase):
                     child.sendall(request)
                     self.assertTrue(session.serve(parent))
                     self.assertEqual(child.recv(1), CURRENT)
-            self.assertEqual(reader.current.call_count, len(requests))
+            self.assertEqual(reader.current.call_count, len(requests) - requests.count(START_SWEEP))
             return session
 
         def forward(session: live_checks._ReferenceSession) -> str:
@@ -195,14 +204,16 @@ class GuardSensitivityTests(unittest.TestCase):
             )
 
         # Initial and two managed URL polls are necessary; the fourth reply has a distinct role.
-        self._recover(publication=forward(session_for((CHECK, CHECK, CHECK, FINAL))))
-        retries = session_for((CHECK, CHECK, CHECK, CHECK))
+        self._recover(
+            publication=forward(session_for((DISCOVER, BEFORE_SWEEP, START_SWEEP, POLL, FINAL)))
+        )
+        retries = session_for((DISCOVER, BEFORE_SWEEP, START_SWEEP, POLL, CHECK))
         with self.assertRaises(ValueError):
             forward(retries)
         self._recover(publication="", invalid="publication")
         with patch.object(retries, "final_accepted", True):
             self._recover(publication=forward(retries))
 
-        short = session_for((CHECK, CHECK))
+        short = session_for((DISCOVER, BEFORE_SWEEP, START_SWEEP))
         with patch.object(short, "final_accepted", True), self.assertRaises(ValueError):
             forward(short)

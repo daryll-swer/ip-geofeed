@@ -8,8 +8,8 @@ from unittest.mock import Mock
 from ip_geofeed.domain.reports import Report, ReportMode, ReportStage, StageReason
 from ip_geofeed.github.issues import TrackingIssue
 from ip_geofeed.github.reporting import validate_report
-from tests.support.fixtures import issue_lines, reconcile_fixture, report_window
-from tests.support.wire import OBLIGATIONS
+from tests.support.fixtures import issue_lines, reconcile_fixture, report_window, serialise_fixture
+from tests.support.wire import OBLIGATIONS, encode
 from tools import live_checks
 
 REVISION = "c" * 40
@@ -51,7 +51,7 @@ def wire(
     mode: ReportMode,
     *,
     warning: bool = False,
-    version: int = 3,
+    version: int = 4,
     replace: tuple[ReportStage, object] | None = None,
 ) -> str:
     # Hand-written wire format, independent of Report, its enums and serialiser.
@@ -59,7 +59,7 @@ def wire(
     if replace:
         stages[replace[0]] = replace[1]
     note = {"stage": "input", "severity": "warning", "code": "input-warning"}
-    return json.dumps(
+    return encode(
         {
             "version": version,
             "mode": mode,
@@ -70,7 +70,6 @@ def wire(
             "discovery": {"selected_urls": 3, "managed_urls": 2},
             "findings": [note] if warning else [],
         },
-        separators=(",", ":"),
     )
 
 
@@ -126,10 +125,10 @@ class ProducerTests(unittest.TestCase):
                     self.assertEqual(failed.outcome, "failure")
                     if stage == "bgp":
                         with self.assertRaises(ValueError):
-                            validate_report(failed.serialise(), mode, REVISION)
+                            validate_report(serialise_fixture(failed), mode, REVISION)
                     else:
                         self.assertEqual(
-                            validate_report(failed.serialise(), mode, REVISION), "failure"
+                            validate_report(serialise_fixture(failed), mode, REVISION), "failure"
                         )
 
     def test_equal_counts_without_finalisation_are_incomplete(self) -> None:
@@ -141,7 +140,7 @@ class ProducerTests(unittest.TestCase):
                     self.assertEqual(evidence.work.evaluated, required[stage])
                     self.assertEqual(evidence.reason, "work-unfinished")
                     self.assertEqual(report.outcome, "incomplete")
-                    raw = report.serialise()
+                    raw = serialise_fixture(report)
                     self.assertEqual(validate_report(raw, mode, REVISION), "incomplete")
                     self.assertEqual(
                         live_checks._report(
@@ -174,10 +173,14 @@ class ProducerTests(unittest.TestCase):
                 self.assertEqual(report.outcome, "incomplete")
                 report.add(source, "warning", code)
                 self.assertEqual(report.outcome, "warning")
-                self.assertEqual(validate_report(report.serialise(), mode, REVISION), "warning")
+                self.assertEqual(
+                    validate_report(serialise_fixture(report), mode, REVISION), "warning"
+                )
                 for index in range(105):
                     report.add("input", "warning", f"warning-{index}")
-                self.assertEqual(validate_report(report.serialise(), mode, REVISION), "incomplete")
+                self.assertEqual(
+                    validate_report(serialise_fixture(report), mode, REVISION), "incomplete"
+                )
 
     def test_each_interruption_survives_other_findings(self) -> None:
         for mode, required in REQUIRED.items():
@@ -191,7 +194,7 @@ class ProducerTests(unittest.TestCase):
                         self.assertEqual(report.outcome, "incomplete")
                         report.add("authority", "failure", "lease-does-not-cover-row")
                         self.assertEqual(report.outcome, "incomplete")
-                        self.assertIn("lease-does-not-cover-row", report.serialise())
+                        self.assertIn("lease-does-not-cover-row", serialise_fixture(report))
 
     def test_shrinking_scope_and_repeating_work_cannot_hide_an_omission(self) -> None:
         cases: tuple[tuple[ReportMode, ReportStage], ...] = (
@@ -203,7 +206,9 @@ class ProducerTests(unittest.TestCase):
             with self.subTest(mode=mode, stage=stage):
                 reduced = produce(mode, stage, 1, shrink=True)
                 self.assertEqual(reduced.outcome, "incomplete")
-                self.assertEqual(validate_report(reduced.serialise(), mode, REVISION), "incomplete")
+                self.assertEqual(
+                    validate_report(serialise_fixture(reduced), mode, REVISION), "incomplete"
+                )
                 report = produce(mode, stage, 1)
                 before = report.execution(stage)
                 for _ in range(10):
@@ -217,13 +222,14 @@ class ProducerTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 report = produce(mode)
                 snapshot = report.snapshot()
-                original = snapshot.serialise()
-                report.attempt("authority", "not-in-plan")
-                self.assertEqual(report.outcome, "incomplete")
+                original = serialise_fixture(snapshot)
+                with self.assertRaisesRegex(ValueError, "terminal work"):
+                    report.attempt("authority", "not-in-plan")
+                self.assertEqual(report.outcome, "pass")
                 report.reset("authority")
                 self.assertEqual(report.outcome, "incomplete")
                 self.assertIsNone(report.document()["discovery"])
-                self.assertEqual(snapshot.serialise(), original)
+                self.assertEqual(serialise_fixture(snapshot), original)
                 self.assertEqual(validate_report(original, mode, REVISION), "pass")
 
 
@@ -253,6 +259,7 @@ class CompletenessTests(unittest.TestCase):
                 "observations": {},
                 "discovery": None,
                 "outcome": severity,
+                "receipts": None,
             }
 
         for code, severity in (
@@ -264,11 +271,12 @@ class CompletenessTests(unittest.TestCase):
             finding = {"stage": "input", "severity": severity, "code": code}
             for mode in ("audit", "publication"):
                 doc = input_only(mode, severity) | {"findings": [finding]}
+                doc.pop("receipts")
                 with self.subTest(code=code, mode=mode):
                     if mode == "publication":
-                        self.assertEqual(validate_report(json.dumps(doc), mode, REVISION), severity)
+                        self.assertEqual(validate_report(encode(doc), mode, REVISION), severity)
                     else:
-                        self.rejected(mode, json.dumps(doc))
+                        self.rejected(mode, encode(doc))
             other = "failure" if severity == "incomplete" else "incomplete"
             wrong_stage = json.loads(wire("publication"))
             wrong_stage.update(outcome=severity, findings=[finding | {"stage": "publication"}])
@@ -420,10 +428,11 @@ class CompletenessTests(unittest.TestCase):
                 self.rejected(mode, wire(mode, replace=("authority", complete(1025))))
                 stage = "feeds" if mode == "audit" else "publication"
                 data = json.loads(boundary)
+                del data["receipts"]
                 for count in (4096, 4097):
                     data["discovery"] = {"selected_urls": count, "managed_urls": count}
                     data["stages"][stage] = complete(count)
-                    raw = json.dumps(data, separators=(",", ":"))
+                    raw = encode(data)
                     if count == 4096:
                         self.assertEqual(validate_report(raw, mode, REVISION), "pass")
                     else:
@@ -433,6 +442,7 @@ class CompletenessTests(unittest.TestCase):
         for mode, stage, reason, source, code in EMPTY:
             with self.subTest(mode=mode, stage=stage):
                 data = json.loads(wire(mode, replace=(stage, skipped(reason))))
+                del data["receipts"]
                 if stage == "rpki":
                     data["observations"].update(prefixes=0, matching_paths=0)
                 else:
@@ -442,7 +452,7 @@ class CompletenessTests(unittest.TestCase):
                 self.rejected(mode, json.dumps(data, separators=(",", ":")))
                 data["findings"] = [{"stage": source, "code": code, "severity": "warning"}]
                 data["outcome"] = "warning"
-                raw = json.dumps(data, separators=(",", ":"))
+                raw = encode(data)
                 self.assertEqual(validate_report(raw, mode, REVISION), "warning")
                 self.assertFalse(issue_lines(raw, mode, REVISION)[0])
                 data["findings"][0]["code"] = "unrelated-warning"

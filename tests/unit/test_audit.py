@@ -17,6 +17,7 @@ from tests.support.fixtures import (
     Timer,
     complete_work,
     response,
+    serialise_fixture,
 )
 
 
@@ -86,7 +87,9 @@ class RoutingTests(unittest.TestCase):
             [row["code"] for row in report.findings if row["stage"] == "rpki"],
             ["rpki-invalid-asn", "deadline-exceeded"],
         )
-        self.assertEqual(validate_report(report.serialise(), "audit", revision), "incomplete")
+        self.assertEqual(
+            validate_report(serialise_fixture(report), "audit", revision), "incomplete"
+        )
 
     def test_bgp_filters_terminal_as_and_validates_freshness_and_entire_path(self) -> None:
         valid = {"target_prefix": "8.8.8.0/24", "source_id": "00-8.8.4.4", "path": [210, 149794]}

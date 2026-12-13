@@ -15,6 +15,10 @@ from ip_geofeed.networking.deadlines import Deadline, FetchError
 FD_ENV = "GEOFEED_CI_REF_FD"
 END_ENV = "GEOFEED_CI_DEADLINE"
 CHECK = b"?"
+DISCOVER = b"D"
+BEFORE_SWEEP = b"S"
+START_SWEEP = b"B"
+POLL = b"P"
 FINAL = b"F"
 CURRENT = b"+"
 SUPERSEDED = b"-"
@@ -29,6 +33,14 @@ class MainRefChecks:
 
     current: MainRefCheck
     final: MainRefCheck
+    discover: MainRefCheck
+    before_sweep: MainRefCheck
+    start_sweep: MainRefCheck
+    poll: MainRefCheck
+
+
+def _failed_checks() -> MainRefChecks:
+    return MainRefChecks(*((_unavailable,) * 6))
 
 
 def _unavailable(_deadline: Deadline) -> Never:
@@ -89,7 +101,7 @@ def inherited_main_ref(deadline: Deadline) -> Iterator[tuple[Deadline, MainRefCh
     try:
         sock = _socket(fd or "")
     except OSError, OverflowError, ValueError:
-        yield deadline, MainRefChecks(_unavailable, _unavailable)
+        yield deadline, _failed_checks()
         return
     with sock:
         try:
@@ -97,7 +109,7 @@ def inherited_main_ref(deadline: Deadline) -> Iterator[tuple[Deadline, MainRefCh
             if not math.isfinite(expires):
                 raise ValueError
         except ValueError:
-            yield deadline, MainRefChecks(_unavailable, _unavailable)
+            yield deadline, _failed_checks()
             return
         # Both processes share a monotonic clock. The guard cannot spend the adapter's
         # extra time reserved for collecting stdout and reaping the child.
@@ -107,5 +119,9 @@ def inherited_main_ref(deadline: Deadline) -> Iterator[tuple[Deadline, MainRefCh
             MainRefChecks(
                 lambda remaining: _query(sock, remaining, CHECK),
                 lambda remaining: _query(sock, remaining, FINAL),
+                lambda remaining: _query(sock, remaining, DISCOVER),
+                lambda remaining: _query(sock, remaining, BEFORE_SWEEP),
+                lambda remaining: _query(sock, remaining, START_SWEEP),
+                lambda remaining: _query(sock, remaining, POLL),
             ),
         )

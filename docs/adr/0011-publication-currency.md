@@ -8,6 +8,8 @@ Status: Accepted. Revises the publication authentication assumption in
 [ADR 0012](0012-evidence-integrity.md) subsequently replaced v2 with v3.
 [ADR 0016](0016-publication-integrity.md) isolates the parent from site
 packages at startup and separates polling cutoffs from currency checks.
+[ADR 0021](0021-execution-receipts.md#revision-checkpoints) replaces
+cumulative guard counting with discovery and sweep checkpoints.
 
 ## Context
 

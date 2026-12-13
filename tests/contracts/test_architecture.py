@@ -40,7 +40,12 @@ CANONICAL = {
     "domain.obligations": "InputObligations PrefixPartition",
     "domain.networks": "Network network net_key Span public_ip",
     "domain.policy": "Policy",
-    "domain.reports": "Report STAGES SEVERITY MAX_FINDINGS CODE SHA REPORT_EXIT PUBLICATION_WINDOW",
+    "domain.reports": "Report STAGES MAX_FINDINGS SHA REPORT_EXIT PUBLICATION_WINDOW",
+    "domain.execution": "Plan Active Terminal Disposition",
+    "domain.findings": "Finding SEVERITY CODE",
+    "evidence.receipts": "Receipts GroupSelection",
+    "evidence.encoding": "encode_receipts decode_receipts serialise_report",
+    "evidence.validation": "decode_report authority_scope_problem",
     "domain.common": "BODY_LIMIT InputError hostname no_duplicate_keys timestamp",
     "geofeed.parser": "Feed parse_feed",
     "geofeed.files": "read_bounded load_policy POLICY_PATH",
@@ -430,6 +435,7 @@ class ArchitectureTests(unittest.TestCase):
             "ip_geofeed.github.issues",
             "ip_geofeed.operations.maintenance",
             "tools.live_checks",
+            "ip_geofeed.operations.inspection",
         ):
             with self.subTest(module=entry):
                 self.assertIn(entry, deps)
@@ -503,6 +509,19 @@ class ArchitectureTests(unittest.TestCase):
                             or target.startswith(domain + "."),
                             "domain depends on an adapter or third-party package",
                         )
+
+    def test_receipt_validation_is_below_live_adapters_and_the_publisher(self) -> None:
+        validation = "ip_geofeed.evidence.validation"
+        for consumer in ("tools.live_checks", "ip_geofeed.github.issues"):
+            self.assertIn(validation, {module for _, module in self.dependencies[consumer]})
+        for source in (validation, "ip_geofeed.evidence.encoding", "ip_geofeed.evidence.receipts"):
+            reachable = reachable_imports(source, self.dependencies)
+            for module in reachable:
+                self.assertTrue(
+                    module.partition(".")[0] in sys.stdlib_module_names
+                    or module.startswith(("ip_geofeed.evidence.", "ip_geofeed.domain.")),
+                    f"{source} depends on {module}",
+                )
 
     def test_policy_bound_receivers_reach_accepted_inputs_without_discovery(self) -> None:
         for entry in ("tools.live_checks", "ip_geofeed.github.issues"):

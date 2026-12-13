@@ -1,15 +1,15 @@
 # Live evidence contract
 
-The two operations emit separate v3 JSON reports. These are repository
+The two operations emit separate v4 JSON reports. These are repository
 rules, not limits imposed by an RFC, APNIC or RIPEstat. Execution answers
 "what completed?"; the observations below answer "is that claim possible?".
-Both tests are necessary. See [ADR 0012](adr/0012-evidence-integrity.md).
+Both tests are necessary. See [ADR 0021](adr/0021-execution-receipts.md).
 
 ## Envelope
 
 | Field | Source and admissible values | Missing or contradictory |
 | --- | --- | --- |
-| `version` | Integer 3 in both modes | Reject, including old versions |
+| `version` | Integer 4 in both modes | Reject, including old versions |
 | `mode` | Expected command: `audit` or `publication` | Reject a swapped result |
 | `revision` | Full lower-case commit SHA matching this invocation. An unbound local audit may use null; never CI. | Cannot establish recovery |
 | `outcome` | Derived from stages and findings. In order of precedence: superseded (3), incomplete (2), failure (1), warning (0), pass (0). | Reject disagreement, including with the child exit code |
@@ -17,16 +17,22 @@ Both tests are necessary. See [ADR 0012](adr/0012-evidence-integrity.md).
 | `findings` | At most 100 bounded findings, including truncation markers | Lost actionable evidence is incomplete |
 | `observations` | Routing snapshot below; empty object for publication or absent routing evidence | Cannot substitute an empty snapshot for unavailable evidence |
 | `discovery` | Distinct URL counts from registry selections, or null if unknown | Unknown is not zero |
+| `receipts` | Execution evidence below | No recovery from missing, inconsistent or partial evidence |
 
-Require one compact ASCII JSON line of at most 32,768 characters plus LF
-at the adapter. No duplicate JSON keys. Counts are non-negative integers,
-never booleans, strings or floating-point values.
+Emit one compact ASCII JSON line. The producer limits the JSON to
+32,703 characters, then writes one LF. The adapter's framing ceiling
+is 32,768 characters excluding the required LF; it also checks that
+the actual run binding fits. The final forwarded JSON must not exceed
+32,768 characters, excluding the output key and line terminator.
+Reject duplicate JSON keys. Counts are non-negative integers, never
+booleans, strings or floating-point values.
 
 The child must not supply `run`. For handoff to the publisher the adapter
 adds exactly `"run":{"id":123,"attempt":2}` (illustrative values) from
 `GITHUB_RUN_ID` and `GITHUB_RUN_ATTEMPT`. Both are positive integers.
 The publisher checks both reports against its **own** environment. The
 same commit in a different run or attempt cannot establish recovery.
+Reserve 65 characters for this addition (two 20-digit numbers).
 
 ## Execution
 
@@ -96,7 +102,62 @@ required number from the other report. Input failures and justified skips
 are not successes. Preserve them as such. Do not equate changing URL or
 route totals between modes. As [ADR 0015](adr/0015-authority-scope.md)
 explains, the producer checks identities; receivers cannot detect an
-equal-sized substitution from counts alone.
+equal-sized substitution from counts alone. V4 also requires the
+following relationships.
+
+## Execution receipts
+
+Sort the union of candidates and delegations by IP version, numeric
+network address and prefix length. Index from zero. For each prefix,
+cut at all intersecting delegation boundaries, retaining adjacent
+delegations as separate ranges. Order partitions by address. Up to
+128 non-overlapping delegations yield at most 257 partitions per
+query. An explicit row inside a delegation is a conflict, not evidence
+that the child is managed. A delegated subrange does not change the
+classification of its managed siblings.
+
+Check the complete registration cells in each partition before
+committing a prefix's selections. Count the raw selection limit before
+collapsing equivalent relationships. Reject a recovery claim if a
+URL group is both managed and delegated. A successful group in one
+partition cannot excuse missing coverage in another.
+
+Use canonical padded Base64 for the binary fields in `packed-v1`.
+Reject trailing data, non-zero unused bits, unsupported values and
+non-canonical representations. Never serialise a URL, private work
+identifier, query string or credential. Group numbers are local to
+one discovery, not stable names across modes or generations.
+
+| Receipt field | Meaning |
+| --- | --- |
+| `encoding` | Exactly `packed-v1` |
+| `generation` | Discovery generation. A new selection replaces the old selection and all dependent results. |
+| `authority` | One disposition byte per canonical required prefix for a planned discovery |
+| `selections` | Strictly increasing unsigned 32-bit big-endian records. From most significant to least: 10 bits prefix index, 9 partition index, 12 group index, 1 delegated flag. |
+| `groups` | One four-bit disposition per distinct URL in group order. High nibble first; unused low nibble must be zero. |
+| `absent_sha256` | SHA-256 of distinct unselected partition coordinates in ascending order, each a pair of unsigned 16-bit big-endian prefix and partition indices |
+| `observed_sha256` | Commitment to distinct observed origin prefixes |
+| `rpki_sha256` | Separate commitment to distinct origins with conclusive RPKI evaluations |
+
+Sort groups by their lists of (prefix index, partition index,
+delegated flag) in lexicographic order, then by disposition. Use
+consecutive indices starting at zero. Repeated identical references
+within one partition occupy one record per group. Identical incidence
+lists are possible for distinct URLs. Reject duplicate records,
+orphan groups and indices outside the actual scope, even if the
+number fits its bit field.
+
+Disposition codes: 0 unattempted, 1 attempted but inconclusive,
+2 complete, 3 failure, 4 warning, 5 excluded. Only 2, 3 and 4 are
+conclusive evaluations. Exclusion cannot discharge an authority
+obligation. A delegated-only group has no managed byte comparison.
+
+Use lower-case hexadecimal SHA-256. For each route commitment sort
+the distinct networks using the prefix order above, then concatenate
+canonical ASCII CIDRs each followed by a single LF. Do not hash path
+counts, JSON, the CSV or a copy of the other set. On complete RPKI
+work both commitments must match. A missing snapshot is different
+from the digest of an empty set.
 
 ## Routing snapshot
 
@@ -128,13 +189,40 @@ start much later than creation. Recheck currency before any issue write.
 
 ## Recovery and tests
 
+Corroborate publication against the [parent's replies](adr/0021-execution-receipts.md#revision-checkpoints).
+Successful generations are 1 for audit and 1 or 2 for publication.
+Neither previous sweeps nor idle checks supply final-sweep work.
+A parent-confirmed stop can report unknown input, superseded currency
+and stale-revision skips for authority and publication. It cannot
+authorise an issue write.
+
+If projection cannot establish identity evidence, `receipts: null`
+requires an explicit `receipt-evidence-unavailable` incomplete marker.
+This fallback is not a successful evaluation. Preserve a decisive
+failure even if optional details cannot fit. Distinguish an unsupported
+prefix attribution from a verified failure on another prefix.
+For example, a proven byte mismatch with unavailable receipts retains
+the `publication-byte-mismatch` failure, adds the incomplete marker
+and reports `incomplete` (exit 2), not `failure` (exit 1) or a pass.
+Neither receiver may use that report to establish recovery.
+
+Apply the same retention priorities when limiting the number of
+findings and when fitting the wire budget. Protect a representative
+of each non-informational stage/severity pair, skip prerequisites,
+collision, receipt and limit markers. Losing actionable evidence
+requires an incomplete marker. Compaction can explain lost detail;
+it cannot justify a pass or change a delegated partition to managed.
+
 Validate both handoffs independently. A report is not permission to write.
 Only two current complete passes, one per mode, permit closure after the
 publisher's run and revision checks. Supersession prevents mutation.
 Malformed or missing evidence cannot establish recovery. A publication
 failure does not erase an audit finding or vice versa.
 
-Exercise [independent stage cases](../tests/properties/test_completeness.py),
+Exercise the [reference model](adr/0020-independent-verification.md),
+[independent stage cases](../tests/properties/test_completeness.py),
+[receipt boundaries](../tests/properties/test_evidence_v4.py),
+[skip compaction and byte mismatch](../tests/properties/test_receipt_compaction.py),
 [observation cases](../tests/properties/test_evidence_v3.py),
 [guard sensitivity](../tests/properties/test_guard_sensitivity.py),
 [adapter handoffs](../tests/integration/test_live_report_handoff.py) and

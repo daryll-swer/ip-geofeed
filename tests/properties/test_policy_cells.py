@@ -1,10 +1,11 @@
-"""Independent input, adapter and publisher controls for v3 authority scope."""
+"""Independent input, adapter and publisher controls for policy cells."""
 
 from unittest.mock import Mock, patch
 
 from ip_geofeed.domain.common import object_fields
 from ip_geofeed.github import issues
 from ip_geofeed.github.reporting import authority_scope_problem, decode_report, render_issue_lines
+from tests.reference.obligations import accepted_inputs
 from tests.support import wire
 from tests.support.scope import _EMPTY_POLICY, _OPEN, RevisionScopeFixture, _feed
 from tools import live_checks
@@ -47,11 +48,29 @@ class RevisionScopeTests(RevisionScopeFixture):
                         selected=total,
                         managed=1,
                     ) | {"outcome": "warning", "findings": details}
-                    report = decode_report(wire.encode(doc), mode, wire.REVISION)
-                    self.assertEqual(
-                        authority_scope_problem(report, inputs),
-                        None if allowed else "authority-scope-mismatch",
+                    model = accepted_inputs(feed, policy.encode("ascii"))
+                    omit = (
+                        frozenset({("8.8.8.8/31", 0)})
+                        if mixed or len(details) == 1
+                        else frozenset()
                     )
+                    encoded = wire.encode(doc, scope=model, omit=omit)
+                    if allowed:
+                        self.assertIsNone(
+                            authority_scope_problem(
+                                decode_report(encoded, mode, wire.REVISION), inputs
+                            )
+                        )
+                    else:
+                        with self.assertRaises(ValueError):
+                            live_checks._report(
+                                wire.child_output(encoded),
+                                mode,
+                                wire.REVISION,
+                                0,
+                                obligations=inputs,
+                                audit_window=wire.ATTEMPT,
+                            )
 
     def test_policy_spans_can_exhaust_the_raw_selection_budget_in_both_modes(self) -> None:
         feed = b"8.8.0.0/19,,,,\r\n"
@@ -88,7 +107,12 @@ class RevisionScopeTests(RevisionScopeFixture):
                                 }
                             ],
                         }
-                    frame = wire.child_output(wire.encode(doc))
+                    encoded = wire.encode(
+                        doc,
+                        scope=accepted_inputs(feed, policy.encode("ascii")),
+                        omit=frozenset({("8.8.0.0/19", 2)}) if missing else frozenset(),
+                    )
+                    frame = wire.child_output(encoded)
                     if allowed:
                         self.assertEqual(
                             live_checks._report(
@@ -99,10 +123,10 @@ class RevisionScopeTests(RevisionScopeFixture):
                                 obligations=inputs,
                                 audit_window=wire.ATTEMPT,
                             ),
-                            wire.encode(doc),
+                            encoded,
                         )
                     else:
-                        with self.assertRaisesRegex(ValueError, "authority-scope-mismatch"):
+                        with self.assertRaises(ValueError):
                             live_checks._report(
                                 frame,
                                 mode,
@@ -137,7 +161,7 @@ class RevisionScopeTests(RevisionScopeFixture):
                         "incomplete", "work-incomplete", 2, 2, 1
                     )
                 report = decode_report(
-                    wire.encode(
+                    wire.unprojectable(
                         raw
                         | {
                             "outcome": "incomplete" if incomplete else "failure",
@@ -210,7 +234,10 @@ class RevisionScopeTests(RevisionScopeFixture):
                         }
                     )
                 report = decode_report(
-                    wire.encode(raw | {"outcome": "failure", "findings": findings}),
+                    wire.encode(
+                        raw | {"outcome": "failure", "findings": findings},
+                        scope=accepted_inputs(inputs.feed_bytes, inputs.policy_bytes),
+                    ),
                     "audit",
                     wire.REVISION,
                 )
@@ -308,8 +335,24 @@ class RevisionScopeTests(RevisionScopeFixture):
             for prefix in ("8.8.8.8/32", "8.8.9.0/31"):
                 with self.subTest(code=code, prefix=prefix):
                     finding = {"stage": stage, "severity": severity, "code": code, "prefix": prefix}
+                    scope = accepted_inputs(inputs.feed_bytes, inputs.policy_bytes)
+                    # Group 0 served the larger prefix. Alter only attribution.
+                    control = wire.encode(
+                        raw
+                        | {
+                            "outcome": severity,
+                            "findings": [missing, finding | {"prefix": "8.8.9.0/31"}],
+                        },
+                        scope=scope,
+                        omit=frozenset({("8.8.8.8/32", 0)}),
+                    )
+                    if prefix == "8.8.8.8/32":
+                        control = control.replace(
+                            f'"code":"{code}","prefix":"8.8.9.0/31"',
+                            f'"code":"{code}","prefix":"{prefix}"',
+                        )
                     report = decode_report(
-                        wire.encode(raw | {"outcome": severity, "findings": [missing, finding]}),
+                        control,
                         "audit",
                         wire.REVISION,
                     )

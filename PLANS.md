@@ -14,16 +14,58 @@ Do not infer authorisation from this file.
    receivers now derive obligations and reject contradictions.
 2. Verified: [PR #24](https://github.com/daryll-swer/ip-geofeed/pull/24#issuecomment-7675494473) at `3b989c6`. Share protocol parsing, honour
    redirect delays, keep authenticated operations isolated.
-3. Locally verified: `refactor/independent-verification-model`.
+3. Verified: [PR #25](https://github.com/daryll-swer/ip-geofeed/pull/25#issuecomment-7675857891) at `b892910`.
    Independent model, generated tests, inventory and test ID migration.
-4. Pending: `refactor/evidence-contract-v4`. Typed transitions, bounded
+4. Locally verified: `refactor/evidence-contract-v4`. Typed transitions, bounded
    receipts, atomic migration of both producers and receivers.
 5. Pending: `refactor/publication-state-machine`. Separate scheduling
    decisions from I/O, then independently re-audit the merged tree.
 
-Next: after independent clearance require a clean Linux bootstrap in
-protected PR validation. Verify both main workflows and record the
-evidence on the PR before v4. Retain all offline and strict checks.
+Next: check the protected PR tree and both hosted jobs. Verify v4
+reports, forwarded binding, issue behaviour and both publications on
+accepted main before proceeding to scheduling. No mixed-version recovery.
+
+### Execution receipts
+
+See [ADR 0021](docs/adr/0021-execution-receipts.md) and the
+[wire contract](docs/evidence-contract.md). Start from `b892910`
+(487 tests). Compare actual work identities, not just the last count.
+An empty partition commitment cannot substitute for an unevaluated
+query. Preserve negative details when another proof is missing;
+qualify disputed attributions rather than blaming the wrong prefix.
+
+Development controls (rerun on the final candidate): 512 complete
+cell partitions, 16,384 rejected cell mutations, 18 valid binary
+sizes, 847 rejected malformed inputs. An independent pair of
+synthetic reports passed; 1,257 mutations of receipts and versions
+failed at both receivers. Separate stage, work and run-binding
+mutations prevented recovery in 1,144 cases. These are offline
+checks, not production observations.
+
+Review exposed uncorroborated dispositions, a fabricated empty
+cell trace, a misattributed feed failure, compaction losing skip
+prerequisites and a replacement sweep borrowing earlier guards.
+After corrections, tested 266 large reports across both modes with
+4,096 delegated URL groups. All decoded with supported skips. The
+largest used 32,703 child characters plus 65 for the run binding;
+one more character with that binding was rejected.
+
+Checked 576 sweep histories, 2,076 private-channel transitions and
+16 child interruption or broken-reply cases after supersession.
+No simulated obsolete run reached the issue API. The 800-case
+timing trace matched the earlier release, including final checks.
+Private checkpoints cannot prove an HTTP request actually occurred.
+
+Local gate: 502 tests, all 487 previous IDs retained, 89.2% statement
+coverage. Existing observation tests retain historical names but exercise
+v4. Strict mypy and Ruff passed on 121 files. Formatting, actionlint,
+limited scan, validation, baseline comparison and whitespace checks
+passed. Advisory production Any diagnostics: 23. Independent reviewers
+cleared the corrected implementation. The local inspector rejected
+v3, oversized input, invalid bindings and unknown fields. See the
+[mixed publication regression](tests/properties/test_receipt_compaction.py)
+for byte mismatch plus unavailable receipts. Record candidate and
+accepted commit identities with hosted verification on the PR.
 
 ### Independent verification
 
@@ -50,7 +92,8 @@ distinguish swaps which preserve all public incidence relationships.
 
 Checked both wheel sets for the pinned interpreter using hashes.
 Fresh macOS arm64 bootstrap, offline validation and deterministic
-state-machine smoke check passed. Linux execution pending CI.
+state-machine smoke check passed. Linux bootstrap and validation
+passed on the PR and accepted main tree.
 
 Local gates: 487 tests (27 new), 90.2% statement coverage. Strict
 mypy and Ruff checked 111 files. Formatting, actionlint, the limited

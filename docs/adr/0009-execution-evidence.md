@@ -8,6 +8,8 @@ Status: Accepted. Supersedes the v1 completion and validation rules in
 and observation format. The decision table below still applies.
 [ADR 0015](0015-authority-scope.md) requires independent input corroboration
 before the authority counts below can support recovery.
+[ADR 0021](0021-execution-receipts.md) replaces aggregate-only completion
+evidence, not the stage prerequisites or outcome precedence.
 
 ## Decision
 
