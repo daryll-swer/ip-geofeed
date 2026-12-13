@@ -352,6 +352,78 @@ class ArchitectureTests(unittest.TestCase):
             with self.subTest(caller=caller):
                 self.assertIn(module, {name for _, name in self.dependencies[caller]})
 
+    def test_reference_models_are_independent_and_helpers_are_not_suites(self) -> None:
+        names = {"tests.reference." + name for name in ("obligations", "execution", "recovery")}
+        self.assertLessEqual(names | {"tests.reference", "tests.support"}, self.modules.keys())
+        for module, edges in self.dependencies.items():
+            if (
+                module == "tests.reference"
+                or module == "tests.support"
+                or module.startswith(("tests.reference.", "tests.support."))
+            ):
+                self.assertFalse(
+                    any(
+                        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                        and node.name.startswith("test")
+                        for node in ast.walk(self.trees[module])
+                    ),
+                    f"unregistered test in {module}",
+                )
+            for _, target in edges:
+                with self.subTest(module=module, target=target):
+                    root = target.partition(".")[0]
+                    if module == "tests.reference" or module.startswith("tests.reference."):
+                        self.assertTrue(
+                            root in sys.stdlib_module_names or target in names,
+                            "reference model depends on the implementation or fixtures",
+                        )
+                    if root in {"hypothesis", "sortedcontainers", "_hypothesis_globals"}:
+                        self.assertTrue(module.startswith("tests."))
+                    if module.startswith("tests.") and target in self.modules:
+                        self.assertFalse(
+                            target.startswith("tests.")
+                            and target.rsplit(".", 1)[-1].startswith("test_"),
+                            "test module imports cases or fixtures from another test module",
+                        )
+
+    def test_migration_manifest_targets_existing_methods_without_renames(self) -> None:
+        manifest = ROOT / "docs" / "test-identity-migration.tsv"
+        header, *data = manifest.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(header, "previous_id\tcurrent_id")
+        self.assertTrue(data)
+        sources: set[str] = set()
+        destinations: set[str] = set()
+        for line in data:
+            before, after = line.split("\t")
+            with self.subTest(before=before, after=after):
+                self.assertNotIn(before, sources)
+                self.assertNotIn(after, destinations)
+                self.assertNotEqual(before, after)
+                module, cls, test = after.rsplit(".", 2)
+                self.assertTrue(
+                    module.startswith(
+                        (
+                            "tests.unit.",
+                            "tests.integration.",
+                            "tests.properties.",
+                            "tests.contracts.",
+                        )
+                    )
+                )
+                self.assertEqual(before.rsplit(".", 1)[-1], test)
+                self.assertTrue(
+                    any(
+                        isinstance(node, ast.ClassDef)
+                        and node.name == cls
+                        and test in defined_symbols(ast.Module(body=node.body, type_ignores=[]))
+                        for node in self.trees[module].body
+                    ),
+                    "migration destination is missing",
+                )
+            sources.add(before)
+            destinations.add(after)
+        self.assertFalse(sources & destinations, "migration IDs must go directly to a final method")
+
     def test_site_free_commands_only_reach_stdlib_and_checkout_package(self) -> None:
         deps = self.dependencies
         for entry in (

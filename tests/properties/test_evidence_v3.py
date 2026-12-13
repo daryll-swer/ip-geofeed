@@ -14,7 +14,7 @@ from ip_geofeed.domain.reports import RunBinding
 from ip_geofeed.github.issues import TrackingIssue, update
 from ip_geofeed.github.reporting import validate_report
 from ip_geofeed.networking.deadlines import FetchError
-from tests.wire import (
+from tests.support.wire import (
     ATTEMPT,
     BINDING,
     COUNTS,
@@ -37,7 +37,7 @@ from tests.wire import (
     forwarded,
     incomplete_payload,
 )
-from tests.wire import document as wire_document
+from tests.support.wire import document as wire_document
 from tools import live_checks
 
 

@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 from ip_geofeed.authority import routing
 from ip_geofeed.networking.deadlines import FetchError
 from ip_geofeed.networking.transport import Transport
-from tests.support import Timer, response
+from tests.support.fixtures import Timer, response
 
 _ASN = 64496
 _MATCH: dict[str, object] = {

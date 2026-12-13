@@ -12,18 +12,53 @@ Do not infer authorisation from this file.
 1. Verified: [PR #23](https://github.com/daryll-swer/ip-geofeed/pull/23#issuecomment-7675225311) at `e47f113`. Three impossible v3 claims
    triggered a simulated closure despite zero policy delegations. Both
    receivers now derive obligations and reject contradictions.
-2. Implemented: `fix/http-retry-semantics`. Share protocol parsing, honour
+2. Verified: [PR #24](https://github.com/daryll-swer/ip-geofeed/pull/24#issuecomment-7675494473) at `3b989c6`. Share protocol parsing, honour
    redirect delays, keep authenticated operations isolated.
-3. Pending: `refactor/independent-verification-model`. Independent model,
-   generated tests, inventory and test identity migration.
+3. Locally verified: `refactor/independent-verification-model`.
+   Independent model, generated tests, inventory and test ID migration.
 4. Pending: `refactor/evidence-contract-v4`. Typed transitions, bounded
    receipts, atomic migration of both producers and receivers.
 5. Pending: `refactor/publication-state-machine`. Separate scheduling
    decisions from I/O, then independently re-audit the merged tree.
 
-Next: check the [HTTP release PR](https://github.com/daryll-swer/ip-geofeed/pulls?q=is%3Apr+head%3Afix%2Fhttp-retry-semantics)
-against the reviewed tree. Hosted checks pending at commit time.
-Follow the [release sequence](#release-sequence) before Stage 3.
+Next: after independent clearance require a clean Linux bootstrap in
+protected PR validation. Verify both main workflows and record the
+evidence on the PR before v4. Retain all offline and strict checks.
+
+### Independent verification
+
+[ADR 0020](docs/adr/0020-independent-verification.md). Of the 460
+tests at `3b989c6`, 335 retain their IDs and [125 moved](docs/test-identity-migration.tsv).
+No replacements. Compare method bodies as well as IDs: the workflow
+fixture patch target moved with its helper and the ADR inventory grows.
+The reference model must commit a prefix's selections only after
+complete coverage. Keep incidence even where v3 exposes only totals.
+
+Local cross-checks: 3,795 query partitions per IP family compared
+with trusted-input reconstruction and per-address classification.
+Replayed both PR #24 reports offline. The adapter and publisher
+accepted the original controls and rejected 485 correlated pairs
+with impossible authority counts or URL classifications. This does
+not prove identity from v3 counts.
+
+For two planned IDs and a third unplanned ID, enumerated 9,331
+attempt/evaluation sequences through length five with a final finish.
+Only the 66 model-complete traces completed in production. The model
+also accepted 324 unchanged private controls and rejected 4,788
+substituted or empty cell claims. Opaque group renumbering cannot
+distinguish swaps which preserve all public incidence relationships.
+
+Checked both wheel sets for the pinned interpreter using hashes.
+Fresh macOS arm64 bootstrap, offline validation and deterministic
+state-machine smoke check passed. Linux execution pending CI.
+
+Local gates: 487 tests (27 new), 90.2% statement coverage. Strict
+mypy and Ruff checked 111 files. Formatting, actionlint, the limited
+scan, validation, baseline comparison and whitespace checks passed.
+Production advisory Any diagnostics remain at 23. No production code
+changes. In-memory guard removals reproduced the correlated omission
+at each receiver. In 26 timestamp controls both accepted 14, only the
+adapter accepted eight (two-second skew), and neither accepted four.
 
 ### HTTP delays
 
@@ -59,7 +94,7 @@ The offline policy matrix exercised the adapter and simulated issue
 writer with 840 pairs per address family. The baseline permitted all
 840 IPv4 closures. With the fix only 88 pairs per family allowed
 closure; the other 752 did not. V3 cannot prove individual selections.
-See [adapter](tests/integration/test_live_checks.py) and
+See [adapter](tests/integration/test_live_report_handoff.py) and
 [publisher](tests/properties/test_authority_scope.py) regressions:
 without delegation, reject publication (2 selected, 1 managed),
 audit (1, 0) or both (2, 1). For the matrix, use an aggregate with
@@ -136,7 +171,7 @@ Branch: `codex/final-evidence-and-http`. Base: `03fa848`, 411 test IDs.
 All five primary regression tests failed with the previous implementations
 substituted in memory and passed with the corrections.
 
-- [Registry](tests/unit/test_audit.py): an older WHOIS URL survived a
+- [Registry](tests/unit/test_registry.py): an older WHOIS URL survived a
   newer absence; the legacy remarks marker ignored case. All 972
   synthetic registration combinations now agree with the selection rules.
 - [Transport](tests/unit/test_transport.py): interim status hid the

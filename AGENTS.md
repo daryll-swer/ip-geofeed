@@ -31,6 +31,9 @@ These are descriptive links, not validator inputs or fallback URLs. Discover app
 - `.python-version` and `src/ip_geofeed/runtime.py`: single supported CPython release and enforcement. `./geofeed check-runtime` checks the published stable release; it never changes the pin.
 - `.gitattributes`: preserves the committed CSV's CRLF bytes.
 - `tests/`: offline fixtures, boundary cases and security regression tests.
+- `tests/reference/`: [independent evidence model](docs/adr/0020-independent-verification.md).
+  Keep production imports and shared fixtures out of it. Use
+  `tests/support/` for test infrastructure, not for expected decisions.
 - `.github/workflows/validate.yml` (Validate geofeed): the single required `validate` job. Preserve the name.
 - `.github/workflows/live-audit.yml` (Live geofeed checks): audit on PRs; publication and reporting only on trusted main events.
 - `.github/workflows/python-maintenance.yml` (Python maintenance): weekly or manual interpreter check, independent of geofeed results.
@@ -188,6 +191,10 @@ mypy can also analyse imported modules. Do not treat counts as bug counts.
 - For any change to evidence, execution states, observations, findings, limits, validation or recovery, identify every producer, consumer and trust boundary. Update the [matrix](docs/evidence-contract.md), typed representation, completion rules, legitimate skips, consumer checks, [independent negative cases](tests/properties/test_completeness.py), boundary and recovery tests together. Demonstrate that removing the relevant guard fails a regression and that a valid control passes.
 - For publication changes, exercise the parent and child together. Check loss of initial, per-URL and final confirmation. Repeated successful lookups cannot replace a missing final check. Test cancellation and credential isolation with synthetic values only.
 - Compare discovered test IDs with the baseline. Each selected suite must execute at least one method. Check setup, teardown and cleanup failures as well as test bodies. Keep network and credential fixtures synthetic.
+- For moved tests record the identity mapping. Extend independent
+  properties with each new execution path. Reproduce and minimise
+  generated failures; retain a named case and a valid control.
+  Keep Hypothesis development-only and all caches under `.tooling/`.
 - Prefer existing language and library facilities. Justify bespoke checks with a concrete failure a simpler alternative misses. Do not introduce a second runner or change enforcement just to improve a metric.
 - Before deployment, obtain independent review of architecture, security and correctness. Confirm a fresh reader can recover the decision, evidence, approval boundaries and next action from the repository.
 

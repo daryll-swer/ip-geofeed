@@ -8,8 +8,8 @@ from unittest.mock import Mock
 from ip_geofeed.domain.reports import Report, ReportMode, ReportStage, StageReason
 from ip_geofeed.github.issues import TrackingIssue
 from ip_geofeed.github.reporting import validate_report
-from tests.support import issue_lines, reconcile_fixture, report_window
-from tests.wire import OBLIGATIONS
+from tests.support.fixtures import issue_lines, reconcile_fixture, report_window
+from tests.support.wire import OBLIGATIONS
 from tools import live_checks
 
 REVISION = "c" * 40

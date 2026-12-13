@@ -17,7 +17,7 @@ from ip_geofeed import runtime as runtime_pin
 from ip_geofeed.networking.deadlines import FetchError
 from ip_geofeed.networking.transport import Response
 from ip_geofeed.operations import maintenance as release
-from tests.support import Timer, response
+from tests.support.fixtures import Timer, response
 from tools import verification
 
 PIN = (3, 15, 3)

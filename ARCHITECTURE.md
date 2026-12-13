@@ -77,6 +77,12 @@ This keeps ISO imports out of the publisher.
 
 ## Offline verification
 
+The [reference specification](docs/adr/0020-independent-verification.md)
+uses standard-library sets and decision rules independently of production.
+Only tests compare model results with the real execution paths. Do not
+import production decisions into the oracle or use a test generator in
+live commands. The helper packages are not extra test suites.
+
 [ADR 0014](docs/adr/0014-verification-strategy.md) records the shared
 inventory, independent controls and trade-offs of the current tools.
 Architecture checks use the same strict traversal for source, tooling

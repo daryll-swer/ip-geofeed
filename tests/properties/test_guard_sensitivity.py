@@ -11,7 +11,7 @@ from ip_geofeed.github import issues, reporting
 from ip_geofeed.github.currency import MainRefReader
 from ip_geofeed.github.ref_channel import CHECK, CURRENT, FINAL
 from ip_geofeed.networking.deadlines import FetchError
-from tests import wire
+from tests.support import wire
 from tools import live_checks
 
 _PUBLICATION = wire.document("publication", observations={})
