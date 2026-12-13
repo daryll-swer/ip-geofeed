@@ -2,10 +2,68 @@
 
 Read [AGENTS.md](AGENTS.md), [architecture](ARCHITECTURE.md) and the applicable ADR before editing. Recheck the actual checkout, protection and current workflow results; recorded observations are not live health.
 
-## PR verification: evidence v2 and workflow contracts
+## Active: reliable publication revision checks
 
-Based on merged PR #12 (`3189419`). Commit, feature branch push, PR and
-CI verification authorised; merge and deployment are not. Baseline: 290 test IDs. In v1 a warning
+**Status:** production recovered on `400c69c`. Local implementation, offline
+checks and independent review complete. Submission and PR checks approved.
+See the [candidate PR](https://github.com/daryll-swer/ip-geofeed/pulls?q=is%3Apr+head%3Acodex%2Fauthenticate-publication-revision)
+for hosted results against the submitted SHA. Next: confirm required
+validation and read-only audit results, then obtain explicit approval
+of the reviewed revision before merging.
+
+### Evidence
+
+- [PR #13](https://github.com/daryll-swer/ip-geofeed/pull/13) merged with
+  the tested tree. [Production validation](https://github.com/daryll-swer/ip-geofeed/actions/runs/49091480740)
+  passed 315 tests on Linux. Both public URLs matched the accepted CSV.
+- [Attempt 1](https://github.com/daryll-swer/ip-geofeed/actions/runs/49091480697/attempts/1)
+  passed the audit. Publication stopped at the first public GitHub main-ref
+  read, before registry discovery or byte comparison. The publisher opened
+  [#14](https://github.com/daryll-swer/ip-geofeed/issues/14). A separate
+  local publication check passed on the same SHA.
+- [Attempt 2](https://github.com/daryll-swer/ip-geofeed/actions/runs/49091480697/attempts/2)
+  passed both v2 reports: nine authority prefixes, seven observed routes,
+  one selected feed and one managed publication. The publisher logged
+  `issue-closed`; GitHub records automatic closure as completed on
+  2026-12-13 at 09:18:02 UTC. No manual issue change.
+- At `400c69c`, publication used [anonymous reads](src/ip_geofeed/github/currency.py).
+  Offline 403 (ordinary and throttled), 404 and 409 responses all produced
+  `api-http-status`; repeated 429 and 503 produced `http-transient-status`.
+  The original status is unknown. Do not report rate limiting as proven.
+
+### Candidate and verification
+
+- [ADR 0011](docs/adr/0011-publication-currency.md): trusted read-only
+  revision checks, isolated child environments and bounded diagnostics.
+  The local operator check stays anonymous. No change to issue-write
+  permissions, v2 schema, routing policy or feed data.
+- Offline: validation, comparison with HEAD, `git diff --check` and
+  `./geofeed check` passed. All 315 baseline IDs retained, 334 tests
+  passed. Statement lines 2,790/3,154 (88.5%); informational bytecode
+  arms 2,278/3,668 (62.1%). Ruff lint and format, strict mypy (75 files),
+  actionlint and limited pattern scan passed. A documentation-only reader
+  recovered the diagnosis, trust boundaries, verification and approval gates.
+- CSV unchanged (425 bytes, 11 CRLF lines, nine prefixes). Policy, required
+  validation and maintenance workflows, issue job and issue logic unchanged.
+  A separate shell matrix admitted only three exact contexts out of 84.
+  Synthetic responses across 240 status, delay and budget combinations
+  exercised the authenticated reader without an external request.
+- Architecture and security reviews identified missing final confirmation,
+  loss of slow discovery failures and a cancellation window. Both reviewers
+  cleared these findings after correction. In separate offline process
+  tests, replacing final confirmation with an ordinary lookup or omitting
+  it completely produced child passes that the adapter rejected.
+- The private stream assumes trusted peers making one request at a time.
+  It does not authenticate processes or prove that external work occurred.
+  A cancellation cannot retract an already exported report.
+- Hosted verification pending at commit time: follow the release gates below. Confirm PR
+  audit only, then on approved main check both reports, both public byte
+  streams and independent issue reconciliation. Do not reopen #14 as a test.
+  Roll back the reader, workflow, adapter and contracts together if needed.
+
+## PR #13 verification: evidence v2 and workflow contracts
+
+Based on merged PR #12 (`3189419`). Baseline: 290 test IDs. In v1 a warning
 could conceal missing authority, feeds or publication without closing
 an issue. All three counterexamples reproduced before migration.
 
@@ -17,7 +75,7 @@ an issue. All three counterexamples reproduced before migration.
   A fresh reader recovered the decisions, constraints and approval gates.
 - [Workflow contracts](docs/adr/0010-workflow-contracts.md): independent
   offline change to development dependencies and tests, not production YAML.
-  Fresh macOS arm64 bootstrap passed; Linux not verified here.
+  Fresh macOS arm64 and hosted Linux bootstrap passed.
 - Combined working tree: validation, comparison with HEAD, whitespace
   checks and `./geofeed check` passed. All 290 baseline IDs retained,
   315 tests passed. Statement lines 2,696/3,053 (88.3%); informational
@@ -39,12 +97,8 @@ tests and ADRs 0008/0009. Separately review the development pin, workflow
 tests and parser with ADRs 0005/0010. The four root documents and ADR
 inventory test integrate both changes. No production YAML edits.
 
-**Next:** hosted checks pending at commit time. See the
-[feature PR](https://github.com/daryll-swer/ip-geofeed/pulls?q=is%3Apr+head%3Afix%2Fgeofeed-report-v2-and-workflow-contracts)
-for results tied to the exact head. Require Linux bootstrap and validation,
-review the live audit and confirm the trusted publisher was skipped.
-Stop for explicit merge approval. Production verification is separate;
-follow the [deployment gates](#deployment-gates).
+Hosted verification and recovery are recorded [above](#evidence).
+Retain the [deployment gates](#deployment-gates) for future changes.
 
 ## Previous verification record (superseded by PR #12)
 

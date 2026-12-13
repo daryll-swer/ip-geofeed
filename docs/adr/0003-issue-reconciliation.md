@@ -3,6 +3,8 @@
 Date: 2026-12-13
 
 Status: Accepted. Extends [ADR 0002](0002-independent-validation-and-publication.md).
+The publisher-only token assumption and anonymous CI publication reads
+below are superseded by [ADR 0011](0011-publication-currency.md).
 
 ## Context
 

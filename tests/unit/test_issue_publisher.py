@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 from ip_geofeed.domain.reports import ReportSeverity
 from ip_geofeed.github.client import ApiError, GitHubAPI, Operation
-from ip_geofeed.github.currency import current_run, publisher_current
+from ip_geofeed.github.currency import MainRefReader, current_run, publisher_current
 from ip_geofeed.github.issues import (
     BOT,
     MARKER,
@@ -51,6 +51,109 @@ def page(runs: list[dict[str, object]], count: int | None = None) -> Response:
 
 def http(status: int, fields: dict[str, str] | None = None, body: object = None) -> Response:
     return replace(response(body, status=status), headers=fields or {})
+
+
+class MainRefTests(unittest.TestCase):
+    def test_authenticates_fixed_get_and_reuses_throttle_not_the_head(self) -> None:
+        timer = Timer(120)
+        wire, log = Mock(), Mock()
+        changed = dict(MAIN, object={"type": "commit", "sha": "b" * 40})
+        wire.github_exchange.side_effect = [
+            http(
+                200,
+                {
+                    "x-ratelimit-remaining": "0",
+                    "x-ratelimit-reset": str(int(timer.clock.wall()) + 7),
+                },
+                MAIN,
+            ),
+            response(changed),
+        ]
+        reader = MainRefReader(wire, "synthetic-credential", REVISION, timer.deadline, log)
+
+        self.assertTrue(reader.current())
+        self.assertEqual(timer.tick, 0)
+        self.assertFalse(reader.current())
+        self.assertEqual(timer.tick, 7)
+        self.assertEqual(wire.github_exchange.call_count, 2)
+        for call in wire.github_exchange.call_args_list:
+            path, _, credential = call.args
+            self.assertEqual(path, f"/repos/{REPOSITORY}/git/ref/heads/main")
+            self.assertEqual(credential, "synthetic-credential")
+            self.assertEqual(call.kwargs, {"method": "GET", "payload": None, "limit": 65536})
+        wire.get.assert_not_called()
+        self.assertEqual(
+            [msg.args[0] for msg in log.call_args_list],
+            [
+                "main-reference-current operation=main-ref status=200 attempt=1 throttle=primary",
+                "github-backoff operation=main-ref status=200 attempt=1 throttle=primary",
+                "main-reference-superseded operation=main-ref status=200 attempt=1 throttle=none",
+            ],
+        )
+
+    def test_ordinary_rejections_do_not_retry_and_limits_use_bounded_gets(self) -> None:
+        for status, headers, attempts, tick, throttle in (
+            (403, {}, 1, 0, "none"),
+            (404, {}, 1, 0, "none"),
+            (409, {}, 1, 0, "none"),
+            (403, {"retry-after": "2"}, 3, 4, "secondary"),
+            (429, {"retry-after": "2"}, 3, 4, "secondary"),
+            (503, {"retry-after": "2"}, 3, 4, "retry-after"),
+        ):
+            with self.subTest(status=status, headers=headers):
+                timer, wire, log = Timer(120), Mock(), Mock()
+                wire.github_exchange.return_value = http(status, headers, {"message": "fake"})
+                reader = MainRefReader(wire, "synthetic", REVISION, timer.deadline, log)
+                with self.assertRaises(ApiError) as caught:
+                    reader.current()
+                receipt = caught.exception.receipt
+                self.assertEqual(
+                    (receipt.status, receipt.attempt, receipt.throttle),
+                    (status, attempts, throttle),
+                )
+                self.assertEqual((wire.github_exchange.call_count, timer.tick), (attempts, tick))
+
+    def test_wait_equal_to_guard_or_publication_budget_cannot_retry(self) -> None:
+        for outer, wait in ((120, 45), (4, 4), (4, 5)):
+            with self.subTest(outer=outer, wait=wait):
+                timer, wire = Timer(outer), Mock()
+                wire.github_exchange.return_value = http(429, {"retry-after": str(wait)})
+                reader = MainRefReader(wire, "synthetic", REVISION, timer.deadline, Mock())
+                with self.assertRaisesRegex(ApiError, "github-backoff-budget-exceeded"):
+                    reader.current()
+                self.assertEqual((wire.github_exchange.call_count, timer.tick), (1, 0))
+
+    def test_late_success_and_malformed_ref_cannot_prove_currency(self) -> None:
+        timer, wire, log = Timer(120), Mock(), Mock()
+
+        def late(_path: str, budget: Deadline, *_args: object, **_kwargs: object) -> Response:
+            timer.sleep(budget.remaining())
+            return response(MAIN)
+
+        wire.github_exchange.side_effect = late
+        reader = MainRefReader(wire, "synthetic", REVISION, timer.deadline, log)
+        with self.assertRaisesRegex(ApiError, "github-backoff-budget-exceeded") as caught:
+            reader.current()
+        self.assertEqual(
+            (caught.exception.receipt.status, caught.exception.receipt.attempt), (200, 2)
+        )
+        self.assertEqual(timer.tick, 45)
+        self.assertEqual(wire.github_exchange.call_count, 2)
+        self.assertTrue(
+            all(
+                not call.args[0].startswith("main-reference-current") for call in log.call_args_list
+            )
+        )
+        wire.github_exchange.side_effect = None
+        for malformed in (
+            dict(MAIN, ref="refs/heads/not-main"),
+            dict(MAIN, object={"type": "tag", "sha": REVISION}),
+            dict(MAIN, object={"type": "commit", "sha": "a" * 39}),
+        ):
+            with self.subTest(malformed=malformed):
+                wire.github_exchange.return_value = response(malformed)
+                with self.assertRaisesRegex(ApiError, "malformed-main-reference"):
+                    reader.current()
 
 
 class PublisherTests(unittest.TestCase):

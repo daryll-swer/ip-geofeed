@@ -316,6 +316,7 @@ class TransportTests(unittest.TestCase):
         env = {
             "GITHUB_TOKEN": "synthetic-one",
             "GH_ISSUE_TOKEN": "synthetic-two",
+            "GH_REF_TOKEN": "synthetic-three",
             "HTTPS_PROXY": "https://test-proxy.example",
         }
         for url in (
@@ -334,6 +335,24 @@ class TransportTests(unittest.TestCase):
                 self.assertNotIn(b"Authorization", sent)
                 self.assertNotIn(b"synthetic", sent)
                 self.assertEqual(connect.call_args.args[0], url_target(url).host)
+
+    def test_authenticated_ref_response_cap_applies_before_body_read(self) -> None:
+        client = Transport()
+        with patch("ip_geofeed.networking.transport.dial") as connect:
+            wire = connect.return_value.__enter__.return_value
+            wire.recv.return_value = b"HTTP/1.1 200 OK\r\nContent-Length: 65537\r\n\r\n"
+            with self.assertRaises(GitHubWireError) as caught:
+                client.github_exchange(
+                    "/repos/owner/repo/git/ref/heads/main",
+                    Timer().deadline,
+                    "synthetic",
+                    limit=65536,
+                )
+        self.assertEqual(caught.exception.status, 200)
+        self.assertEqual(caught.exception.code, "transferred-body-limit")
+        wire.recv.assert_called_once()
+        request = wire.sendall.call_args.args[0]
+        self.assertIn(b"Cache-Control: no-cache\r\n", request)
 
     def test_authenticated_wire_retains_http_status_and_throttle_headers(self) -> None:
         client = Transport()

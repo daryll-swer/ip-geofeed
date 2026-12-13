@@ -2,10 +2,13 @@
 
 import json
 import os
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -16,16 +19,19 @@ from ip_geofeed.domain.reports import (
     Report,
     ReportMode,
     ReportOutcome,
+    StageReason,
 )
 from ip_geofeed.operations.publication import AUDIT_SECONDS, EXIT
 from ip_geofeed.publication.verification import WINDOW
 from ip_geofeed.runtime import STRICT_FLAGS
-from tests.support import report_fixture
+from tests.support import complete_discovery, complete_work, report_fixture
 from tools import live_checks
 
 ROOT = Path(__file__).resolve().parents[2]
 REVISION = "a" * 40
 REPOSITORY = "daryll-swer/ip-geofeed"
+TRUSTED = {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main"}
+TRUSTED_AUTH = TRUSTED | {"GH_REF_TOKEN": "synthetic-read-credential"}
 AUDIT_ARGV = ["audit", "--asn", "149794", "--revision", REVISION]
 PUBLICATION_ARGV = [
     "verify-publication",
@@ -36,6 +42,91 @@ PUBLICATION_ARGV = [
     "--repository",
     REPOSITORY,
 ]
+_CURRENT_RECEIPT = b"main-reference-current operation=main-ref status=200 attempt=1 throttle=none\n"
+_STALE_RECEIPT = (
+    b"main-reference-superseded operation=main-ref status=200 attempt=1 throttle=none\n"
+)
+
+# The fake launcher uses a real inherited socket. The fake transport runs only in the
+# adapter, recording its calls without letting any test process reach the network.
+_FAKE_REFERENCE = """\
+import os
+import socket
+from pathlib import Path
+
+assert "GH_REF_TOKEN" not in os.environ
+assert "GITHUB_TOKEN" not in os.environ
+assert "GITHUB_OUTPUT" not in os.environ
+assert "GITHUB_ENV" not in os.environ
+assert "GIT_CONFIG_GLOBAL" not in os.environ
+assert os.environ["PATH"] == os.defpath
+status = int(Path("verify-publication.status").read_text(encoding="ascii"))
+mode = Path("reference.mode").read_text(encoding="ascii")
+with socket.socket(fileno=int(os.environ["GEOFEED_CI_REF_FD"])) as wire:
+    wire.settimeout(5)
+    plan = {
+        "normal": {0: b"??F", 3: b"?"}.get(status, b""),
+        "none": b"",
+        "no-final": b"????",
+        "too-few": b"?F",
+        "invalid": b"X",
+        "invalid-after-final": b"??FX",
+        "unavailable": b"?",
+        "blocked": b"?",
+        "wait": b"?",
+    }[mode]
+    Path("reference.pid").write_text(str(os.getpid()), encoding="ascii")
+    for operation in plan:
+        wire.sendall(bytes([operation]))
+        answer = wire.recv(2)
+        if mode == "normal":
+            assert answer == (b"-" if status == 3 else b"+")
+        if answer != b"+":
+            break
+"""
+
+_FAKE_ADAPTER = """\
+import json
+import os
+import signal
+import time
+from pathlib import Path
+from ip_geofeed.cli import main
+from ip_geofeed.networking.transport import Response
+from ip_geofeed.runtime import load_checkout_package
+load_checkout_package("tools")
+from tools import live_checks
+
+class FakeTransport:
+    def github_exchange(self, path, budget, token, *, method, payload, limit):
+        assert "GH_REF_TOKEN" not in os.environ
+        assert token == "synthetic-read-credential"
+        assert path == "/repos/daryll-swer/ip-geofeed/git/ref/heads/main"
+        assert method == "GET" and payload is None and limit == 65536
+        assert 0 < budget.remaining() <= 30
+        with Path("reference.calls").open("a", encoding="ascii") as handle:
+            handle.write("GET\\n")
+        mode = Path("reference.mode").read_text(encoding="ascii")
+        status = int(Path("verify-publication.status").read_text(encoding="ascii"))
+        if mode == "wait":
+            time.sleep(10)
+        if mode == "unavailable":
+            return Response(403, b'{"message":"private unsafe upstream text"}', {}, "")
+        sha = ("b" if status == 3 else "a") * 40
+        body = dict(ref="refs/heads/main", object=dict(type="commit", sha=sha))
+        return Response(200, json.dumps(body).encode("ascii"), {}, "")
+
+live_checks.Transport = FakeTransport
+if os.environ.get("FIXTURE_SHORT_AUDIT"):
+    live_checks.CHECK_SECONDS["audit"] = 0.3
+if os.environ.get("FIXTURE_CANCEL_DURING_VALIDATION"):
+    validate = live_checks.validate_report
+    def interrupted(raw, mode, revision):
+        os.kill(os.getpid(), signal.SIGTERM)
+        return validate(raw, mode, revision)
+    live_checks.validate_report = interrupted
+raise SystemExit(main())
+"""
 
 
 def make_report(
@@ -67,12 +158,21 @@ class LiveChecksTests(unittest.TestCase):
         for name in ("__init__.py", "live_checks.py"):
             shutil.copyfile(ROOT / "tools" / name, self.work / "tools" / name)
         shutil.copyfile(ROOT / ".python-version", self.work / ".python-version")
+        (self.src / "__main__.py").write_text(_FAKE_ADAPTER, encoding="ascii")
+        (self.work / "reference.py").write_text(_FAKE_REFERENCE, encoding="ascii")
+        self.reference_mode("normal")
         launcher = self.work / "geofeed"
         launcher.write_text(
             "#!/bin/sh\n"
             "set -eu\n"
             'test -z "${GITHUB_OUTPUT+x}" || exit 90\n'
             'printf "%s\\n" "$@" >> invocations\n'
+            'if [ "$1" = verify-publication ]; then\n'
+            '  printf "%s\\n" "$$" > launch.pid\n'
+            f"  {shlex.quote(sys.executable)} -I -B reference.py\n"
+            "else\n"
+            '  test -z "${GEOFEED_CI_REF_FD+x}${GEOFEED_CI_DEADLINE+x}" || exit 92\n'
+            "fi\n"
             '/bin/cat "$1.stderr" >&2\n'
             '/bin/cat "$1.stdout"\n'
             'case "$(/bin/cat "$1.stall")" in\n'
@@ -108,24 +208,19 @@ class LiveChecksTests(unittest.TestCase):
         cwd: Path | None = None,
         argv: tuple[str, ...] = (),
     ) -> subprocess.CompletedProcess[bytes]:
-        if short_audit:
-            (self.src / "__main__.py").write_text(
-                "from ip_geofeed.cli import main\n"
-                "from ip_geofeed.runtime import load_checkout_package\n"
-                "load_checkout_package('tools')\n"
-                "from tools.live_checks import CHECK_SECONDS\n"
-                "CHECK_SECONDS['audit'] = 0.3\n"
-                "raise SystemExit(main())\n",
-                encoding="ascii",
-            )
         return subprocess.run(  # noqa: S603 - pinned interpreter, checkout adapter, local fake child.
             [sys.executable, *STRICT_FLAGS, str(self.src), "ci-live", *argv],
             cwd=cwd or self.work,
-            env=self.environment | (env or {}),
+            env=self.environment
+            | (env or {})
+            | ({"FIXTURE_SHORT_AUDIT": "1"} if short_audit else {}),
             capture_output=True,
             check=False,
             timeout=5 if short_audit else 15,
         )
+
+    def reference_mode(self, mode: str) -> None:
+        (self.work / "reference.mode").write_text(mode, encoding="ascii")
 
     def assert_invocations(self, *expected: list[str]) -> None:
         self.assertEqual(
@@ -152,6 +247,180 @@ class LiveChecksTests(unittest.TestCase):
         self.assertEqual(self.output.read_bytes(), b"audit=" + audit)
         self.assert_invocations(AUDIT_ARGV)
 
+    def test_missing_trusted_token_cannot_use_old_anonymous_publication_guard(self) -> None:
+        audit = line(report_fields())
+        self.reply("audit", audit)
+        self.reply("verify-publication", line(report_fields("publication")))
+
+        result = self.adapter(TRUSTED)
+
+        self.assertEqual((result.returncode, result.stdout), (2, audit))
+        self.assertIn(b"github-token-missing", result.stderr)
+        self.assertEqual(self.output.read_bytes(), b"audit=" + audit)
+        self.assert_invocations(AUDIT_ARGV)
+
+    def test_pull_request_rejects_accidental_read_token_before_spawning(self) -> None:
+        self.reply("audit", line(report_fields()))
+
+        result = self.adapter({"GH_REF_TOKEN": "synthetic-read-credential"})
+
+        self.assertEqual((result.returncode, result.stdout), (2, b""))
+        self.assertNotIn(b"synthetic-read-credential", result.stderr)
+        self.assertFalse(self.invocations.exists())
+        self.assertFalse(self.output.exists())
+
+    def test_audit_child_does_not_inherit_ambient_credentials_or_git_config(self) -> None:
+        launcher = self.work / "geofeed"
+        source = launcher.read_text(encoding="ascii")
+        launcher.write_text(
+            source.replace(
+                "set -eu\n",
+                'set -eu\ntest -z "${GITHUB_TOKEN+x}${GIT_CONFIG_GLOBAL+x}" || exit 91\n',
+            ),
+            encoding="ascii",
+        )
+        audit = line(report_fields())
+        self.reply("audit", audit)
+
+        result = self.adapter({"GITHUB_TOKEN": "synthetic", "GIT_CONFIG_GLOBAL": "ambient"})
+
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, audit, b""))
+
+    def test_authenticated_publication_requires_initial_poll_and_explicit_final_proof(self) -> None:
+        audit, publication = line(report_fields()), line(report_fields("publication"))
+        self.reply("audit", audit)
+        self.reply("verify-publication", publication)
+        for mode, gets in (
+            ("none", 0),
+            ("no-final", 4),
+            ("too-few", 2),
+            ("invalid", 0),
+            ("invalid-after-final", 3),
+            ("unavailable", 1),
+            ("normal", 3),
+        ):
+            with self.subTest(mode=mode):
+                self.output.unlink(missing_ok=True)
+                calls = self.work / "reference.calls"
+                calls.unlink(missing_ok=True)
+                self.reference_mode(mode)
+                result = self.adapter(
+                    TRUSTED_AUTH
+                    | {
+                        "GITHUB_TOKEN": "synthetic-ambient",
+                        "GITHUB_ENV": "ambient-output",
+                        "GIT_CONFIG_GLOBAL": "ambient-config",
+                        "PATH": "/untrusted/path",
+                    }
+                )
+                expected = audit + publication if mode == "normal" else audit
+                self.assertEqual(
+                    (result.returncode, result.stdout), (0 if mode == "normal" else 2, expected)
+                )
+                self.assertEqual(
+                    self.output.read_bytes(),
+                    b"audit="
+                    + audit
+                    + (b"publication=" + publication if mode == "normal" else b""),
+                )
+                self.assertEqual(calls.read_bytes() if calls.exists() else b"", b"GET\n" * gets)
+                combined = result.stdout + result.stderr + self.output.read_bytes()
+                for restricted in (b"synthetic-read", b"synthetic-ambient", b"private unsafe"):
+                    self.assertNotIn(restricted, combined)
+
+    def test_unavailable_reference_still_forwards_honest_incomplete_currency(self) -> None:
+        audit = line(report_fields())
+        report = Report("publication", REVISION)
+        complete_work(report, "input")
+        report.start("currency", ("head",))
+        report.attempt("currency", "head")
+        report.add("currency", "incomplete", "main-reference-unavailable")
+        publication = line(report.document())
+        self.reply("audit", audit)
+        self.reply("verify-publication", publication, status=2)
+        self.reference_mode("unavailable")
+
+        result = self.adapter(TRUSTED_AUTH)
+
+        self.assertEqual((result.returncode, result.stdout), (2, audit + publication))
+        self.assertEqual(
+            self.output.read_bytes(), b"audit=" + audit + b"publication=" + publication
+        )
+        self.assertEqual(
+            result.stderr,
+            b"github-http-status operation=main-ref status=403 attempt=1 throttle=none\n",
+        )
+
+    def test_authority_failure_needs_initial_currency_but_no_final_confirmation(self) -> None:
+        audit = line(report_fields())
+        report = Report("publication", REVISION)
+        complete_work(report, "input")
+        complete_work(report, "currency")
+        complete_discovery(report, 0, 0)
+        report.add("authority", "failure", "delegated-reference-missing")
+        report.skip("publication", StageReason.AUTHORITY_BLOCKED)
+        publication = line(report.document())
+        self.reply("audit", audit)
+        self.reply("verify-publication", publication, status=1)
+        self.reference_mode("blocked")
+
+        result = self.adapter(TRUSTED_AUTH)
+
+        self.assertEqual(
+            (result.returncode, result.stdout, result.stderr),
+            (
+                1,
+                audit + publication,
+                _CURRENT_RECEIPT,
+            ),
+        )
+        self.assertEqual(
+            self.output.read_bytes(), b"audit=" + audit + b"publication=" + publication
+        )
+
+    def test_cancellation_during_report_validation_blocks_stdout_and_output(self) -> None:
+        for raw in (line(report_fields()), b"{}\n"):
+            with self.subTest(raw=raw):
+                self.invocations.unlink(missing_ok=True)
+                self.reply("audit", raw)
+
+                result = self.adapter({"FIXTURE_CANCEL_DURING_VALIDATION": "1"})
+
+                self.assertEqual((result.returncode, result.stdout), (2, b""))
+                self.assertEqual(result.stderr, b"ERROR: live checks cancelled\n")
+                self.assertFalse(self.output.exists())
+                self.assert_invocations(AUDIT_ARGV)
+
+    def test_cancellation_during_ipc_read_reaps_launcher_and_preserves_audit(self) -> None:
+        audit = line(report_fields())
+        self.reply("audit", audit)
+        self.reply("verify-publication", line(report_fields("publication")))
+        self.reference_mode("wait")
+        with subprocess.Popen(  # noqa: S603 - fixed test interpreter and local adapter.
+            [sys.executable, *STRICT_FLAGS, str(self.src), "ci-live"],
+            cwd=self.work,
+            env=self.environment | TRUSTED_AUTH,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        ) as process:
+            try:
+                deadline = time.monotonic() + 4
+                while not (self.work / "reference.calls").exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue((self.work / "reference.calls").exists())
+                process.send_signal(signal.SIGTERM)
+                stdout, stderr = process.communicate(timeout=3)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.communicate(timeout=3)
+        self.assertEqual((process.returncode, stdout), (2, audit))
+        self.assertIn(b"ERROR: live checks cancelled\n", stderr)
+        self.assertEqual(self.output.read_bytes(), b"audit=" + audit)
+        pid = int((self.work / "launch.pid").read_text(encoding="ascii"))
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+
     def test_trusted_events_keep_both_reports_and_any_nonzero_status(self) -> None:
         cases: tuple[tuple[str, ReportOutcome, ReportOutcome], ...] = (
             ("push", "failure", "pass"),
@@ -167,12 +436,20 @@ class LiveChecksTests(unittest.TestCase):
                 self.reply("audit", audit, status=EXIT[audit_outcome])
                 self.reply("verify-publication", publication, status=EXIT[publication_outcome])
 
-                result = self.adapter({"GITHUB_EVENT_NAME": event})
+                result = self.adapter(TRUSTED_AUTH | {"GITHUB_EVENT_NAME": event})
 
                 self.assertEqual(
                     result.returncode, max(EXIT[audit_outcome], EXIT[publication_outcome])
                 )
-                self.assertEqual((result.stdout, result.stderr), (audit + publication, b""))
+                diagnostics = {
+                    "pass": _CURRENT_RECEIPT * 3,
+                    "incomplete": b"",
+                    "superseded": _STALE_RECEIPT,
+                }
+                self.assertEqual(
+                    (result.stdout, result.stderr),
+                    (audit + publication, diagnostics[publication_outcome]),
+                )
                 self.assertEqual(
                     self.output.read_bytes(), b"audit=" + audit + b"publication=" + publication
                 )
@@ -183,10 +460,12 @@ class LiveChecksTests(unittest.TestCase):
         publication = line(report_fields("publication"))
         self.reply("verify-publication", publication)
 
-        result = self.adapter({"GITHUB_EVENT_NAME": "push"})
+        result = self.adapter(TRUSTED_AUTH)
 
         self.assertEqual((result.returncode, result.stdout), (2, publication))
-        self.assertEqual(result.stderr, b"ERROR: audit returned no valid report\n")
+        self.assertEqual(
+            result.stderr, b"ERROR: audit returned no valid report\n" + _CURRENT_RECEIPT * 3
+        )
         self.assertEqual(self.output.read_bytes(), b"publication=" + publication)
         self.assert_invocations(AUDIT_ARGV, PUBLICATION_ARGV)
 
@@ -203,10 +482,12 @@ class LiveChecksTests(unittest.TestCase):
         publication = line(report_fields("publication"))
         self.reply("verify-publication", publication)
 
-        result = self.adapter({"GITHUB_EVENT_NAME": "push"})
+        result = self.adapter(TRUSTED_AUTH)
 
         self.assertEqual((result.returncode, result.stdout), (2, publication))
-        self.assertEqual(result.stderr, b"ERROR: audit returned no valid report\n")
+        self.assertEqual(
+            result.stderr, b"ERROR: audit returned no valid report\n" + _CURRENT_RECEIPT * 3
+        )
         self.assertEqual(self.output.read_bytes(), b"publication=" + publication)
         self.assert_invocations(AUDIT_ARGV, PUBLICATION_ARGV)
 
@@ -217,10 +498,11 @@ class LiveChecksTests(unittest.TestCase):
         publication = line(report_fields("publication"))
         self.reply("verify-publication", publication)
 
-        result = self.adapter({"GITHUB_EVENT_NAME": "push"})
+        result = self.adapter(TRUSTED_AUTH)
 
         self.assertEqual(
-            (result.returncode, result.stdout, result.stderr), (2, audit + publication, b"")
+            (result.returncode, result.stdout, result.stderr),
+            (2, audit + publication, _CURRENT_RECEIPT * 3),
         )
         self.assertEqual(
             self.output.read_bytes(), b"audit=" + audit + b"publication=" + publication
@@ -240,10 +522,12 @@ class LiveChecksTests(unittest.TestCase):
         publication = line(report_fields("publication"))
         self.reply("verify-publication", publication)
 
-        result = self.adapter({"GITHUB_EVENT_NAME": "push"})
+        result = self.adapter(TRUSTED_AUTH)
 
         self.assertEqual((result.returncode, result.stdout), (2, publication))
-        self.assertEqual(result.stderr, b"ERROR: audit returned no valid report\n")
+        self.assertEqual(
+            result.stderr, b"ERROR: audit returned no valid report\n" + _CURRENT_RECEIPT * 3
+        )
         self.assertEqual(self.output.read_bytes(), b"publication=" + publication)
         self.assert_invocations(AUDIT_ARGV, PUBLICATION_ARGV)
 
@@ -252,10 +536,12 @@ class LiveChecksTests(unittest.TestCase):
         self.reply("audit", audit)
         self.reply("verify-publication", audit)
 
-        result = self.adapter({"GITHUB_EVENT_NAME": "push"})
+        result = self.adapter(TRUSTED_AUTH)
 
         self.assertEqual((result.returncode, result.stdout), (2, audit))
-        self.assertEqual(result.stderr, b"ERROR: publication returned no valid report\n")
+        self.assertEqual(
+            result.stderr, _CURRENT_RECEIPT * 3 + b"ERROR: publication returned no valid report\n"
+        )
         self.assertEqual(self.output.read_bytes(), b"audit=" + audit)
         self.assert_invocations(AUDIT_ARGV, PUBLICATION_ARGV)
 
@@ -269,10 +555,10 @@ class LiveChecksTests(unittest.TestCase):
                 self.invocations.unlink(missing_ok=True)
                 self.reply("audit", audit, stall=stall)
 
-                result = self.adapter({"GITHUB_EVENT_NAME": "push"}, short_audit=True)
+                result = self.adapter(TRUSTED_AUTH, short_audit=True)
 
                 self.assertEqual((result.returncode, result.stdout), (2, publication))
-                self.assertEqual(result.stderr, b"ERROR: audit timed out\n")
+                self.assertEqual(result.stderr, b"ERROR: audit timed out\n" + _CURRENT_RECEIPT * 3)
                 self.assertEqual(self.output.read_bytes(), b"publication=" + publication)
                 self.assert_invocations(AUDIT_ARGV, PUBLICATION_ARGV)
 
@@ -402,12 +688,14 @@ class LiveChecksTests(unittest.TestCase):
         self.reply("verify-publication", publication)
 
         result = self.adapter(
-            {"GITHUB_EVENT_NAME": "push", "GITHUB_OUTPUT": str(self.work / "missing" / "output")}
+            TRUSTED_AUTH | {"GITHUB_OUTPUT": str(self.work / "missing" / "output")}
         )
 
         self.assertEqual((result.returncode, result.stdout), (2, audit + publication))
         self.assertEqual(
             result.stderr,
-            b"ERROR: audit report handoff unavailable\nERROR: publication report handoff unavailable\n",
+            b"ERROR: audit report handoff unavailable\n"
+            + _CURRENT_RECEIPT * 3
+            + b"ERROR: publication report handoff unavailable\n",
         )
         self.assert_invocations(AUDIT_ARGV, PUBLICATION_ARGV)

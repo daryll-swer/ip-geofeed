@@ -30,6 +30,11 @@ fields. Independently check checkout credentials and setup consistency.
 Protect report output wiring, the trusted publisher predicate and token
 placement. No PR job may receive issue-write permission.
 
+[ADR 0011](0011-publication-currency.md) separates the PR audit from
+trusted publication. Check both step predicates and the trusted step's
+report outputs. The read-only ref token belongs only to the latter step;
+the issue token remains confined to the separate publisher.
+
 Keep actionlint. Parsing does not interpret shell commands or prove GitHub
 will execute a job. Test negative changes in memory alongside harmless
 formatting changes. Review actual hosted permissions and results separately.

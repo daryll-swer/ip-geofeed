@@ -37,17 +37,19 @@ class _Poll:
     transport: Transport
     deadline: Deadline
     report: Report
+    final_currency: _Current | None = None
     cache: ResponseCache = field(default_factory=ResponseCache)
     results: dict[str, _PollResult] = field(default_factory=dict)
 
-    def guard(self) -> bool:
+    def guard(self, *, final: bool = False) -> bool:
         # Every guard replaces the prior currency proof, including a failed final check.
         self.report.reset("currency")
         self.report.start("currency", ("head",))
         try:
             self.deadline.remaining()
             self.report.attempt("currency", "head")
-            current = self.current(self.deadline)
+            check = (self.final_currency or self.current) if final else self.current
+            current = check(self.deadline)
             if current:
                 self.deadline.remaining()
         except FetchError as exc:
@@ -114,7 +116,7 @@ class _Poll:
     def matched(self, urls: set[str]) -> bool:
         if not all(url in self.results and self.results[url].outcome == "pass" for url in urls):
             return False
-        if self.guard():
+        if self.guard(final=True):
             for url in urls:
                 self.report.evaluate(_STAGE, url)
             self.report.finish(_STAGE)
@@ -138,7 +140,7 @@ class _Poll:
         if not refreshed:
             self.report.add(_STAGE, "incomplete", "publication-final-check-unavailable")
             return
-        if not self.guard():
+        if not self.guard(final=True):
             return
         # Record exact-byte evidence first so it survives if other findings fill the report.
         if any(self.results[url].byte_mismatch for url in urls if url in self.results):
@@ -168,7 +170,7 @@ class _Poll:
             self.report.skip(_STAGE, StageReason.AUTHORITY_BLOCKED)
             return False
         if not urls:
-            if self.guard():
+            if self.guard(final=True):
                 self.report.skip(_STAGE, StageReason.NO_MANAGED_URLS)
                 self.report.add(_STAGE, "warning", "no-managed-publications")
             return False
@@ -183,9 +185,11 @@ def verify_publication(
     transport: Transport,
     deadline: Deadline,
     report: Report,
+    *,
+    final_currency: _Current | None = None,
 ) -> None:
     """Poll managed publications and refresh discovery before final mismatch findings."""
-    poll = _Poll(expected, discovery, current, transport, deadline, report)
+    poll = _Poll(expected, discovery, current, transport, deadline, report, final_currency)
     refresh_at = deadline.end - min(
         _DISCOVERY_REFRESH_RESERVE, (deadline.end - deadline.clock.now()) / 4
     )

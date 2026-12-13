@@ -13,7 +13,7 @@ The POSIX [launcher](geofeed) selects the interpreter and executes [src](src/__m
 | `verify-publication` | `operations/publication.py`, `publication/verification.py`, `publication/cache.py` | Check accepted main bytes and poll managed publications |
 | `reconcile-issue` | `github/issues.py`, `reporting.py`, `currency.py`, `client.py` | Check reports, run identity and issue state before an authorised mutation |
 | `check-runtime` | `operations/maintenance.py` | Read release evidence; never change the pin |
-| `ci-live` | Repository `tools/live_checks.py` | Run live checks and export validated job outputs in CI only |
+| `ci-live` | Repository `tools/live_checks.py`, `github/currency.py` | Run isolated checks, answer trusted revision requests and export validated job outputs in CI only |
 | `bootstrap`, `test`, `check` | Repository `tools/` | Provision pinned tools or exercise offline gates |
 
 `domain/` defines network ranges, policy, input errors and public reports. Keep it independent of I/O adapters. `authority/` interprets APNIC registration, RPSL, reference precedence, containment and RIPEstat evidence. `networking/` owns deadlines, address checks, dialling, WHOIS, HTTP framing and transport. Workflow permissions are enforced by GitHub, not by import boundaries.
@@ -31,7 +31,9 @@ The POSIX [launcher](geofeed) selects the interpreter and executes [src](src/__m
 
 ## Report handoff
 
-The two live operations emit version 2 JSON on stdout. The unprivileged [workflow adapter](tools/live_checks.py) checks the current invocation and exit status before passing each result as a separate job output. It never reads a persisted report. The adapter and the privileged publisher each apply the [report validator](src/ip_geofeed/github/reporting.py) to untrusted JSON. Only the publisher receives issue credentials. A process exit of zero alone cannot establish recovery.
+PRs run only the audit. On trusted main events the [workflow adapter](tools/live_checks.py) receives a read-only token. It checks the fixed main ref against the event SHA on demand. The audit and publication processes receive neither the credential nor the job output file path. Only publication can request a fresh verdict over an inherited socket. Local verification uses public reads. See [ADR 0011](docs/adr/0011-publication-currency.md) for budgets and failure handling.
+
+The two live operations emit version 2 JSON on stdout. The adapter checks the current invocation and exit status before passing each trusted result as a separate job output. It never reads a persisted report. The adapter and the privileged publisher each apply the [report validator](src/ip_geofeed/github/reporting.py) to untrusted JSON. Only the publisher receives issue credentials. A process exit of zero alone cannot establish recovery.
 
 [Report](src/ip_geofeed/domain/reports.py) tracks planned identities, attempts and conclusive evaluations separately from bounded findings. Its immutable snapshot exposes aggregate counts, not URL work sets. Rediscovery replaces authority and dependent publication evidence. Dropped actionable evidence makes the result incomplete. [ADR 0008](docs/adr/0008-live-reports.md) defines handoff limits; [ADR 0009](docs/adr/0009-execution-evidence.md) defines current stage obligations.
 
