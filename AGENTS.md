@@ -100,7 +100,7 @@ The first command is local; the second queries external services. See PLANS.md f
 
 For structured reports, exit codes are 0 for pass/warning, 1 for failure, 2 for incomplete and 3 for superseded. Inspect stages and findings too. `--json-report PATH` writes the same JSON printed to stdout; if the write fails, exit 2 may have no stdout report. Runtime and argument errors can occur before any report exists.
 
-For a local change review, `validate_geofeed.py --base PATH geofeed.csv` reports added, removed and changed prefix locations without rewriting either file.
+For a local change review, `validate_geofeed.py --base PATH geofeed.csv` reports added, removed and changed prefix locations without rewriting either file. An unavailable historical comparison is advisory: review the Git diff directly. Never waive errors in the current feed or policy. See [ADR 0007](docs/adr/0007-independent-comparison.md).
 
 ## Maintenance
 

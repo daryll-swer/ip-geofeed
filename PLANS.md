@@ -1,4 +1,24 @@
-# Geofeed reliability and engineering modernisation
+# Geofeed package redesign
+
+## Current task
+
+Start at `1db0014` (96 passing tests). The approved rollout has two protected
+PRs. Keep the publication bytes, policy, workflow permissions, operational
+outcomes and branch protections unchanged.
+
+1. Implemented: advisory historical comparison, bounded Git reads and
+   ten CLI regression tests. Locally, all 106 tests passed with warnings as
+   errors, as did nine-prefix validation, Ruff lint and format, mypy,
+   actionlint and whitespace checks. Hosted verification pending.
+2. Pending: replace flat scripts with a source package and strict launcher,
+   migrate the tests and workflows together, review and verify production.
+
+The redesign retires the old commands at cutover. Keep them operational
+until then. No public issue exercise, dependency expansion or live fault
+injection. Next: check required validation and the accepted main revision
+including publication and issue reconciliation before the cutover.
+
+The following records describe the preceding release.
 
 Use [AGENTS.md](AGENTS.md) for operating instructions, [ADR 0002](docs/adr/0002-independent-validation-and-publication.md) for validation boundaries and [ADR 0003](docs/adr/0003-issue-reconciliation.md) for reporting and recovery.
 

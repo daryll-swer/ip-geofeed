@@ -64,7 +64,8 @@ class FeedTests(unittest.TestCase):
             path = Path(temp) / "policy.json"
             path.write_text(
                 '{"version":1,"delegations":["8.8.8.0/24"],'
-                '"https_ports":[{"host":"data.example","port":8443}]}'
+                '"https_ports":[{"host":"data.example","port":8443}]}',
+                encoding="utf-8",
             )
             self.assertEqual(load_policy(path).https_ports, {("data.example", 8443)})
             for doc in (
@@ -72,6 +73,6 @@ class FeedTests(unittest.TestCase):
                 '{"version":1,"delegations":["8.8.8.0/24","8.8.8.0/25"],"https_ports":[]}',
                 '{"version":1,"delegations":[],"https_ports":[],"geofeed_url":"https://example.com"}',
             ):
-                path.write_text(doc)
+                path.write_text(doc, encoding="utf-8")
                 with self.subTest(doc=doc), self.assertRaisesRegex(InputError, "invalid-policy"):
                     load_policy(path)

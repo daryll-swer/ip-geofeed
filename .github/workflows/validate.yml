@@ -31,16 +31,10 @@ jobs:
       - name: Validate candidate and show location changes
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: |
-          base=()
-          if [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "${BASE_SHA}:geofeed.csv" 2>/dev/null; then
-            git cat-file blob "${BASE_SHA}:geofeed.csv" > "$RUNNER_TEMP/geofeed-base.csv"
-            base=(--base "$RUNNER_TEMP/geofeed-base.csv")
-          fi
-          .tooling/bin/python -B scripts/validate_geofeed.py geofeed.csv "${base[@]}"
+        run: .tooling/bin/python -B scripts/validate_geofeed.py geofeed.csv --base-revision="$BASE_SHA"
 
       - name: Run offline tests
-        run: .tooling/bin/python -B -W error -m unittest discover -s tests
+        run: .tooling/bin/python -B -bb -X dev -X warn_default_encoding -W error -m unittest discover -s tests
 
       - name: Check code and workflow quality
         run: |
