@@ -1,7 +1,9 @@
 """Stable, public-safe findings shared by audit, publication and issue rendering."""
 
+import json
 import re
 from dataclasses import dataclass, field
+from typing import TypedDict
 
 from ip_geofeed.domain.networks import Network, public_ip
 
@@ -19,8 +21,11 @@ SEVERITY = {
     "superseded": 4,
 }
 MAX_FINDINGS = 100
+MAX_REPORT_CHARS = 32768
 CODE = re.compile(r"[a-z][a-z0-9-]{0,62}")
 SHA = re.compile(r"[0-9a-f]{40}")
+_FINDING_LIMIT = "finding-limit"
+_SIZE_LIMIT = "report-size-limit"
 
 
 def stage_outcome(stages: dict[str, str]) -> str:
@@ -31,46 +36,197 @@ def stage_outcome(stages: dict[str, str]) -> str:
     return "incomplete" if "unevaluated" in stages.values() else "pass"
 
 
+@dataclass(frozen=True, slots=True)
+class Finding:
+    """An immutable public finding with an optional canonical prefix."""
+
+    stage: str
+    severity: str
+    code: str
+    prefix: str | None = None
+
+    def document(self) -> dict[str, str]:
+        """Return a detached version 1 finding dictionary."""
+        finding = {"stage": self.stage, "severity": self.severity, "code": self.code}
+        if self.prefix is not None:
+            finding["prefix"] = self.prefix
+        return finding
+
+
+class _Document(TypedDict):
+    version: int
+    mode: str
+    revision: str | None
+    outcome: str
+    stages: dict[str, str]
+    findings: list[dict[str, str]]
+    observations: dict[str, int | str]
+
+
+def _eviction_index(findings: list[Finding]) -> int:
+    # Keep one decisive finding per stage, rather than letting a flood of
+    # incomplete checks erase every failure already proved for that stage.
+    representatives: dict[tuple[str, str], int] = {}
+    for i, finding in enumerate(findings):
+        if finding.severity in {"failure", "superseded"}:
+            representatives.setdefault((finding.stage, finding.severity), i)
+    protected = set(representatives.values())
+    return min(
+        range(len(findings)),
+        key=lambda i: (
+            findings[i].code == _SIZE_LIMIT or i in protected,
+            SEVERITY[findings[i].severity],
+            -i,
+        ),
+    )
+
+
+def _trim(findings: list[Finding], lost: set[str]) -> None:
+    # Reserve one slot per affected stage, even when reserving it loses another finding.
+    while len(findings) + len(lost) > MAX_FINDINGS:
+        removed = findings.pop(_eviction_index(findings))
+        if removed.severity != "info":
+            lost.add(removed.stage)
+
+
+def _compact(document: _Document) -> str:
+    return json.dumps(document, ensure_ascii=True, separators=(",", ":"))
+
+
+def _observations_fit_preflight(observations: dict[str, int | str]) -> bool:
+    # Reject obviously oversized metadata before JSON can expand it. The final
+    # encoded length still decides because escaping adds characters.
+    remaining = MAX_REPORT_CHARS - len(observations)
+    for key, value in observations.items():
+        remaining -= len(key)
+        if isinstance(value, str):
+            remaining -= len(value)
+        elif value.bit_length() > 1024:
+            return False  # Observation counts are small; never format unbounded integers.
+        if remaining < 0:
+            return False
+    return remaining >= 0
+
+
 @dataclass
 class Report:
     """Accumulate bounded findings without exposing non-public prefixes."""
 
     mode: str
     revision: str | None = None
-    stages: dict[str, str] = field(init=False)
-    findings: list[dict[str, str]] = field(default_factory=list)
     observations: dict[str, int | str] = field(default_factory=dict)
+    _stages: dict[str, str] = field(init=False)
+    _findings: dict[str, list[Finding]] = field(init=False)
+    _lost: set[str] = field(default_factory=set, init=False)
 
     def __post_init__(self) -> None:
-        self.stages = dict.fromkeys(STAGES[self.mode], "unevaluated")
+        if self.revision is not None and not SHA.fullmatch(self.revision):
+            raise ValueError("invalid report revision")
+        self._stages = dict.fromkeys(STAGES[self.mode], "unevaluated")
+        self._findings = {stage: [] for stage in self._stages}
 
     def done(self, stage: str) -> None:
         """Mark a stage complete without clearing its findings."""
-        if self.stages[stage] == "unevaluated":
-            self.stages[stage] = "pass"
+        if self._stages[stage] == "unevaluated":
+            self._stages[stage] = "pass"
+
+    def reset_authority(self) -> None:
+        """Replace the authority snapshot without clearing other stages' evidence."""
+        if self._stages["authority"] == "superseded":
+            return
+        self._stages["authority"] = "unevaluated"
+        self._findings["authority"].clear()
+        self._lost.discard("authority")
 
     def add(self, stage: str, severity: str, code: str, prefix: Network | None = None) -> None:
         """Record a classified finding, redacting non-public prefixes."""
-        if not CODE.fullmatch(code):
+        if not CODE.fullmatch(code) or code in {_FINDING_LIMIT, _SIZE_LIMIT}:
             raise ValueError("invalid diagnostic code")
-        if severity != "info" and SEVERITY[severity] > SEVERITY[self.stages[stage]]:
-            self.stages[stage] = severity
-        finding = {"stage": stage, "severity": severity, "code": code}
+        if severity not in {"info", "warning", "failure", "incomplete", "superseded"}:
+            raise ValueError("invalid finding severity")
+        rank, current = SEVERITY[severity], SEVERITY[self._stages[stage]]
+        if severity != "info" and rank > current:
+            self._stages[stage] = severity
+        safe_prefix = None
         if (
             prefix is not None
             and public_ip(str(prefix.network_address))
             and public_ip(str(prefix.broadcast_address))
         ):
-            finding["prefix"] = str(prefix)
-        if finding in self.findings:
-            return
-        if len(self.findings) < MAX_FINDINGS:
-            self.findings.append(finding)
-        elif severity != "info":
-            self.stages[stage] = max(("incomplete", self.stages[stage]), key=SEVERITY.__getitem__)
-            marker = {"stage": stage, "severity": "incomplete", "code": "finding-limit"}
-            if marker not in self.findings:
-                self.findings[MAX_FINDINGS - 1] = marker
+            safe_prefix = str(prefix)
+        finding = Finding(stage, severity, code, safe_prefix)
+        rows = self._findings[stage]
+        if finding not in rows:
+            rows.append(finding)
+            if len(rows) > MAX_FINDINGS and rows.pop(_eviction_index(rows)).severity != "info":
+                self._lost.add(stage)
+
+    def _bounded(self) -> tuple[list[Finding], set[str]]:
+        # Keep each stage's evidence independent of the combined wire limit so
+        # authority refresh cannot permanently evict evidence from other stages.
+        findings = [finding for rows in self._findings.values() for finding in rows]
+        lost = self._lost.copy()
+        _trim(findings, lost)
+        return findings, lost
+
+    def _states(self, lost: set[str]) -> dict[str, str]:
+        stages = self._stages.copy()
+        for stage in lost:
+            if stages[stage] != "superseded":
+                stages[stage] = "incomplete"
+        return stages
+
+    def _document(
+        self,
+        findings: list[Finding],
+        lost: set[str],
+        observations: dict[str, int | str],
+        size_stage: str | None = None,
+    ) -> _Document:
+        stages = self._states(lost | {size_stage} if size_stage is not None else lost)
+        markers = [
+            Finding(stage, "incomplete", _FINDING_LIMIT) for stage in stages if stage in lost
+        ]
+        return {
+            "version": 1,
+            "mode": self.mode,
+            "revision": self.revision,
+            "outcome": stage_outcome(stages),
+            "stages": stages,
+            "findings": [finding.document() for finding in (*findings, *markers)],
+            "observations": observations,
+        }
+
+    def _finalise(self) -> tuple[_Document, str | None]:
+        findings, lost = self._bounded()
+        if not self.observations:
+            return self._document(findings, lost, {}), None
+        if _observations_fit_preflight(self.observations):
+            document = self._document(findings, lost, self.observations.copy())
+            raw = _compact(document)
+            if len(raw) <= MAX_REPORT_CHARS:
+                return document, raw
+
+        # Fixed report fields and 100 bounded finding rows fit without observations.
+        # Retain actionable evidence and surface the loss instead of emitting oversized JSON.
+        stage = "input"
+        if self._stages[stage] in {"pass", "warning"}:
+            stage = "bgp" if self.mode == "audit" else "publication"
+        findings.append(Finding(stage, "incomplete", _SIZE_LIMIT))
+        _trim(findings, lost)
+        return self._document(findings, lost, {}, size_stage=stage), None
+
+    @property
+    def stages(self) -> dict[str, str]:
+        """Return a detached snapshot of the final stage states."""
+        if self.observations:
+            return self._finalise()[0]["stages"]
+        return self._states(self._bounded()[1])
+
+    @property
+    def findings(self) -> tuple[dict[str, str], ...]:
+        """Return detached, bounded finding dictionaries."""
+        return tuple(self._finalise()[0]["findings"])
 
     @property
     def outcome(self) -> str:
@@ -79,12 +235,12 @@ class Report:
 
     def document(self) -> dict[str, object]:
         """Return the versioned JSON report fields."""
-        return {
-            "version": 1,
-            "mode": self.mode,
-            "revision": self.revision,
-            "outcome": self.outcome,
-            "stages": self.stages,
-            "findings": self.findings,
-            "observations": self.observations,
-        }
+        return dict(self._finalise()[0])
+
+    def serialise(self) -> str:
+        """Return the final compact ASCII JSON report, without a trailing newline."""
+        document, encoded = self._finalise()
+        raw = encoded if encoded is not None else _compact(document)
+        if len(raw) > MAX_REPORT_CHARS:
+            raise ValueError("report size invariant violated")
+        return raw

@@ -14,6 +14,7 @@ COMMANDS = (
     "bootstrap",
     "test",
     "check",
+    "ci-live",
 )
 SITE_FREE = {"reconcile-issue", "check-runtime"}
 USAGE = f"usage: geofeed {{{','.join(COMMANDS)}}} ..."
@@ -43,6 +44,10 @@ def _developer(command: str, argv: list[str]) -> int:
         from tools.bootstrap import main
 
         return main(argv)
+    if command == "ci-live":
+        from tools.live_checks import main as live_main
+
+        return live_main(argv)
     from tools.verification import main as verification_main
 
     return verification_main(command, argv)
@@ -58,6 +63,6 @@ def main() -> int:
     if command not in COMMANDS:
         print(USAGE, file=sys.stderr)
         return 2
-    if command in {"bootstrap", "test", "check"}:
+    if command in {"bootstrap", "test", "check", "ci-live"}:
         return _developer(command, argv)
     return _operational(command, argv)

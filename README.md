@@ -42,7 +42,9 @@ To run the separate live audit:
 ./geofeed audit --asn 149794
 ```
 
-Live results distinguish invalid evidence from unavailable or incomplete checks. No observed BGP routes is a warning, not proof of an outage or successful RPKI validation.
+The audit and publication commands emit one JSON line on stdout. The former `--json-report` file option has been removed. Automation should capture stdout and the exit status separately. Treat missing output as incomplete, never as a pass.
+
+Invalid data and unavailable evidence are different outcomes. No observed BGP routes is a warning, not proof of an outage or successful RPKI validation. See the [report contract](docs/adr/0008-live-reports.md).
 
 ## Publication and Limitations
 

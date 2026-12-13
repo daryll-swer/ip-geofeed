@@ -26,7 +26,7 @@ class Feed:
 
 def _decode(raw: bytes, own: bool) -> tuple[str, bool]:
     if len(raw) > BODY_LIMIT:
-        raise InputError("input-size-limit")
+        raise InputError("input-size-limit", severity="incomplete")
     if raw.startswith(b"\xef\xbb\xbf"):
         raise InputError("utf8-bom")
     try:
@@ -44,7 +44,7 @@ def _decode(raw: bytes, own: bool) -> tuple[str, bool]:
 
 def _fields(value: str, number: int, warnings: _Warnings) -> list[str]:
     if len(value) > 128 * 1024:
-        raise InputError(f"line {number}: record-size-limit")
+        raise InputError(f"line {number}: record-size-limit", severity="incomplete")
     if any(unicodedata.category(char) == "Cc" for char in value):
         raise InputError(f"line {number}: control-character")
     try:
@@ -102,7 +102,7 @@ def _prefix(
     if key in rows:
         raise InputError(f"line {number}: duplicate-prefix")
     if len(rows) >= 500_000:
-        raise InputError("row-count-limit")
+        raise InputError("row-count-limit", severity="incomplete")
     if prefix != str(key) and key.version == 6 and "/" in prefix:
         warnings.append(("noncanonical-ipv6", number))
     return key

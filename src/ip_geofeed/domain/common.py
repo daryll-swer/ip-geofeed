@@ -2,13 +2,19 @@
 
 import re
 from datetime import UTC, datetime
+from typing import Literal
 
 BODY_LIMIT = 20 * 1024 * 1024
 _DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+type InputSeverity = Literal["incomplete", "failure"]
 
 
 class InputError(ValueError):
     """Public-safe input finding; never interpolate input text."""
+
+    def __init__(self, message: str, *, severity: InputSeverity = "failure") -> None:
+        super().__init__(message)
+        self.severity = severity
 
     @property
     def code(self) -> str:
@@ -41,4 +47,9 @@ def timestamp(value: str) -> datetime:
     parsed = datetime.fromisoformat(
         value.removesuffix("Z") + ("+00:00" if value.endswith("Z") else "")
     )
-    return parsed.replace(tzinfo=parsed.tzinfo or UTC).astimezone(UTC)
+    local = parsed.replace(tzinfo=parsed.tzinfo or UTC)
+    try:
+        return local.astimezone(UTC)
+    except OverflowError:
+        # A valid local datetime can still fall outside datetime's range in UTC.
+        raise ValueError("invalid timestamp") from None

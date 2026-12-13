@@ -41,17 +41,28 @@ class CliTests(unittest.TestCase):
         )
 
     def fake_git(
-        self, size: int, content: bytes = b"", *, status: int = 0, object_type: str = "commit"
+        self,
+        size: int,
+        content: bytes = b"",
+        *,
+        status: int = 0,
+        object_type: str = "commit",
+        feed_type: str = "blob",
+        blob_status: int = 0,
     ) -> dict[str, str]:
         git = self.work / "git"
         git.write_text(
             "#!/bin/sh\n"
             'printf "%s\\n" "$@" >> "$TEST_GIT_LOG"\n'
             'case "$4" in\n'
-            '    -t) printf "%s\\n" "$TEST_GIT_TYPE" ;;\n'
+            '    -t) case "$5" in\n'
+            '        *:geofeed.csv) printf "%s\\n" "$TEST_GIT_FEED_TYPE" ;;\n'
+            '        *) printf "%s\\n" "$TEST_GIT_TYPE" ;;\n'
+            "        esac ;;\n"
             '    -s) if [ "$TEST_GIT_STATUS" -ne 0 ]; then exit "$TEST_GIT_STATUS"; fi\n'
             '        printf "%s\\n" "$TEST_GIT_SIZE" ;;\n'
-            '    blob) printf "%s" "$TEST_GIT_CONTENT" ;;\n'
+            '    blob) if [ "$TEST_GIT_BLOB_STATUS" -ne 0 ]; then exit "$TEST_GIT_BLOB_STATUS"; fi\n'
+            '          printf "%s" "$TEST_GIT_CONTENT" ;;\n'
             "    *) exit 91 ;;\n"
             "esac\n",
             encoding="utf-8",
@@ -64,6 +75,8 @@ class CliTests(unittest.TestCase):
             "TEST_GIT_SIZE": str(size),
             "TEST_GIT_STATUS": str(status),
             "TEST_GIT_TYPE": object_type,
+            "TEST_GIT_FEED_TYPE": feed_type,
+            "TEST_GIT_BLOB_STATUS": str(blob_status),
         }
 
     def assert_unavailable(self, result: subprocess.CompletedProcess[str], reason: str) -> None:
@@ -223,47 +236,130 @@ class CliTests(unittest.TestCase):
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         self.assertEqual(json.loads(result.stdout.splitlines()[0])["before"][2], "Previous")
         self.assertEqual(
-            self.log.read_text(encoding="utf-8").splitlines()[3::5], ["-t", "-s", "blob"]
+            self.log.read_text(encoding="utf-8").splitlines()[3::5], ["-t", "-s", "-t", "blob"]
         )
         result = self.cli(
             "compare", f"--base-revision={REVISION}", env=self.fake_git(len(old) + 1, old)
         )
         self.assert_unavailable(result, "base-object-size-mismatch")
 
-    def test_audit_report_output_and_unwritable_report_path(self) -> None:
-        # Invalid input stops before any audit transport is created.
-        self.candidate.write_bytes(b"not-a-prefix,,,,\r\n")
+    def test_live_commands_refuse_report_paths_and_old_abbreviations(self) -> None:
         report = self.work / "audit report.json"
-        result = self.cli("audit", "--asn", "149794", "--json-report", report)
-        self.assertEqual((result.returncode, result.stderr), (1, ""))
-        self.assertEqual(report.read_text(encoding="ascii"), result.stdout)
+        # Invalid input keeps these tests offline even if argument refusal regresses.
+        original = b"not-a-prefix,,,,\r\n"
+        self.candidate.write_bytes(original)
+        alias = self.work / "candidate alias.csv"
+        alias.symlink_to(self.candidate)
+        for args in (("audit",), ("verify-publication", f"--revision={REVISION}")):
+            help_result = self.cli(*args, "--help")
+            self.assertEqual(help_result.returncode, 0)
+            self.assertNotIn("--json-report", help_result.stdout)
+            for option in ("--json-report", "--json-rep", "--json", "--report"):
+                with self.subTest(command=args[0], option=option):
+                    result = self.cli(*args, f"{option}={report}")
+                    self.assertEqual((result.returncode, result.stdout), (2, ""))
+                    self.assertIn("unrecognized arguments", result.stderr)
+                    self.assertFalse(report.exists())
+            result = self.cli(*args, "--json-report", report)
+            self.assertEqual((result.returncode, result.stdout), (2, ""))
+            self.assertFalse(report.exists())
+            result = self.cli(*args, "--json-report", alias)
+            self.assertEqual((result.returncode, result.stdout), (2, ""))
+            self.assertEqual(self.candidate.read_bytes(), original)
+
+    def assert_input_report(
+        self,
+        result: subprocess.CompletedProcess[str],
+        status: int,
+        mode: str,
+        code: str,
+        revision: str | None = None,
+    ) -> None:
+        self.assertEqual((result.returncode, result.stderr), (status, ""))
+        self.assertEqual(result.stdout.count("\n"), 1)
+        self.assertTrue(result.stdout.endswith("\n"))
+        self.assertTrue(result.stdout.isascii())
         document = json.loads(result.stdout)
+        severity = {1: "failure", 2: "incomplete"}[status]
         self.assertEqual(
-            (document["version"], document["mode"], document["outcome"]), (1, "audit", "failure")
+            (document["version"], document["mode"], document["revision"], document["outcome"]),
+            (1, mode, revision, severity),
         )
-        self.assertEqual(document["stages"]["input"], "failure")
+        self.assertEqual(document["stages"]["input"], severity)
         self.assertEqual(
-            document["findings"],
-            [{"stage": "input", "severity": "failure", "code": "invalid-prefix"}],
+            {value for key, value in document["stages"].items() if key != "input"}, {"unevaluated"}
+        )
+        self.assertEqual(
+            document["findings"], [{"stage": "input", "severity": severity, "code": code}]
         )
 
-        result = self.cli("audit", "--asn", "149794", "--json-report", self.work)
-        self.assertEqual((result.returncode, result.stdout), (2, ""))
-        self.assertEqual(result.stderr, "ERROR: report-file-unavailable\n")
+    def test_audit_reports_invalid_data_and_unavailable_files_on_stdout(self) -> None:
+        self.candidate.write_bytes(b"not-a-prefix,,,,\r\n")
+        self.assert_input_report(self.cli("audit"), 1, "audit", "invalid-prefix")
+        self.candidate.write_bytes(CANDIDATE)
+        self.assert_input_report(
+            self.cli("audit", "--policy", self.work / "absent.json"),
+            2,
+            "audit",
+            "policy-unavailable",
+        )
+        self.assert_input_report(
+            self.cli("audit", "--geofeed", self.work / "absent.csv"),
+            2,
+            "audit",
+            "local-file-unavailable",
+        )
+
+    def test_publication_with_unavailable_accepted_git_evidence_is_incomplete(self) -> None:
+        for env in (
+            self.fake_git(1, object_type="tag"),
+            self.fake_git(1, status=1),
+            self.fake_git(BODY_LIMIT + 1),
+        ):
+            result = self.cli("verify-publication", f"--revision={REVISION}", env=env)
+            self.assert_input_report(
+                result, 2, "publication", "accepted-feed-unavailable", REVISION
+            )
 
     def test_publication_with_a_different_accepted_blob_stops_offline(self) -> None:
         old = CANDIDATE.replace(b"Current", b"Previous")
         result = self.cli(
             "verify-publication", f"--revision={REVISION}", env=self.fake_git(len(old), old)
         )
-        self.assertEqual((result.returncode, result.stderr), (1, ""))
-        document = json.loads(result.stdout)
-        self.assertEqual(
-            (document["mode"], document["revision"], document["outcome"]),
-            ("publication", REVISION, "failure"),
+        self.assert_input_report(
+            result, 1, "publication", "candidate-not-accepted-revision", REVISION
         )
-        self.assertEqual(document["stages"]["currency"], "unevaluated")
-        self.assertEqual(
-            document["findings"],
-            [{"stage": "input", "severity": "failure", "code": "candidate-not-accepted-revision"}],
-        )
+
+    def test_empty_accepted_blob_is_a_mismatch_only_after_successful_read(self) -> None:
+        for git_status, exit_status, code in (
+            (0, 1, "candidate-not-accepted-revision"),
+            (1, 2, "accepted-feed-unavailable"),
+        ):
+            with self.subTest(git_status=git_status):
+                self.log.unlink(missing_ok=True)
+                result = self.cli(
+                    "verify-publication",
+                    f"--revision={REVISION}",
+                    env=self.fake_git(0, blob_status=git_status),
+                )
+                self.assert_input_report(result, exit_status, "publication", code, REVISION)
+                self.assertEqual(
+                    self.log.read_text(encoding="utf-8").splitlines()[3::5],
+                    ["-t", "-s", "-t", "blob"],
+                )
+
+    def test_non_blob_at_accepted_path_is_not_read_as_a_feed(self) -> None:
+        for object_type in ("tree", "tag"):
+            with self.subTest(object_type=object_type):
+                self.log.unlink(missing_ok=True)
+                result = self.cli(
+                    "verify-publication",
+                    f"--revision={REVISION}",
+                    env=self.fake_git(0, feed_type=object_type),
+                )
+                self.assert_input_report(
+                    result, 2, "publication", "accepted-feed-unavailable", REVISION
+                )
+                self.assertEqual(
+                    self.log.read_text(encoding="utf-8").splitlines()[3::5], ["-t", "-s", "-t"]
+                )

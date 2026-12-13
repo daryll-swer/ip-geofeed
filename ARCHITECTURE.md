@@ -13,6 +13,7 @@ The POSIX [launcher](geofeed) selects the interpreter and executes [src](src/__m
 | `verify-publication` | `operations/publication.py`, `publication/verification.py`, `publication/cache.py` | Check accepted main bytes and poll managed publications |
 | `reconcile-issue` | `github/issues.py`, `reporting.py`, `currency.py`, `client.py` | Check reports, run identity and issue state before an authorised mutation |
 | `check-runtime` | `operations/maintenance.py` | Read release evidence; never change the pin |
+| `ci-live` | Repository `tools/live_checks.py` | Run live checks and export validated job outputs in CI only |
 | `bootstrap`, `test`, `check` | Repository `tools/` | Provision pinned tools or exercise offline gates |
 
 `domain/` defines network ranges, policy, input errors and public reports. Keep it independent of I/O adapters. `authority/` interprets APNIC registration, RPSL, reference precedence, containment and RIPEstat evidence. `networking/` owns deadlines, address checks, dialling, WHOIS, HTTP framing and transport. Workflow permissions are enforced by GitHub, not by import boundaries.
@@ -23,6 +24,12 @@ The POSIX [launcher](geofeed) selects the interpreter and executes [src](src/__m
 2. Unprivileged live checks discover URLs from APNIC, not documentation. Check public DNS answers and pin the address for each connection, including redirect targets. Bound DNS to 12 seconds, headers to 64 KiB and bodies to 20 MiB. Allow five redirects and up to three transient attempts of 120 seconds within the outer budget. Ordinary audit: 15 minutes. Managed publication: two hours. Preserve incomplete and superseded outcomes. See [ADR 0002](docs/adr/0002-independent-validation-and-publication.md).
 3. Treat JSON reports as untrusted input. The trusted main publisher alone receives issue-write capability. It uses a fixed GitHub origin, 120 seconds overall, 30 seconds per exchange and at most three eligible read attempts. Recheck freshness before mutations, send once, reconcile uncertain outcomes by reading. There is no atomic transaction with GitHub branch state. See [ADR 0003](docs/adr/0003-issue-reconciliation.md).
 4. Release drift is a separate maintenance finding. Never classify it as a network incident.
+
+## Report handoff
+
+The two live operations emit version 1 JSON on stdout. The unprivileged [workflow adapter](tools/live_checks.py) checks the current invocation before passing each result as a separate job output. It never reads a persisted report. The adapter and the privileged publisher each apply the [same report validator](src/ip_geofeed/github/reporting.py). Only the publisher receives issue credentials. A process exit of zero alone cannot establish recovery.
+
+[Report](src/ip_geofeed/domain/reports.py) owns bounded, deduplicated findings. Rediscovery replaces the authority stage only. Dropped actionable evidence makes the result incomplete. [ADR 0008](docs/adr/0008-live-reports.md) specifies the limits and failure semantics.
 
 ## Maintenance decisions
 

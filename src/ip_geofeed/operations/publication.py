@@ -1,8 +1,6 @@
 """Run a live authority audit or verify an accepted geofeed publication."""
 
 import argparse
-import json
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -35,7 +33,6 @@ class _Arguments:
     asn: int
     repository: str
     revision: str | None
-    json_report: Path | None
 
 
 def _arguments(mode: str, argv: list[str]) -> _Arguments:
@@ -48,7 +45,6 @@ def _arguments(mode: str, argv: list[str]) -> _Arguments:
     parser.add_argument("--asn", default=_ASN)
     parser.add_argument("--repository", default=_REPOSITORY, help="GitHub owner/repository")
     parser.add_argument("--revision", help="Accepted commit SHA, required for publication")
-    parser.add_argument("--json-report", type=Path, help="Write the versioned JSON report")
     args = parser.parse_args(argv)
     if args.revision is not None and not SHA.fullmatch(args.revision):
         parser.error("--revision must be a full lowercase commit SHA")
@@ -59,9 +55,7 @@ def _arguments(mode: str, argv: list[str]) -> _Arguments:
         repository_name(args.repository)
     except ValueError:
         parser.error("invalid ASN or repository")
-    return _Arguments(
-        args.geofeed, args.policy, asn, args.repository, args.revision, args.json_report
-    )
+    return _Arguments(args.geofeed, args.policy, asn, args.repository, args.revision)
 
 
 def _discover_publication(
@@ -100,8 +94,7 @@ def _local_input(
     except OSError:
         report.add("input", "incomplete", "local-file-unavailable")
     except InputError as exc:
-        severity = "incomplete" if exc.code.endswith("-limit") else "failure"
-        report.add("input", severity, exc.code)
+        report.add("input", exc.severity, exc.code)
     except FetchError as exc:
         report.add("input", "incomplete", exc.code)
     else:
@@ -152,12 +145,5 @@ def main(mode: str, argv: list[str]) -> int:
     candidate = _local_input(mode, args, deadline, report)
     if candidate is not None and report.stages["input"] in {"pass", "warning"}:
         _run_checks(mode, args, candidate, deadline, report)
-    document = json.dumps(report.document(), ensure_ascii=True, separators=(",", ":"))
-    if args.json_report:
-        try:
-            args.json_report.write_text(document + "\n", encoding="ascii")
-        except OSError:
-            print("ERROR: report-file-unavailable", file=sys.stderr)
-            return EXIT["incomplete"]
-    print(document)
+    print(report.serialise())
     return EXIT[report.outcome]

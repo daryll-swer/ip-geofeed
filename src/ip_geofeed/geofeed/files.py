@@ -18,7 +18,7 @@ def read_bounded(path: Path, limit: int = BODY_LIMIT) -> bytes:
     with path.open("rb") as handle:
         raw = handle.read(limit + 1)
     if len(raw) > limit:
-        raise InputError("input-size-limit")
+        raise InputError("input-size-limit", severity="incomplete")
     return raw
 
 
@@ -65,12 +65,18 @@ def load_policy(path: Path) -> Policy:
         if not isinstance(delegations, list) or not isinstance(ports, list):
             raise ValueError
         if len(delegations) > 128 or len(ports) > 128:
-            raise ValueError
+            raise InputError("policy-entry-limit", severity="incomplete")
         port_set = frozenset(map(_port_entry, ports))
         if len(port_set) != len(ports):
             raise ValueError
         return Policy(_delegations(delegations), port_set)
-    except OSError, ValueError, RecursionError:
+    except OSError:
+        raise InputError("policy-unavailable", severity="incomplete") from None
+    except RecursionError:
+        raise InputError("policy-nesting-limit", severity="incomplete") from None
+    except InputError:
+        raise
+    except ValueError:
         raise InputError("invalid-policy") from None
 
 
@@ -87,36 +93,44 @@ def git_output(*args: str) -> bytes:
             check=True,
         ).stdout
     except OSError, subprocess.SubprocessError:
-        raise InputError("base-revision-unavailable") from None
+        raise InputError("base-revision-unavailable", severity="incomplete") from None
 
 
-def read_revision(revision: str) -> bytes:
-    """Read the bounded historical feed using the comparison error codes."""
+def _read_revision(revision: str, *, allow_empty: bool) -> bytes:
     if not revision or revision == "0" * 40:
-        raise InputError("missing-base-revision")
+        raise InputError("missing-base-revision", severity="incomplete")
     if not SHA.fullmatch(revision):
         raise InputError("invalid-base-revision")
     if git_output("-t", revision) != b"commit\n":
-        raise InputError("base-revision-not-commit")
+        raise InputError("base-revision-not-commit", severity="incomplete")
     # An exact SHA without replacements fixes the object between sizing and reading.
     spec = f"{revision}:geofeed.csv"
     size_text = git_output("-s", spec)
     if not re.fullmatch(rb"[0-9]{1,20}\n", size_text):
-        raise InputError("invalid-base-object-size")
+        raise InputError("invalid-base-object-size", severity="incomplete")
     size = int(size_text)
     if size > BODY_LIMIT:
-        raise InputError("input-size-limit")
-    if size == 0:
+        raise InputError("input-size-limit", severity="incomplete")
+    if not allow_empty and size == 0:
         raise InputError("empty-feed")
+    # Check the actual object's type: `cat-file blob` can peel some objects.
+    if git_output("-t", spec) != b"blob\n":
+        raise InputError("base-revision-unavailable", severity="incomplete")
     raw = git_output("blob", spec)
     if len(raw) != size:
-        raise InputError("base-object-size-mismatch")
+        raise InputError("base-object-size-mismatch", severity="incomplete")
     return raw
+
+
+def read_revision(revision: str) -> bytes:
+    """Read a bounded, nonempty historical feed for advisory comparison."""
+    return _read_revision(revision, allow_empty=False)
 
 
 def accepted_blob(revision: str) -> bytes:
     """Read the publication from an exact commit, reporting unavailable evidence."""
     try:
-        return read_revision(revision)
+        # A confirmed empty blob is still evidence for exact byte comparison.
+        return _read_revision(revision, allow_empty=True)
     except InputError:
-        raise InputError("accepted-feed-unavailable") from None
+        raise InputError("accepted-feed-unavailable", severity="incomplete") from None

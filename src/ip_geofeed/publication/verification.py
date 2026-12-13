@@ -25,6 +25,7 @@ class _PollResult:
     outcome: str
     code: str = ""
     cache_delay: int = 0
+    byte_mismatch: bool = False
 
 
 @dataclass
@@ -52,21 +53,17 @@ class _Poll:
         return True
 
     def discover(self) -> set[str]:
-        fresh = Report(_STAGE, self.report.revision)
+        self.report.reset_authority()
         try:
-            selected = self.discovery(self.deadline, fresh)
+            selected = self.discovery(self.deadline, self.report)
             self.deadline.remaining()
         except FetchError as exc:
-            fresh.add("authority", "incomplete", exc.code)
+            self.report.add("authority", "incomplete", exc.code)
             selected = Discovery(())
-        # Keep only the latest, already canonicalised authority findings.
-        findings = self.report.findings
-        findings[:] = [row for row in findings if row["stage"] != "authority"]
-        findings.extend(fresh.findings)
-        self.report.stages["authority"] = fresh.stages["authority"]
         return selected.managed
 
     def fetch(self, url: str) -> _PollResult:
+        byte_mismatch = False
         try:
             response = self.transport.get(url, self.deadline, cached=self.cache.get(url))
             if response.status != 200:
@@ -76,16 +73,21 @@ class _Poll:
             delay = cache_delay(response, self.deadline.clock.wall())
             if response.body == self.expected:
                 return _PollResult("pass", cache_delay=delay)
+            byte_mismatch = True
             try:
                 parse_feed(response.body, own=True, check_budget=self.deadline.remaining)
             except InputError as exc:
-                outcome = "incomplete" if exc.code.endswith("-limit") else "failure"
-                verdict = _PollResult(outcome, "managed-" + exc.code, delay)
+                verdict = _PollResult(
+                    exc.severity,
+                    "managed-" + exc.code,
+                    delay,
+                    byte_mismatch=exc.severity == "incomplete",
+                )
             else:
                 verdict = _PollResult("failure", "publication-byte-mismatch", delay)
             self.deadline.remaining()
         except FetchError as exc:
-            return _PollResult("incomplete", exc.code)
+            return _PollResult("incomplete", exc.code, byte_mismatch=byte_mismatch)
         return verdict
 
     def poll(self, urls: set[str]) -> bool:
@@ -122,12 +124,18 @@ class _Poll:
         if not refreshed or not self.guard():
             self.report.add(_STAGE, "incomplete", "publication-final-check-unavailable")
             return
-        for url in urls:
+        # Record exact-byte evidence first so it survives if other findings fill the report.
+        if any(self.results[url].byte_mismatch for url in urls if url in self.results):
+            self.report.add(_STAGE, "failure", "publication-byte-mismatch")
+        for url in sorted(urls):
             verdict = self.results.get(url)
             if verdict is None:
                 self.report.add(_STAGE, "incomplete", "publication-final-check-unavailable")
             elif verdict.outcome != "pass":
-                self.report.add(_STAGE, verdict.outcome, verdict.code)
+                # Once complete bytes prove divergence, the optional parse cannot
+                # invalidate that evidence. Missing bodies still remain incomplete.
+                severity = "warning" if verdict.byte_mismatch else verdict.outcome
+                self.report.add(_STAGE, severity, verdict.code)
         self.report.done(_STAGE)
 
 

@@ -4,7 +4,6 @@ from dataclasses import replace
 from itertools import permutations
 from unittest.mock import Mock
 
-from ip_geofeed.domain.reports import Report
 from ip_geofeed.github.client import ApiError, GitHubAPI, Operation
 from ip_geofeed.github.currency import current_run, publisher_current
 from ip_geofeed.github.issues import (
@@ -18,7 +17,7 @@ from ip_geofeed.github.issues import (
 )
 from ip_geofeed.networking.deadlines import Deadline, FetchError
 from ip_geofeed.networking.transport import Response
-from tests.support import Timer, report_json, response
+from tests.support import Timer, report_fixture, report_json, response
 
 REPOSITORY = PUBLISHER_REPOSITORY
 REVISION = "a" * 40
@@ -508,12 +507,10 @@ class PublisherTests(unittest.TestCase):
                     self.assertEqual((wire.github_exchange.call_count, timer.tick), (2, 3))
 
     def test_equivalent_findings_are_idempotent_across_order_and_duplicates(self) -> None:
-        report = Report("audit", REVISION)
-        for stage in report.stages:
-            report.done(stage)
+        report = report_fixture("audit", REVISION)
         report.add("bgp", "warning", "first-warning")
         report.add("authority", "warning", "second-warning")
-        report.add("feeds", "info", "not-rendered")
+        report.add("authority", "info", "geofeed-signature-not-verified")
 
         def exchange(
             _path: str,
