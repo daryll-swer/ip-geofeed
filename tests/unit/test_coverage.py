@@ -155,36 +155,50 @@ class CoverageTests(unittest.TestCase):
 
     def test_unreadable_noncritical_directory_cannot_shrink_coverage_inventory(self) -> None:
         (self.source / "fixture.py").write_text(_CHOOSE, encoding="utf-8")
-        blocked = self.source / "noncritical"
-        blocked.mkdir()
-        (blocked / "unimported.py").write_text(_CHOOSE, encoding="utf-8")
+        ordinary = self.source / "noncritical"
+        ordinary.mkdir()
+        (ordinary / "unimported.py").write_text(_CHOOSE, encoding="utf-8")
+        cache = self.source / "__pycache__" / "blocked"
+        cache.mkdir(parents=True)
+        (cache / "cached.pyc").touch()
         original_scandir = os.scandir
 
-        def scan(path: str | Path) -> AbstractContextManager[Iterator[os.DirEntry[str]]]:
-            if Path(path) == blocked:
-                raise PermissionError("simulated unreadable source directory")
-            return original_scandir(path)
+        for blocked in (ordinary, cache):
 
-        with (
-            patch.object(statement_coverage, "SOURCE", self.source),
-            patch.object(os, "scandir", side_effect=scan),
-            self.assertRaisesRegex(PermissionError, "simulated unreadable source directory"),
-        ):
-            Coverage()
+            def scan(
+                path: str | Path, blocked: Path = blocked
+            ) -> AbstractContextManager[Iterator[os.DirEntry[str]]]:
+                if Path(path) == blocked:
+                    raise PermissionError("simulated unreadable source directory")
+                return original_scandir(path)
+
+            with (
+                self.subTest(path=blocked.relative_to(self.source)),
+                patch.object(statement_coverage, "SOURCE", self.source),
+                patch.object(os, "scandir", side_effect=scan),
+                self.assertRaisesRegex(PermissionError, "simulated unreadable source directory"),
+            ):
+                Coverage()
 
     def test_inventory_rejects_symlinks_even_when_named_pycache(self) -> None:
         fixture = self.source / "fixture.py"
         fixture.write_text(_CHOOSE, encoding="utf-8")
         cache = self.source / "__pycache__"
         cache.mkdir()
-        (cache / "ignored.py").symlink_to(self.source / "missing.py")
+        (cache / "cached.pyc").write_bytes(b"synthetic bytecode")
+        nested = cache / "nested"
+        nested.mkdir()
         package = self.source / "package"
         package.mkdir()
         with patch.object(statement_coverage, "SOURCE", self.source):
             self.assertEqual(Coverage().files, [fixture])
-            for name, target in (("__pycache__", cache), ("alias.py", fixture)):
-                with self.subTest(name=name):
-                    alias = package / name
+            for alias, target in (
+                (package / "__pycache__", cache),
+                (package / "alias.py", fixture),
+                (cache / "formerly_ignored.py", self.source / "missing.py"),
+                (nested / "alias.pyc", cache / "cached.pyc"),
+            ):
+                with self.subTest(path=alias.relative_to(self.source)):
                     alias.symlink_to(target, target_is_directory=target == cache)
                     try:
                         with self.assertRaisesRegex(
@@ -193,6 +207,14 @@ class CoverageTests(unittest.TestCase):
                             Coverage()
                     finally:
                         alias.unlink()
+
+    def test_cache_policy_does_not_consider_ancestors_of_source_root(self) -> None:
+        source = self.source / "__pycache__" / "checkout" / "src"
+        source.mkdir(parents=True)
+        fixture = source / "fixture.py"
+        fixture.write_text(_CHOOSE, encoding="utf-8")
+        with patch.object(statement_coverage, "SOURCE", source):
+            self.assertEqual(Coverage().files, [fixture])
 
     def test_invalid_coverage_source_fails_check_safely_and_both_later_gates_run(self) -> None:
         src = self.source / "src"

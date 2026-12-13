@@ -1,13 +1,22 @@
 """Enforce the source-package import and ownership contracts without loading modules."""
 
 import ast
+import os
+import re
 import sys
+import tempfile
 import unittest
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
+from contextlib import AbstractContextManager
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
+from typing import ClassVar
+from unittest.mock import patch
+
+from tools.inventory import python_sources
 
 ROOT = Path(__file__).resolve().parents[2]
+type ImportEdges = tuple[tuple[int, str], ...]
 LOCAL_ROOTS = {"ip_geofeed", "tools", "tests"}
 LEGACY_ROOTS = {
     "audit",
@@ -49,7 +58,9 @@ CANONICAL = {
 def checkout_modules() -> dict[str, Path]:
     modules: dict[str, Path] = {}
     for directory, base in (("src", "src"), ("tests", "."), ("tools", ".")):
-        for path in sorted((ROOT / directory).rglob("*.py")):
+        for path in sorted(
+            python_sources(ROOT / directory, label="architecture source", relative_to=ROOT)
+        ):
             parts = path.relative_to(ROOT / base).with_suffix("").parts
             name = ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
             if name in modules:
@@ -108,15 +119,12 @@ def defined_symbols(tree: ast.Module) -> set[str]:
     return names
 
 
-def dependency_map(modules: dict[str, Path]) -> dict[str, list[tuple[int, str]]]:
-    known = set(modules)
-    return {
-        name: list(imports(ast.parse(path.read_bytes(), filename=str(path)), known))
-        for name, path in modules.items()
-    }
+def dependency_map(trees: Mapping[str, ast.Module]) -> dict[str, ImportEdges]:
+    known = set(trees)
+    return {name: tuple(imports(tree, known)) for name, tree in trees.items()}
 
 
-def reachable_imports(start: str, dependencies: dict[str, list[tuple[int, str]]]) -> set[str]:
+def reachable_imports(start: str, dependencies: Mapping[str, ImportEdges]) -> set[str]:
     seen: set[str] = set()
     pending = [start]
     while pending:
@@ -127,7 +135,156 @@ def reachable_imports(start: str, dependencies: dict[str, list[tuple[int, str]]]
     return seen
 
 
+class ArchitectureInventoryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch(f"{__name__}.ROOT", self.root))
+        self.modules = {
+            "__main__": self.root / "src" / "__main__.py",
+            "ip_geofeed": self.root / "src" / "ip_geofeed" / "__init__.py",
+            "tests": self.root / "tests" / "__init__.py",
+            "tools": self.root / "tools" / "__init__.py",
+        }
+        for path in self.modules.values():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+
+    def test_checkout_module_names_and_real_bytecode_cache_exclusion(self) -> None:
+        cache = self.root / "tools" / "__pycache__"
+        cache.mkdir()
+        (cache / "cached.pyc").write_bytes(b"synthetic bytecode")
+        self.assertEqual(checkout_modules(), self.modules)
+
+    def test_architecture_inventory_includes_dot_only_python_stems(self) -> None:
+        expected = set(self.modules.values())
+        for directory in ("src", "tests", "tools"):
+            for name in (".py", "..py", "...py", ".hidden.py", ".pyc", "example.py."):
+                path = self.root / directory / name
+                path.touch()
+                if name in {".py", "..py", "...py", ".hidden.py"}:
+                    expected.add(path)
+        self.assertEqual(set(checkout_modules().values()), expected)
+
+    def test_architecture_inventory_rejects_python_sources_under_real_caches(self) -> None:
+        for directory in ("src", "tests", "tools"):
+            for cached_name in ("hidden.py", "nested/hidden.py", ".py", "nested/...py"):
+                relative = Path(directory) / "__pycache__" / cached_name
+                with self.subTest(path=relative):
+                    source = self.root / relative
+                    source.parent.mkdir(parents=True, exist_ok=True)
+                    source.write_text("import scripts\n", encoding="utf-8")
+                    try:
+                        reason = re.escape(
+                            f"Python source in architecture bytecode cache: {relative}"
+                        )
+                        with self.assertRaisesRegex(ValueError, f"^{reason}$"):
+                            checkout_modules()
+                    finally:
+                        source.unlink()
+        self.assertEqual(checkout_modules(), self.modules)
+
+    def test_unreadable_subtree_cannot_disappear_from_architecture_inventory(self) -> None:
+        scandir = os.scandir
+        for directory in ("src", "tests", "tools"):
+            with self.subTest(directory=directory):
+                blocked = self.root / directory / "blocked"
+                blocked.mkdir()
+                hidden = blocked / "hidden.py"
+                hidden.touch()
+                self.assertIn(hidden, checkout_modules().values())
+
+                def scan(
+                    path: str | Path, blocked: Path = blocked
+                ) -> AbstractContextManager[Iterator[os.DirEntry[str]]]:
+                    if Path(path) == blocked:
+                        raise PermissionError("simulated unreadable architecture subtree")
+                    return scandir(path)
+
+                with (
+                    patch.object(os, "scandir", side_effect=scan),
+                    self.assertRaisesRegex(
+                        PermissionError, "simulated unreadable architecture subtree"
+                    ),
+                ):
+                    checkout_modules()
+
+    def test_architecture_inventory_rejects_symlink_roots(self) -> None:
+        for directory in ("src", "tests", "tools"):
+            with self.subTest(directory=directory):
+                root = self.root / directory
+                target = root.with_name(f"outside-{directory}")
+                root.rename(target)
+                try:
+                    root.symlink_to(target, target_is_directory=True)
+                    with self.assertRaisesRegex(ValueError, "root must be a real directory"):
+                        checkout_modules()
+                finally:
+                    root.unlink(missing_ok=True)
+                    target.rename(root)
+        self.assertEqual(checkout_modules(), self.modules)
+
+    def test_architecture_inventory_rejects_linked_files_and_nested_directories(self) -> None:
+        target = self.root / "outside"
+        target.mkdir()
+        file = target / "entry.py"
+        file.touch()
+        for directory in ("src", "tests", "tools"):
+            for name, link_to in (
+                ("alias.py", file),
+                ("dangling.py", target / "missing.py"),
+                ("linked", target),
+                ("__pycache__", target),
+            ):
+                with self.subTest(directory=directory, name=name):
+                    link = self.root / directory / name
+                    link.symlink_to(link_to, target_is_directory=link_to == target)
+                    reason = f"symlink in architecture source inventory: {directory}/{name}"
+                    try:
+                        with self.assertRaisesRegex(ValueError, re.escape(reason)):
+                            checkout_modules()
+                    finally:
+                        link.unlink()
+        self.assertEqual(checkout_modules(), self.modules)
+
+    def test_architecture_inventory_rejects_fifo_named_as_python_source(self) -> None:
+        for directory in ("src", "tests", "tools"):
+            for name in ("pipe.py", ".py"):
+                relative = Path(directory) / name
+                with self.subTest(path=relative):
+                    fifo = self.root / relative
+                    os.mkfifo(fifo)
+                    try:
+                        reason = re.escape(f"invalid architecture source: {relative}")
+                        with self.assertRaisesRegex(ValueError, f"^{reason}$"):
+                            checkout_modules()
+                    finally:
+                        fifo.unlink()
+        self.assertEqual(checkout_modules(), self.modules)
+
+
 class ArchitectureTests(unittest.TestCase):
+    modules: ClassVar[Mapping[str, Path]]
+    trees: ClassVar[Mapping[str, ast.Module]]
+    dependencies: ClassVar[Mapping[str, ImportEdges]]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        # These tests only read the checkout. Temporary inventory fixtures run
+        # separately and never reuse this per-run snapshot.
+        modules = checkout_modules()
+        trees = {
+            name: ast.parse(path.read_bytes(), filename=str(path)) for name, path in modules.items()
+        }
+        cls.modules = modules
+        cls.trees = trees
+        cls.dependencies = dependency_map(trees)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        del cls.modules, cls.trees, cls.dependencies
+        super().tearDownClass()
+
     def test_legacy_scripts_are_absent_except_ignored_bytecode(self) -> None:
         legacy = ROOT / "scripts"
         self.assertFalse(legacy.is_symlink(), "legacy scripts path is a symlink")
@@ -144,7 +301,7 @@ class ArchitectureTests(unittest.TestCase):
                 self.assertTrue(entry.is_file() and entry.suffix == ".pyc", entry.name)
 
     def test_package_initialisers_are_inert(self) -> None:
-        modules = checkout_modules()
+        modules = self.modules
         for name, path in modules.items():
             with self.subTest(module=name):
                 initialiser = path.name == "__init__.py"
@@ -152,24 +309,21 @@ class ArchitectureTests(unittest.TestCase):
                     directory = path.parent.parent if initialiser else path.parent
                     self.assertEqual(modules.get(parent), directory / "__init__.py")
                 if initialiser:
-                    tree = ast.parse(path.read_bytes(), filename=str(path))
+                    tree = self.trees[name]
                     docstrings = int(ast.get_docstring(tree, clean=False) is not None)
                     self.assertEqual(
                         len(tree.body), docstrings, "package initialiser executes code"
                     )
 
     def test_canonical_symbols_are_defined_in_their_owning_modules(self) -> None:
-        modules = checkout_modules()
         for suffix, symbols in CANONICAL.items():
             name = f"ip_geofeed.{suffix}"
             with self.subTest(module=name):
-                self.assertIn(name, modules, "missing canonical module")
-                path = modules[name]
-                tree = ast.parse(path.read_bytes(), filename=str(path))
-                self.assertLessEqual(set(symbols.split()), defined_symbols(tree))
+                self.assertIn(name, self.modules, "missing canonical module")
+                self.assertLessEqual(set(symbols.split()), defined_symbols(self.trees[name]))
 
     def test_imports_are_qualified_and_acyclic(self) -> None:
-        deps = dependency_map(checkout_modules())
+        deps = self.dependencies
         graph: dict[str, set[str]] = {name: set() for name in deps}
         for source, imports_in_source in deps.items():
             for line, target in imports_in_source:
@@ -186,7 +340,7 @@ class ArchitectureTests(unittest.TestCase):
             self.fail(f"checkout import cycle: {exc.args[1]}")
 
     def test_site_free_commands_only_reach_stdlib_and_checkout_package(self) -> None:
-        deps = dependency_map(checkout_modules())
+        deps = self.dependencies
         for entry in ("ip_geofeed.github.issues", "ip_geofeed.operations.maintenance"):
             with self.subTest(module=entry):
                 self.assertIn(entry, deps)
@@ -194,7 +348,7 @@ class ArchitectureTests(unittest.TestCase):
                 self.assertEqual(roots - sys.stdlib_module_names - {"ip_geofeed"}, set())
 
     def test_offline_validation_and_comparison_do_not_reach_live_adapters(self) -> None:
-        deps = dependency_map(checkout_modules())
+        deps = self.dependencies
         entry = "ip_geofeed.geofeed.comparison"
         self.assertIn(entry, deps)
         adapters = {"ip_geofeed.networking", "ip_geofeed.authority", "ip_geofeed.github"}
@@ -206,7 +360,7 @@ class ArchitectureTests(unittest.TestCase):
         self.assertEqual(leaks, [], "offline commands reach live adapters")
 
     def test_unprivileged_live_commands_do_not_reach_issue_mutation(self) -> None:
-        deps = dependency_map(checkout_modules())
+        deps = self.dependencies
         for entry in (
             "ip_geofeed.operations.audit",
             "ip_geofeed.operations.publication",
@@ -217,10 +371,9 @@ class ArchitectureTests(unittest.TestCase):
                 self.assertNotIn("ip_geofeed.github.issues", reachable_imports(entry, deps))
 
     def test_source_never_imports_developer_packages_outside_cli_dispatch(self) -> None:
-        modules = checkout_modules()
-        deps = dependency_map(modules)
+        deps = self.dependencies
         cli = "ip_geofeed.cli"
-        cli_tree = ast.parse(modules[cli].read_bytes(), filename=str(modules[cli]))
+        cli_tree = self.trees[cli]
         known = set(deps)
         # Only the lazy function body may load the explicit tools, not defaults,
         # decorators, module scope, or the operational dispatch branch.
@@ -232,7 +385,7 @@ class ArchitectureTests(unittest.TestCase):
             for edge in imports(statement, known)
         }
         tools = {"tools", "tools.bootstrap", "tools.live_checks", "tools.verification"}
-        for source, path in modules.items():
+        for source, path in self.modules.items():
             if not path.is_relative_to(ROOT / "src"):
                 continue
             for line, target in deps[source]:
@@ -246,7 +399,7 @@ class ArchitectureTests(unittest.TestCase):
                         )
 
     def test_domain_does_not_depend_on_adapters_or_third_party_packages(self) -> None:
-        deps = dependency_map(checkout_modules())
+        deps = self.dependencies
         domain = "ip_geofeed.domain"
         for source, imports_in_source in deps.items():
             if source.startswith(domain + "."):

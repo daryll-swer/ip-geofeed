@@ -117,6 +117,12 @@ Unavailable accepted Git data and unreadable policy are incomplete. A proven byt
 
 ## Engineering checks
 
+Read [ADR 0014](docs/adr/0014-verification-strategy.md) before changing
+the runner, coverage or architecture inventory. Use the shared strict
+walker for Python sources. A failed traversal is not an empty subtree.
+Inspect reported cache entries: bytecode is ignored but Python source
+and symlinks inside a cache are errors. Do not delete a cache blindly.
+
 Preserve structured input codes, severity and optional line numbers.
 Never parse rendered error text to decide a finding. Strict mypy includes
 `disallow_any_explicit`, `disallow_any_unimported` and `disallow_any_decorated`.
