@@ -20,6 +20,8 @@ New prefixes need not already be published or visible in BGP. Owned address spac
 
 Blank location fields are intentional for some prefixes. Postal codes and nested, more-specific location entries are preserved. Actual geographic accuracy remains the operator's responsibility.
 
+The required check validates the proposed feed even when the previous version cannot be parsed. If historical comparison is unavailable, review the file diff directly. See [the comparison decision](docs/adr/0007-independent-comparison.md).
+
 ## Local Validation
 
 Use the exact final CPython release in [`.python-version`](.python-version) with pip. From the repository root on macOS arm64 or glibc Linux x86-64:

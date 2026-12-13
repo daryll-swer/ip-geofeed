@@ -25,9 +25,10 @@ class WorkflowTests(unittest.TestCase):
             "\n  validate:\n",
             "contents: read",
             "python -I -B scripts/bootstrap.py",
-            'base=(--base "$RUNNER_TEMP/geofeed-base.csv")',
-            '.tooling/bin/python -B scripts/validate_geofeed.py geofeed.csv "${base[@]}"',
-            ".tooling/bin/python -B -W error -m unittest discover -s tests",
+            "BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}",
+            '.tooling/bin/python -B scripts/validate_geofeed.py geofeed.csv --base-revision="$BASE_SHA"',
+            ".tooling/bin/python -B -bb -X dev -X warn_default_encoding -W error "
+            "-m unittest discover -s tests",
             ".tooling/bin/ruff check scripts tests",
             ".tooling/bin/ruff format --check scripts tests",
             ".tooling/bin/mypy scripts",
@@ -35,6 +36,8 @@ class WorkflowTests(unittest.TestCase):
         ):
             self.assertIn(command, config)
         self.assertNotIn("check_authority.py", config)
+        self.assertNotIn("git cat-file", config)
+        self.assertNotIn("geofeed-base.csv", config)
         self.assertNotIn(": write", config)
         self.assertNotIn("github.token", config)
         self.assert_pinned_actions(config)
