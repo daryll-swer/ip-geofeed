@@ -12,7 +12,7 @@ The POSIX [launcher](geofeed) selects the interpreter and executes [src](src/__m
 | `audit` | `operations/publication.py` and `operations/audit.py` | Check authority, selected publications and observed route origins |
 | `verify-publication` | `operations/publication.py`, `publication/verification.py`, `publication/cache.py` | Check accepted main bytes and poll managed publications |
 | `reconcile-issue` | `github/issues.py`, `reporting.py`, `currency.py`, `client.py` | Check reports, run identity and issue state before an authorised mutation |
-| `check-runtime` | `operations/maintenance.py` | Read release evidence; never change the pin |
+| `check-runtime` | `operations/maintenance.py` | Query Python.org for stable releases; no geofeed report or pin change |
 | `ci-live` | Repository `tools/live_checks.py`, `github/currency.py` | Run isolated checks, answer trusted revision requests and export validated job outputs in CI only |
 | `bootstrap`, `test`, `check` | Repository `tools/` | Provision pinned tools or exercise offline gates |
 
@@ -34,6 +34,13 @@ candidate and delegation scopes. Sharing a lookup does not authorise a row.
 [Routing](src/ip_geofeed/authority/routing.py) checks the RIPEstat envelope and all covering payloads before deriving one typed result per route. [Evidence](src/ip_geofeed/authority/evidence.py) caches only corroborated results for the exact network within one origin's audit or discovery. [Audit](src/ip_geofeed/operations/audit.py) translates that result into zero, one or two findings. [Lease authorisation](src/ip_geofeed/authority/authorisation.py) uses the same decision on eligible supporting routes, not a requirement to announce each geographic row. See the [decision table](docs/adr/0002-independent-validation-and-publication.md#clarification-corroborating-route-evidence).
 
 ## Report handoff
+
+[ADR 0016](docs/adr/0016-publication-integrity.md) binds both local
+publication inputs to the event commit. Managed comparisons use full
+responses, not cached bodies. The first polling phase yields to
+rediscovery without reducing the revision channel's outer deadline.
+The launcher disables site packages in the CI parent from process start;
+only the credential-free live children need the ISO data.
 
 PRs run only the audit. On trusted main events the [workflow adapter](tools/live_checks.py) receives a read-only token. It checks the fixed main ref against the event SHA on demand. The audit and publication processes receive neither the credential nor the job output file path. Only publication can request a fresh verdict over an inherited socket. Local verification uses public reads. See [ADR 0011](docs/adr/0011-publication-currency.md) for budgets and failure handling.
 

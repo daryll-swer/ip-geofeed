@@ -61,7 +61,7 @@ Rerunning the publisher alone cannot reuse older
 evidence. See the [verification strategy](docs/adr/0014-verification-strategy.md)
 for what the automated checks can and cannot establish.
 
-This repository publishes CRLF line endings. Independent feeds using LF remain readable with a warning. Publication verification preserves exact file bytes and allows up to two hours for convergence; superseded revisions do not replace newer findings.
+This repository publishes CRLF line endings. Independent feeds using LF remain readable with a warning. [Publication verification](docs/adr/0016-publication-integrity.md) checks the CSV and policy against the same accepted revision. It compares full response bodies with the accepted CSV, allowing up to two hours for convergence. Superseded revisions do not replace newer findings.
 
 Pull requests run the audit without publication verification. On trusted main runs, a read-only [GitHub revision check](docs/adr/0011-publication-currency.md) confirms that the accepted commit is still current. If GitHub cannot confirm it, verification is incomplete. That alone does not indicate incorrect published bytes.
 

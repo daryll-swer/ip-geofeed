@@ -6,6 +6,8 @@ Status: Accepted. Revises the publication authentication assumption in
 [ADR 0003](0003-issue-reconciliation.md). Issue permissions and the
 [v2 evidence contract](0009-execution-evidence.md) are unchanged.
 [ADR 0012](0012-evidence-integrity.md) subsequently replaced v2 with v3.
+[ADR 0016](0016-publication-integrity.md) isolates the parent from site
+packages at startup and separates polling cutoffs from currency checks.
 
 ## Context
 

@@ -15,7 +15,7 @@ from ip_geofeed.domain.common import InputError
 from ip_geofeed.domain.networks import Network, Span, network
 from ip_geofeed.domain.policy import Policy
 from ip_geofeed.domain.reports import Report, Work
-from ip_geofeed.geofeed.files import accepted_blob, read_bounded, read_revision
+from ip_geofeed.geofeed.files import read_bounded, read_revision, require_accepted_inputs
 from ip_geofeed.geofeed.parser import Feed, Location
 from ip_geofeed.geofeed.scope import required_prefixes
 from ip_geofeed.networking.deadlines import Deadline, FetchError
@@ -141,7 +141,7 @@ class LocalInputTests(unittest.TestCase):
             patch("ip_geofeed.geofeed.files.subprocess.run", side_effect=FileNotFoundError) as git,
             self.assertRaisesRegex(InputError, "^accepted-feed-unavailable$") as accepted,
         ):
-            accepted_blob(revision)
+            require_accepted_inputs(revision, b"", b"")
         self.assertEqual(accepted.exception.severity, "incomplete")
         self.assertEqual(git.call_count, 1)
 

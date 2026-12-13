@@ -16,7 +16,7 @@ COMMANDS = (
     "check",
     "ci-live",
 )
-SITE_FREE = {"reconcile-issue", "check-runtime"}
+SITE_FREE = {"reconcile-issue", "check-runtime", "ci-live"}
 USAGE = f"usage: geofeed {{{','.join(COMMANDS)}}} ..."
 
 

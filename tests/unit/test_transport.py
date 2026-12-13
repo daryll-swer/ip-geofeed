@@ -10,14 +10,13 @@ from unittest.mock import MagicMock, Mock, patch
 
 from ip_geofeed.authority.discovery import Discovery, Selection
 from ip_geofeed.domain.networks import Span, network
-from ip_geofeed.domain.reports import Report, ReportMode, ReportStage, Work
+from ip_geofeed.domain.reports import REPORT_EXIT, Report, ReportMode, ReportStage, Work
 from ip_geofeed.github.reporting import validate_report
 from ip_geofeed.networking.addresses import dial, resolve, url_target
 from ip_geofeed.networking.deadlines import Clock, Deadline, FetchError
 from ip_geofeed.networking.http import Reader, headers, read_body
 from ip_geofeed.networking.transport import GITHUB_TOKEN_LIMIT, GitHubWireError, Response, Transport
 from ip_geofeed.operations.audit import audit_feeds
-from ip_geofeed.operations.publication import EXIT
 from ip_geofeed.publication.verification import verify_publication
 from tests.support import Timer, complete_discovery, complete_work, report_fixture
 
@@ -163,18 +162,20 @@ class TransportTests(unittest.TestCase):
 
     def test_redirect_validates_every_hop_and_never_forwards_foreign_validators(self) -> None:
         client = Transport()
-        cached = Response(200, b"cached", {"etag": '"private"'}, "https://example.org/start")
+        start = "https://example.org/start"
         with patch.object(
             client,
             "_exchange",
             side_effect=[
-                Response(302, b"", {"location": "https://another.example/feed"}, cached.url),
+                Response(302, b"", {"location": "https://another.example/feed"}, start),
                 Response(200, b"new", {}, "https://another.example/feed"),
             ],
         ) as request:
-            self.assertEqual(client.get(cached.url, Timer().deadline, cached=cached).body, b"new")
-            self.assertEqual(request.call_args_list[0].args[3], {"If-None-Match": '"private"'})
-            self.assertEqual(request.call_args_list[1].args[3], {})
+            self.assertEqual(client.get(start, Timer().deadline, fresh=True).body, b"new")
+            self.assertEqual(
+                [call.args[3] for call in request.call_args_list],
+                [{"Cache-Control": "no-cache"}] * 2,
+            )
         for redirect, code in (
             ("https://[::1]/", "non-public-address"),
             ("/start", "redirect-cycle"),
@@ -183,10 +184,10 @@ class TransportTests(unittest.TestCase):
             with patch.object(
                 client,
                 "_exchange",
-                return_value=Response(302, b"", {"location": redirect}, cached.url),
+                return_value=Response(302, b"", {"location": redirect}, start),
             ) as request:
                 with self.subTest(redirect=redirect), self.assertRaisesRegex(FetchError, code):
-                    client.get(cached.url, Timer().deadline)
+                    client.get(start, Timer().deadline, fresh=True)
                 request.assert_called_once()
 
     def test_invalid_ipv6_location_is_permanent_but_fixed_redirect_has_priority(self) -> None:
@@ -282,7 +283,7 @@ class TransportTests(unittest.TestCase):
         raw = report.serialise()
         self.assertEqual(json.loads(raw)["version"], 3)
         self.assertEqual(validate_report(raw, "audit", REVISION), "incomplete")
-        self.assertEqual(EXIT[report.outcome], 2)
+        self.assertEqual(REPORT_EXIT[report.outcome], 2)
         self.assertEqual(report.findings[0]["code"], "unsafe-https-url")
         self.assertNotIn("diagnostic-marker", raw)
 
@@ -317,7 +318,7 @@ class TransportTests(unittest.TestCase):
         raw = report.serialise()
         self.assertEqual(json.loads(raw)["version"], 3)
         self.assertEqual(validate_report(raw, "publication", REVISION), "incomplete")
-        self.assertEqual(EXIT[report.outcome], 2)
+        self.assertEqual(REPORT_EXIT[report.outcome], 2)
         self.assertEqual(
             report.findings,
             ({"stage": "publication", "severity": "incomplete", "code": "unsafe-https-url"},),
@@ -382,11 +383,17 @@ class TransportTests(unittest.TestCase):
                     expected,
                 )
                 self.assertEqual(validate_report(raw, mode, REVISION), "incomplete")
-                self.assertEqual(EXIT[report.outcome], 2)
+                self.assertEqual(REPORT_EXIT[report.outcome], 2)
 
     def test_conditional_hit_and_transient_retry_budget(self) -> None:
         client = Transport()
-        saved = Response(200, b"\r\n", {"etag": '"seen"'}, "https://example.org/")
+        url = "https://example.org/"
+        with (
+            patch.object(client, "_exchange", return_value=Response(304, b"", {}, url)) as request,
+            self.assertRaisesRegex(FetchError, "^unexpected-not-modified$"),
+        ):
+            client.get(url, Timer().deadline, fresh=True)
+        request.assert_called_once()
         timer = Timer()
         with patch.object(
             client,
@@ -394,10 +401,10 @@ class TransportTests(unittest.TestCase):
             side_effect=[
                 FetchError("retry", transient=True),
                 FetchError("retry", transient=True),
-                Response(304, b"", {}, saved.url),
+                Response(200, b"\r\n", {}, url),
             ],
         ) as request:
-            self.assertEqual(client.get(saved.url, timer.deadline, cached=saved).body, b"\r\n")
+            self.assertEqual(client.get(url, timer.deadline, fresh=True).body, b"\r\n")
             self.assertEqual(request.call_count, 3)
             self.assertEqual(timer.tick, 3)
 

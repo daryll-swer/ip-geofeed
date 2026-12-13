@@ -10,9 +10,8 @@ from ip_geofeed.domain.reports import Report, ReportOutcome, StageReason, StageS
 from ip_geofeed.geofeed.parser import parse_feed
 from ip_geofeed.networking.deadlines import Deadline, FetchError
 from ip_geofeed.networking.transport import Transport
-from ip_geofeed.publication.cache import BACKOFF_CAP, ResponseCache, cache_delay
+from ip_geofeed.publication.cache import BACKOFF_CAP, cache_delay
 
-WINDOW = 2 * 60 * 60
 _DISCOVERY_REFRESH_RESERVE = 10 * 60
 _CURRENCY_INTERVAL = 120
 _STAGE: Final = "publication"
@@ -38,7 +37,6 @@ class _Poll:
     deadline: Deadline
     report: Report
     final_currency: _Current | None = None
-    cache: ResponseCache = field(default_factory=ResponseCache)
     results: dict[str, _PollResult] = field(default_factory=dict)
 
     def guard(self, *, final: bool = False) -> bool:
@@ -78,10 +76,10 @@ class _Poll:
             selected = Discovery(())
         return selected.managed
 
-    def fetch(self, url: str) -> _PollResult:
-        cached = self.cache.get(url)
+    def fetch(self, url: str, budget: Deadline) -> _PollResult:
         try:
-            response = self.transport.get(url, self.deadline, cached=cached)
+            response = self.transport.get(url, budget, fresh=True)
+            budget.remaining()
         except OSError:
             return _PollResult("incomplete", "network-io-unavailable")
         except FetchError as exc:
@@ -91,13 +89,12 @@ class _Poll:
             if response.status != 200:
                 delay = cache_delay(response, self.deadline.clock.wall())
                 return _PollResult("failure", "publication-http-status", delay)
-            self.cache.store(url, response)
             delay = cache_delay(response, self.deadline.clock.wall())
             if response.body == self.expected:
                 return _PollResult("pass", cache_delay=delay)
             byte_mismatch = True
             try:
-                parse_feed(response.body, own=True, check_budget=self.deadline.remaining)
+                parse_feed(response.body, own=True, check_budget=budget.remaining)
             except InputError as exc:
                 verdict = _PollResult(
                     exc.severity,
@@ -107,19 +104,24 @@ class _Poll:
                 )
             else:
                 verdict = _PollResult("failure", "publication-byte-mismatch", delay)
-            self.deadline.remaining()
+            budget.remaining()
         except FetchError as exc:
             return _PollResult("incomplete", exc.code, byte_mismatch=byte_mismatch)
         return verdict
 
-    def poll(self, urls: set[str]) -> bool:
+    def poll(self, urls: set[str], budget: Deadline) -> bool:
+        # Only the current sweep can prove a result. Attempts remain distinct
+        # across sweeps until rediscovery replaces the selection.
+        self.results.clear()
         for url in sorted(urls):
+            if budget.clock.now() >= budget.end:
+                break
             if not self.guard():
                 return False
-            if self.deadline.clock.now() >= self.deadline.end:
+            if budget.clock.now() >= budget.end:
                 break
             self.report.attempt(_STAGE, url)
-            self.results[url] = self.fetch(url)
+            self.results[url] = self.fetch(url, budget)
         return True
 
     def matched(self, urls: set[str]) -> bool:
@@ -186,6 +188,13 @@ class _Poll:
         self.report.start(_STAGE, urls)
         return True
 
+    def select(self) -> set[str] | None:
+        # A regular currency check still uses the true deadline and IPC budget.
+        if not self.guard():
+            return None
+        urls = self.discover()
+        return urls if self.plan(urls) else None
+
 
 def verify_publication(
     expected: bytes,
@@ -199,32 +208,30 @@ def verify_publication(
 ) -> None:
     """Poll managed publications and refresh discovery before final mismatch findings."""
     poll = _Poll(expected, discovery, current, transport, deadline, report, final_currency)
-    refresh_at = deadline.end - min(
+    refresh_at: float | None = deadline.end - min(
         _DISCOVERY_REFRESH_RESERVE, (deadline.end - deadline.clock.now()) / 4
     )
-    refreshed = False
-    if not poll.guard():
-        return
-    urls = poll.discover()
+    urls = poll.select()
     backoff = 60
-    if not poll.plan(urls):
+    if urls is None:
         return
-    while True:
-        if not poll.poll(urls) or poll.matched(urls):
+    while (now := deadline.clock.now()) < deadline.end:
+        if refresh_at is not None and now >= refresh_at:
+            urls = poll.select()
+            if urls is None:
+                return
+            refresh_at = None
+        budget = deadline if refresh_at is None else Deadline(deadline.clock, refresh_at)
+        if not poll.poll(urls, budget):
             return
         now = deadline.clock.now()
-        if now >= deadline.end:
-            break
-        if not refreshed and now >= refresh_at:
-            urls = poll.discover()
-            refreshed = True
-            poll.cache.retain(urls)
-            if not poll.plan(urls):
-                return
+        if now >= budget.end:
             continue
-        if refreshed and deadline.end - now <= 60:
+        if poll.matched(urls):
+            return
+        if refresh_at is None and deadline.end - now <= 60:
             break
-        if not poll.wait(now, backoff, None if refreshed else refresh_at):
+        if not poll.wait(now, backoff, refresh_at):
             return
         backoff = min(BACKOFF_CAP, backoff * 2)
-    poll.finish(urls, refreshed=refreshed)
+    poll.finish(urls, refreshed=refresh_at is None)

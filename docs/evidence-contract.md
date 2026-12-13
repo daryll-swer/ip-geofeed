@@ -41,13 +41,17 @@ for interruption, blocked dependencies and stale revisions.
 
 | Stage | Required evidence | Legitimate exception |
 | --- | --- | --- |
-| Input, both | One candidate and policy; accepted Git bytes for publication | Invalid input fails; unreadable input is incomplete. Both block dependants. |
+| Input, both | One candidate and policy; both must match the same Git revision for publication | Invalid or mismatched input fails; unavailable evidence is incomplete. Both block dependants. |
 | BGP, audit | One validated snapshot, including every returned row | Unavailable is incomplete. Continue independent work. |
 | RPKI, audit | One result per distinct observed origin prefix, not per path or candidate | No observed routes: warning and skip. Unavailable BGP: blocked. |
 | Authority, both | Union of candidate and delegated prefixes, up to 1,024; all applicable registration cells per prefix | Publication can stop before discovery if currency is lost. Partial discovery is not complete. |
 | Feeds, audit | Every distinct selected URL, including applicable delegated scopes | No selected URLs after discovery or unavailable discovery without usable selections |
 | Currency, publication | Current accepted revision at the required [checkpoints](adr/0011-publication-currency.md); public counts describe the latest guard | A different confirmed head supersedes. No answer is incomplete. |
-| Publication | Every distinct managed URL from the final discovery, compared byte-for-byte | Blocked authority, supersession or a warning for a proven empty managed set |
+| Publication | Every distinct managed URL from the final discovery; a pass requires full matching bodies in one sweep and final currency | Blocked authority, supersession or a warning for a proven empty managed set |
+
+See [ADR 0016](adr/0016-publication-integrity.md) for the rediscovery
+reserve and full-body rule. A 304 cannot stand in for bytes. A failed
+download cannot complete a comparison using an earlier response.
 
 Discovery requires `0 <= managed_urls <= selected_urls <= 4096`. Audit
 uses `selected_urls`; publication uses `managed_urls`. Changing the

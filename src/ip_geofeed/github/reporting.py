@@ -55,6 +55,7 @@ _AUTHORITY_INFO = {
 }
 _UNREADABLE = {
     "accepted-feed-unavailable",
+    "accepted-policy-unavailable",
     "input-size-limit",
     "local-file-unavailable",
     "policy-entry-limit",
@@ -62,6 +63,12 @@ _UNREADABLE = {
     "policy-unavailable",
     "record-size-limit",
     "row-count-limit",
+}
+_REVISION_INPUT_CODES = {
+    "accepted-feed-unavailable",
+    "accepted-policy-unavailable",
+    "candidate-not-accepted-revision",
+    "policy-not-accepted-revision",
 }
 _RESERVED_FINDINGS: dict[str, tuple[ReportStage, ReportSeverity]] = {
     OWNED_UNDISCOVERABLE: ("authority", "warning"),
@@ -73,6 +80,7 @@ _RESERVED_FINDINGS: dict[str, tuple[ReportStage, ReportSeverity]] = {
     "publication-http-status": ("publication", "failure"),
     "publication-final-check-unavailable": ("publication", "incomplete"),
     "candidate-not-accepted-revision": ("input", "failure"),
+    "policy-not-accepted-revision": ("input", "failure"),
 }
 _SKIPS = {
     StageReason.INVALID_INPUT,
@@ -237,12 +245,10 @@ def _ordinary_finding(finding: Finding, execution: Execution) -> bool:
 
 def _finding_code_fits(finding: Finding, mode: ReportMode) -> bool:
     code = finding.code
+    if code in _REVISION_INPUT_CODES and (mode != "publication" or finding.prefix is not None):
+        return False
     if code in _UNREADABLE:
         return (finding.stage, finding.severity, finding.prefix) == ("input", "incomplete", None)
-    if code == "candidate-not-accepted-revision" and (
-        mode != "publication" or finding.prefix is not None
-    ):
-        return False
     expected = _RESERVED_FINDINGS.get(code)
     return expected is None or (finding.stage, finding.severity) == expected
 

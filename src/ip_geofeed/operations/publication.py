@@ -12,8 +12,23 @@ from ip_geofeed.authority.evidence import Evidence
 from ip_geofeed.domain.common import InputError
 from ip_geofeed.domain.networks import Network
 from ip_geofeed.domain.policy import Policy
-from ip_geofeed.domain.reports import SHA, STAGES, Report, ReportMode, StageReason
-from ip_geofeed.geofeed.files import POLICY_PATH, accepted_blob, load_policy, read_bounded
+from ip_geofeed.domain.reports import (
+    PUBLICATION_WINDOW,
+    REPORT_EXIT,
+    SHA,
+    STAGES,
+    Report,
+    ReportMode,
+    StageReason,
+)
+from ip_geofeed.geofeed.files import (
+    POLICY_PATH,
+    load_policy,
+    parse_policy,
+    read_bounded,
+    read_policy,
+    require_accepted_inputs,
+)
 from ip_geofeed.geofeed.parser import Feed, parse_feed
 from ip_geofeed.geofeed.scope import required_prefixes
 from ip_geofeed.github.currency import PUBLICATION_REPOSITORY, current_main, repository_name
@@ -21,10 +36,9 @@ from ip_geofeed.github.ref_channel import MainRefChecks, inherited_main_ref
 from ip_geofeed.networking.deadlines import Clock, Deadline, FetchError
 from ip_geofeed.networking.transport import Transport
 from ip_geofeed.operations.audit import audit
-from ip_geofeed.publication.verification import WINDOW, verify_publication
+from ip_geofeed.publication.verification import verify_publication
 
 AUDIT_SECONDS = 15 * 60
-EXIT = {"pass": 0, "warning": 0, "failure": 1, "incomplete": 2, "superseded": 3}
 _ASN = "149794"
 
 
@@ -99,6 +113,18 @@ def _discover_publication(
     return discover(feed, policy, evidence, budget, status, origins, required=required)
 
 
+def _read_inputs(
+    mode: ReportMode, args: _Arguments, deadline: Deadline
+) -> tuple[Policy, bytes, Feed]:
+    policy_raw = read_policy(args.policy) if mode == "publication" else None
+    policy = load_policy(args.policy) if policy_raw is None else parse_policy(policy_raw)
+    raw = read_bounded(args.geofeed)
+    feed = parse_feed(raw, own=True, check_budget=deadline.remaining)
+    if policy_raw is not None:
+        require_accepted_inputs(args.revision or "", raw, policy_raw)
+    return policy, raw, feed
+
+
 def _local_input(
     mode: ReportMode, args: _Arguments, deadline: Deadline, report: Report
 ) -> tuple[Policy, bytes, Feed] | None:
@@ -106,11 +132,7 @@ def _local_input(
     report.attempt("input", "candidate")
     blocked: StageReason | None = None
     try:
-        policy = load_policy(args.policy)
-        raw = read_bounded(args.geofeed)
-        feed = parse_feed(raw, own=True, check_budget=deadline.remaining)
-        if mode == "publication" and (args.revision is None or raw != accepted_blob(args.revision)):
-            raise InputError("candidate-not-accepted-revision")
+        policy, raw, feed = _read_inputs(mode, args, deadline)
         for code, _ in feed.warnings:
             report.add("input", "warning", code)
     except OSError:
@@ -183,7 +205,9 @@ def main(mode: ReportMode, argv: list[str]) -> int:
     args = _arguments(mode, argv)
     report = Report(mode, args.revision)
     clock = Clock()
-    deadline = Deadline(clock, clock.now() + (AUDIT_SECONDS if mode == "audit" else WINDOW))
+    deadline = Deadline(
+        clock, clock.now() + (AUDIT_SECONDS if mode == "audit" else PUBLICATION_WINDOW)
+    )
     with (
         inherited_main_ref(deadline) if mode == "publication" else nullcontext((deadline, None))
     ) as (
@@ -195,4 +219,4 @@ def main(mode: ReportMode, argv: list[str]) -> int:
             _run_checks(mode, args, candidate, budget, report, current)
     snapshot = report.snapshot()
     print(snapshot.serialise())
-    return EXIT[snapshot.outcome]
+    return REPORT_EXIT[snapshot.outcome]

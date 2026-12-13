@@ -17,6 +17,7 @@ from ip_geofeed.domain.policy import Policy
 from ip_geofeed.domain.reports import (
     MAX_FINDINGS,
     MAX_REPORT_CHARS,
+    PUBLICATION_WINDOW,
     Report,
     ReportMode,
     ReportSeverity,
@@ -36,11 +37,12 @@ from ip_geofeed.github.issues import (
     main,
 )
 from ip_geofeed.github.reporting import decode_report, validate_report
-from ip_geofeed.networking.deadlines import Clock, Deadline
-from ip_geofeed.networking.transport import Response
+from ip_geofeed.networking.addresses import Target
+from ip_geofeed.networking.deadlines import Clock, Deadline, FetchError
+from ip_geofeed.networking.transport import Response, Transport
 from ip_geofeed.operations.audit import audit
 from ip_geofeed.operations.publication import main as run_live_check
-from ip_geofeed.publication.verification import WINDOW, _Poll, verify_publication
+from ip_geofeed.publication.verification import _Poll, verify_publication
 from ip_geofeed.runtime import ROOT, STRICT_FLAGS
 from tests.support import (
     OBSERVATION_TIME,
@@ -77,7 +79,125 @@ def discover_url(url: str, report: Report) -> Discovery:
     )
 
 
+def two_managed(_deadline: Deadline, report: Report) -> Discovery:
+    complete_discovery(report, 2, 2)
+    prefix = network("8.8.8.0/24")
+    span = Span.of(prefix)
+    return Discovery(tuple(Selection(prefix, span, span, url, False) for url in (URL, NEW_URL)))
+
+
 class PublicationTests(unittest.TestCase):
+    def test_weak_revalidation_cannot_combine_old_bytes_with_a_caught_up_url(self) -> None:
+        timer = Timer(240)
+        seen: list[tuple[str, dict[str, str]]] = []
+
+        def exchange(
+            target: Target, _budget: Deadline, _limit: int, headers: dict[str, str]
+        ) -> Response:
+            seen.append((target.url, headers))
+            if target.url == URL:
+                if "If-None-Match" in headers or "If-Modified-Since" in headers:
+                    return Response(304, b"", {}, URL)
+                return Response(
+                    200,
+                    EXPECTED if timer.tick == 0 else STALE,
+                    {"etag": 'W/"unchanged"', "last-modified": "Sun, 01 Jan 2023 00:00:00 GMT"},
+                    URL,
+                )
+            return Response(200, STALE if timer.tick == 0 else EXPECTED, {}, target.url)
+
+        transport = Transport()
+        with patch.object(transport, "_exchange", side_effect=exchange):
+            verify_publication(
+                EXPECTED, two_managed, lambda _: True, transport, timer.deadline, self.report
+            )
+        self.assertEqual(
+            validate_report(self.report.serialise(), "publication", REVISION), "failure"
+        )
+        self.assertIn("publication-byte-mismatch", {row["code"] for row in self.report.findings})
+        self.assertTrue(seen)
+        self.assertTrue(all(headers == {"Cache-Control": "no-cache"} for _, headers in seen))
+
+    def test_two_slow_urls_cannot_spend_the_rediscovery_reserve(self) -> None:
+        timer = Timer(240)
+        discoveries: list[float] = []
+        downloads: list[tuple[str, float, float]] = []
+
+        def discover(budget: Deadline, report: Report) -> Discovery:
+            self.assertEqual(budget.end, 240)
+            discoveries.append(timer.tick)
+            if len(discoveries) == 1:
+                timer.sleep(160)
+                return two_managed(budget, report)
+            return discover_url(DELEGATED_URL, report)
+
+        def fetch(url: str, budget: Deadline, **_kwargs: object) -> Response:
+            downloads.append((url, timer.tick, budget.end))
+            if url != DELEGATED_URL:
+                timer.sleep(min(14, budget.remaining()))
+                budget.remaining()
+            return Response(200, STALE if url != DELEGATED_URL else EXPECTED, {}, url)
+
+        def current(budget: Deadline) -> bool:
+            self.assertEqual(budget.end, 240)
+            return True
+
+        self.transport.get.side_effect = fetch
+        verify_publication(EXPECTED, discover, current, self.transport, timer.deadline, self.report)
+        self.assertEqual(discoveries, [0, 180])
+        self.assertEqual(
+            downloads, [(URL, 160, 180), (NEW_URL, 174, 180), (DELEGATED_URL, 180, 240)]
+        )
+        self.assertEqual(validate_report(self.report.serialise(), "publication", REVISION), "pass")
+
+    def test_currency_guard_crossing_cutoff_never_fetches_the_obsolete_next_url(self) -> None:
+        for after_cutoff in ("current", "unavailable", "superseded"):
+            with self.subTest(currency=after_cutoff):
+                self.verify_cutoff_currency(after_cutoff)
+
+    def verify_cutoff_currency(self, after_cutoff: str) -> None:
+        timer = Timer(240)
+        discoveries: list[float] = []
+        checks: list[float] = []
+        report = Report("publication", REVISION)
+        complete_work(report, "input")
+
+        def discover(budget: Deadline, status: Report) -> Discovery:
+            discoveries.append(timer.tick)
+            if len(discoveries) == 1:
+                timer.sleep(170)
+                return two_managed(budget, status)
+            return discover_url(DELEGATED_URL, status)
+
+        def current(budget: Deadline) -> bool:
+            self.assertEqual(budget.end, 240)
+            checks.append(timer.tick)
+            if len(checks) == 3:
+                timer.sleep(12)
+            if len(checks) == 4 and after_cutoff == "unavailable":
+                raise FetchError("main-reference-unavailable")
+            return len(checks) != 4 or after_cutoff != "superseded"
+
+        transport = Mock()
+        transport.get.return_value = Response(200, EXPECTED, {}, URL)
+        verify_publication(EXPECTED, discover, current, transport, timer.deadline, report)
+        checked = validate_report(report.serialise(), "publication", REVISION)
+        self.assertEqual(checks[:4], [0, 170, 170, 182])
+        if after_cutoff == "current":
+            self.assertEqual(discoveries, [0, 182])
+            self.assertEqual(
+                [call.args[0] for call in transport.get.call_args_list], [URL, DELEGATED_URL]
+            )
+            self.assertEqual(report.stages["publication"].work, Work(1, 1, 1))
+            self.assertEqual(checked, "pass")
+        else:
+            self.assertEqual(discoveries, [0])
+            transport.get.assert_called_once()
+            self.assertEqual(report.stages["publication"].work, Work(2, 1, 0))
+            self.assertEqual(
+                checked, "incomplete" if after_cutoff == "unavailable" else "superseded"
+            )
+
     def test_late_feed_oserror_returns_receiver_valid_incomplete_report(self) -> None:
         prefix = network("8.8.8.0/24")
         registration = Registration(Span.of(prefix), "ORG-OWNER", (URL,))
@@ -122,7 +242,7 @@ class PublicationTests(unittest.TestCase):
             self.assertEqual(stdout.getvalue(), raw)
 
     def setUp(self) -> None:
-        self.timer = Timer(WINDOW)
+        self.timer = Timer(PUBLICATION_WINDOW)
         self.report = Report("publication", REVISION)
         complete_work(self.report, "input")
         self.transport = Mock()
@@ -188,7 +308,12 @@ class PublicationTests(unittest.TestCase):
                 current = Mock()
                 clock = Clock(now, sleep)
                 poll = _Poll(
-                    EXPECTED, Mock(), current, self.transport, Deadline(clock, WINDOW), self.report
+                    EXPECTED,
+                    Mock(),
+                    current,
+                    self.transport,
+                    Deadline(clock, PUBLICATION_WINDOW),
+                    self.report,
                 )
                 self.assertTrue(poll.wait(0, 60, None))
                 sleep.assert_called_once_with(0.25)
@@ -204,7 +329,7 @@ class PublicationTests(unittest.TestCase):
                     Mock(),
                     current,
                     self.transport,
-                    Deadline(Clock(Mock(return_value=now), sleep), WINDOW),
+                    Deadline(Clock(Mock(return_value=now), sleep), PUBLICATION_WINDOW),
                     self.report,
                 )
                 self.assertTrue(poll.wait(0, 60, 30))
@@ -232,9 +357,8 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(validate_report(self.report.serialise(), "publication", REVISION), "pass")
         self.assertEqual(self.transport.get.call_count, 2)
         self.assertEqual(self.report.stages["publication"].work, Work(1, 1, 1))
-        self.assertIsNone(self.transport.get.call_args_list[0].kwargs["cached"])
-        self.assertEqual(
-            self.transport.get.call_args_list[1].kwargs["cached"].headers["etag"], '"old"'
+        self.assertTrue(
+            all(call.kwargs == {"fresh": True} for call in self.transport.get.call_args_list)
         )
         discover.assert_called_once()
         self.assertEqual(self.timer.tick, 60)
@@ -258,7 +382,7 @@ class PublicationTests(unittest.TestCase):
                 )
             )
 
-        def fetch(url: str, _deadline: Deadline, *, cached: Response | None) -> Response:
+        def fetch(url: str, _deadline: Deadline, *, fresh: bool) -> Response:
             return Response(
                 200,
                 STALE,
@@ -279,9 +403,9 @@ class PublicationTests(unittest.TestCase):
         )
         self.assertEqual(self.report.outcome, "failure")
         self.assertIn("publication-byte-mismatch", {item["code"] for item in self.report.findings})
-        self.assertEqual(discovery_times, [0.0, WINDOW - 600])
-        self.assertGreaterEqual(self.timer.tick, WINDOW - 60)
-        self.assertLess(self.timer.tick, WINDOW)
+        self.assertEqual(discovery_times, [0.0, PUBLICATION_WINDOW - 600])
+        self.assertGreaterEqual(self.timer.tick, PUBLICATION_WINDOW - 60)
+        self.assertLess(self.timer.tick, PUBLICATION_WINDOW)
         self.assertTrue(
             all(
                 call.args[0] in {URL, URL + "/extra", NEW_URL}
@@ -294,11 +418,11 @@ class PublicationTests(unittest.TestCase):
         first_new = next(
             call for call in self.transport.get.call_args_list if call.args[0] == NEW_URL
         )
-        self.assertIsNone(first_new.kwargs["cached"])
+        self.assertEqual(first_new.kwargs, {"fresh": True})
 
     def test_whole_window_bounds_initial_discovery_and_final_fetch(self) -> None:
         def too_slow(deadline: Deadline, report: Report) -> Discovery:
-            self.timer.sleep(WINDOW)
+            self.timer.sleep(PUBLICATION_WINDOW)
             deadline.remaining()
             return discover_url(URL, report)
 
@@ -307,12 +431,12 @@ class PublicationTests(unittest.TestCase):
         )
         self.assertEqual(self.report.outcome, "incomplete")
         self.transport.get.assert_not_called()
-        self.timer = Timer(WINDOW)
+        self.timer = Timer(PUBLICATION_WINDOW)
         self.report = Report("publication", REVISION)
         complete_work(self.report, "input")
 
-        def fetch(url: str, deadline: Deadline, *, cached: Response | None) -> Response:
-            if self.timer.tick >= WINDOW - 600:
+        def fetch(url: str, deadline: Deadline, *, fresh: bool) -> Response:
+            if self.timer.tick >= PUBLICATION_WINDOW - 600:
                 self.timer.sleep(deadline.remaining())
                 deadline.remaining()
             return Response(200, STALE, {}, url)
@@ -327,7 +451,7 @@ class PublicationTests(unittest.TestCase):
             self.report,
         )
         self.assertEqual(self.report.outcome, "incomplete")
-        self.assertEqual(self.timer.tick, WINDOW)
+        self.assertEqual(self.timer.tick, PUBLICATION_WINDOW)
 
     def test_superseded_during_poll_cannot_pass(self) -> None:
         self.transport.get.return_value = Response(200, STALE, {}, URL)
@@ -401,7 +525,7 @@ class PublicationTests(unittest.TestCase):
             self.report,
         )
 
-        self.assertEqual(self.timer.tick, WINDOW)
+        self.assertEqual(self.timer.tick, PUBLICATION_WINDOW)
         self.assertEqual(self.report.stages["currency"].work, Work(1, 1, 1))
         self.assertEqual(self.report.stages["publication"].work, Work(1, 1, 0))
         self.assertEqual(

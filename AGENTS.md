@@ -74,6 +74,13 @@ of feed and delegated prefixes. Matching reports can both be wrong.
 Preserve valid sibling diagnostics. Locate I/O failures at the failing
 operation; only transport construction is a transport setup failure.
 
+For [publication](docs/adr/0016-publication-integrity.md), check both Git
+blobs. A policy-only change can block verification even with identical
+CSV data. Distinguish missing accepted bytes from confirmed drift. An
+unexpected 304 is incomplete, never a match. Check early download
+deadlines separately from revision confirmation and the outer deadline.
+For any 5xx issue mutation inspect read-back before taking further action.
+
 For input or resource errors, see [ADR 0013](docs/adr/0013-error-boundaries.md).
 Check file type before content. For discovery, count distinct candidate and
 delegation prefixes before diagnosing the scope limit. A malformed redirect
@@ -117,7 +124,7 @@ Only with approval for external checks:
 ./geofeed check-runtime
 ```
 
-Publication requires the accepted main commit and identical local CSV bytes. Never use it to claim an uncommitted candidate is published. Local verification stays anonymous. Only the trusted main `ci-live` step receives `GH_REF_TOKEN`; never pass it to PRs, child commands, Git or feed fetches. Only the separate publisher receives `GH_ISSUE_TOKEN` and runs `./geofeed reconcile-issue --apply`. Never fall back to anonymous CI publication.
+Publication requires both local CSV and policy bytes to match the same accepted main commit, even with override paths. See [ADR 0016](docs/adr/0016-publication-integrity.md). Local verification stays anonymous. Only the trusted main `ci-live` step receives `GH_REF_TOKEN`; never pass it to PRs, child commands, Git or feed fetches. Only the separate publisher receives `GH_ISSUE_TOKEN` and runs `./geofeed reconcile-issue --apply`. Never fall back to anonymous CI publication.
 
 For structured reports, exit codes are 0 for pass/warning, 1 for failure, 2 for incomplete and 3 for superseded. Inspect stages and findings too. Both evaluated commands produce one JSON line on stdout; diagnostics belong on stderr. Argument and runtime errors can occur before a report exists. Never reuse a previous report or redirect output over input files. Migrate or roll back producer, workflow adapter and publisher together.
 
@@ -166,7 +173,7 @@ Read the **Python maintenance** job summary as well as its conclusion. A newer s
 
 Use `./geofeed test` for all suites or select one or more of `unit`, `properties`, `integration` and `contracts`. Run `./geofeed check` before submission. This adds pinned Ruff lint and format checks, strict mypy over production, tooling and tests, actionlint and a limited pattern scan. It does not replace `./geofeed validate`, reviewing the staged diff or checking for sensitive data manually.
 
-Keep `-I -B -bb -X dev -X warn_default_encoding -W error` on project Python entry points, plus `-S` for publisher and release discovery. Do not suppress warnings or reduce coverage floors to get a pass. See [ADR 0005](docs/adr/0005-strict-verification.md).
+Keep `-I -B -bb -X dev -X warn_default_encoding -W error` on project Python entry points, plus `-S` for the CI parent, publisher and release discovery. The audit and publication children still need site packages. Do not suppress warnings or reduce coverage floors to get a pass. See [ADR 0005](docs/adr/0005-strict-verification.md).
 
 Both `test` and `check` require a Git checkout. For discovery failures, compare `git ls-files -- tests` with the working tree. Check regular package initialisers, suite placement, unique case IDs and import errors. Review deleted methods and staged removals against the previous revision. Keep fixtures offline. Do not add the checkout root to `sys.path`, follow a symlink to find tests or use a custom `load_tests` hook to replace cases.
 

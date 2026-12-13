@@ -17,7 +17,14 @@ from types import FrameType
 from typing import Literal
 
 from ip_geofeed.domain.observations import EvaluationWindow
-from ip_geofeed.domain.reports import MAX_REPORT_CHARS, SHA, RunBinding, StageState
+from ip_geofeed.domain.reports import (
+    MAX_REPORT_CHARS,
+    PUBLICATION_WINDOW,
+    REPORT_EXIT,
+    SHA,
+    RunBinding,
+    StageState,
+)
 from ip_geofeed.geofeed.scope import revision_authority
 from ip_geofeed.github.client import ApiError, Operation, Receipt
 from ip_geofeed.github.currency import (
@@ -45,8 +52,6 @@ from ip_geofeed.github.reporting import (
 )
 from ip_geofeed.networking.deadlines import Clock, Deadline, FetchError
 from ip_geofeed.networking.transport import Transport, validate_github_token
-from ip_geofeed.operations.publication import EXIT
-from ip_geofeed.publication.verification import WINDOW
 from ip_geofeed.runtime import ROOT
 
 type Mode = Literal["audit", "publication"]
@@ -133,7 +138,7 @@ def _report(
     if not line.isprintable() or " " in line:
         raise ValueError
     report = decode_report(line, mode, revision)
-    if EXIT[report.outcome] != status:
+    if REPORT_EXIT[report.outcome] != status:
         raise ValueError
     if report.observations is not None and (
         audit_window is None
@@ -404,7 +409,7 @@ def _checks(event: str, revision: str, output: Path, token: str | None, run: Run
                     Transport(),
                     token or "",
                     revision,
-                    Deadline(clock, clock.now() + WINDOW),
+                    Deadline(clock, clock.now() + PUBLICATION_WINDOW),
                     _stderr,
                 )
             except FetchError as exc:

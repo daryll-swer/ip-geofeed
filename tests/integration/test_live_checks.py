@@ -17,6 +17,8 @@ from ip_geofeed.cli import COMMANDS
 from ip_geofeed.domain.reports import (
     MAX_FINDINGS,
     MAX_REPORT_CHARS,
+    PUBLICATION_WINDOW,
+    REPORT_EXIT,
     Report,
     ReportMode,
     ReportOutcome,
@@ -24,8 +26,7 @@ from ip_geofeed.domain.reports import (
     StageReason,
 )
 from ip_geofeed.github.reporting import validate_report
-from ip_geofeed.operations.publication import AUDIT_SECONDS, EXIT
-from ip_geofeed.publication.verification import WINDOW
+from ip_geofeed.operations.publication import AUDIT_SECONDS
 from ip_geofeed.runtime import STRICT_FLAGS
 from tests.support import complete_discovery, complete_work, report_fixture, report_window
 from tools import live_checks
@@ -120,6 +121,7 @@ _FAKE_ADAPTER = """\
 import json
 import os
 import signal
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
@@ -128,6 +130,9 @@ from ip_geofeed.networking.transport import Response
 from ip_geofeed.runtime import load_checkout_package
 load_checkout_package("tools")
 from tools import live_checks
+
+assert sys.flags.no_site
+assert "site" not in sys.modules and "pycountry" not in sys.modules
 
 class FakeTransport:
     def github_exchange(self, path, budget, token, *, method, payload, limit):
@@ -258,7 +263,7 @@ class LiveChecksTests(unittest.TestCase):
         argv: tuple[str, ...] = (),
     ) -> subprocess.CompletedProcess[bytes]:
         return subprocess.run(  # noqa: S603 - pinned interpreter, checkout adapter, local fake child.
-            [sys.executable, *STRICT_FLAGS, str(self.src), "ci-live", *argv],
+            [sys.executable, *STRICT_FLAGS, "-S", str(self.src), "ci-live", *argv],
             cwd=cwd or self.work,
             env=self.environment
             | (env or {})
@@ -278,8 +283,11 @@ class LiveChecksTests(unittest.TestCase):
         )
 
     def test_adapter_matches_producer_commands_size_fields_and_exit_contract(self) -> None:
+        self.assertEqual(
+            REPORT_EXIT, {"pass": 0, "warning": 0, "failure": 1, "incomplete": 2, "superseded": 3}
+        )
         self.assertGreater(live_checks.CHECK_SECONDS["audit"], AUDIT_SECONDS)
-        self.assertGreater(live_checks.CHECK_SECONDS["publication"], WINDOW)
+        self.assertGreater(live_checks.CHECK_SECONDS["publication"], PUBLICATION_WINDOW)
         self.assertEqual(
             live_checks.COMMANDS, {"audit": "audit", "publication": "verify-publication"}
         )
@@ -581,7 +589,7 @@ class LiveChecksTests(unittest.TestCase):
         self.reply("verify-publication", line(report_fields("publication")))
         self.reference_mode("wait")
         with subprocess.Popen(  # noqa: S603 - fixed test interpreter and local adapter.
-            [sys.executable, *STRICT_FLAGS, str(self.src), "ci-live"],
+            [sys.executable, *STRICT_FLAGS, "-S", str(self.src), "ci-live"],
             cwd=self.work,
             env=self.environment | TRUSTED_AUTH,
             stdout=subprocess.PIPE,
@@ -617,13 +625,16 @@ class LiveChecksTests(unittest.TestCase):
                 self.invocations.unlink(missing_ok=True)
                 audit = line(report_fields(outcome=audit_outcome))
                 publication = line(report_fields("publication", publication_outcome))
-                self.reply("audit", audit, status=EXIT[audit_outcome])
-                self.reply("verify-publication", publication, status=EXIT[publication_outcome])
+                self.reply("audit", audit, status=REPORT_EXIT[audit_outcome])
+                self.reply(
+                    "verify-publication", publication, status=REPORT_EXIT[publication_outcome]
+                )
 
                 result = self.adapter(TRUSTED_AUTH | {"GITHUB_EVENT_NAME": event})
 
                 self.assertEqual(
-                    result.returncode, max(EXIT[audit_outcome], EXIT[publication_outcome])
+                    result.returncode,
+                    max(REPORT_EXIT[audit_outcome], REPORT_EXIT[publication_outcome]),
                 )
                 diagnostics = {
                     "pass": _CURRENT_RECEIPT * 3,

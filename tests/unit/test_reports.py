@@ -12,6 +12,8 @@ from ip_geofeed.domain.networks import Span, network
 from ip_geofeed.domain.reports import (
     MAX_FINDINGS,
     MAX_REPORT_CHARS,
+    PUBLICATION_WINDOW,
+    REPORT_EXIT,
     Report,
     ReportMode,
     ReportStage,
@@ -20,8 +22,7 @@ from ip_geofeed.domain.reports import (
 from ip_geofeed.github.reporting import validate_report
 from ip_geofeed.networking.deadlines import Deadline, FetchError
 from ip_geofeed.networking.transport import Response
-from ip_geofeed.operations.publication import EXIT
-from ip_geofeed.publication.verification import WINDOW, verify_publication
+from ip_geofeed.publication.verification import verify_publication
 from tests.support import Timer, complete_discovery, complete_work, issue_lines, report_fixture
 
 REVISION = "a" * 40
@@ -75,7 +76,7 @@ class ReportTests(unittest.TestCase):
                         report.observations["oversized"] = "x" * MAX_REPORT_CHARS
                     raw = report.serialise()
                     self.assertEqual(report.stages["rpki"].state, "incomplete")
-                    self.assertEqual(EXIT[report.outcome], 2)
+                    self.assertEqual(REPORT_EXIT[report.outcome], 2)
                     self.assertEqual(validate_report(raw, "audit", REVISION), "incomplete")
                     self.assertIn(
                         {"stage": "authority", "severity": severity, "code": "other-finding"},
@@ -274,7 +275,7 @@ class PublicationReportTests(unittest.TestCase):
         first = "https://managed.example/old"
         second = "https://managed.example/new"
         visits: list[str] = []
-        timer = Timer(WINDOW)
+        timer = Timer(PUBLICATION_WINDOW)
         report = Report("publication", REVISION)
         complete_work(report, "input")
         for index in range(MAX_FINDINGS - 1):
@@ -294,7 +295,7 @@ class PublicationReportTests(unittest.TestCase):
             complete_discovery(status)
             return selection(url)
 
-        def fetch(url: str, _deadline: Deadline, *, cached: Response | None) -> Response:
+        def fetch(url: str, _deadline: Deadline, *, fresh: bool) -> Response:
             return Response(200, EXPECTED if url == second else STALE, {}, url)
 
         transport = Mock()
@@ -310,7 +311,7 @@ class PublicationReportTests(unittest.TestCase):
         self.assertFalse(any("old-reference" in line or "invalid report" in line for line in lines))
 
     def test_complete_byte_mismatch_stays_a_failure_when_optional_parse_is_incomplete(self) -> None:
-        timer = Timer(WINDOW)
+        timer = Timer(PUBLICATION_WINDOW)
         report = Report("publication", REVISION)
         complete_work(report, "input")
         url = "https://managed.example/feed"
@@ -331,7 +332,7 @@ class PublicationReportTests(unittest.TestCase):
         self.assertEqual(report.stages["publication"].state, "complete")
         self.assertEqual(report.stages["publication"].work, Work(1, 1, 1))
         self.assertEqual(report.outcome, "failure")
-        self.assertEqual(EXIT[report.outcome], 1)
+        self.assertEqual(REPORT_EXIT[report.outcome], 1)
         self.assertEqual(
             {(row["code"], row["severity"]) for row in report.findings},
             {
@@ -339,7 +340,7 @@ class PublicationReportTests(unittest.TestCase):
                 ("managed-synthetic-evidence-error", "warning"),
             },
         )
-        self.assertGreaterEqual(timer.tick, WINDOW - 600)
+        self.assertGreaterEqual(timer.tick, PUBLICATION_WINDOW - 600)
         self.assertEqual(
             issue_lines(report.serialise(), "publication", REVISION),
             (
@@ -353,7 +354,7 @@ class PublicationReportTests(unittest.TestCase):
         )
 
     def test_optional_parse_exhausting_the_final_budget_cannot_report_a_mismatch(self) -> None:
-        timer = Timer(WINDOW)
+        timer = Timer(PUBLICATION_WINDOW)
         report = Report("publication", REVISION)
         complete_work(report, "input")
         url = "https://managed.example/feed"
@@ -365,7 +366,7 @@ class PublicationReportTests(unittest.TestCase):
             return selection(url)
 
         def parse(_body: bytes, *, own: bool, check_budget: Callable[[], float]) -> Never:
-            if timer.tick >= WINDOW - 600:
+            if timer.tick >= PUBLICATION_WINDOW - 600:
                 timer.sleep(check_budget())
                 check_budget()
             raise InputError("synthetic-evidence-error", severity="incomplete")
@@ -374,12 +375,12 @@ class PublicationReportTests(unittest.TestCase):
             verify_publication(
                 EXPECTED, discover, lambda _: True, transport, timer.deadline, report
             )
-        self.assertEqual(timer.tick, WINDOW)
+        self.assertEqual(timer.tick, PUBLICATION_WINDOW)
         self.assertEqual(report.outcome, "incomplete")
         self.assertNotIn("publication-byte-mismatch", {row["code"] for row in report.findings})
 
     def test_polling_without_a_body_cannot_claim_byte_mismatch(self) -> None:
-        timer = Timer(WINDOW)
+        timer = Timer(PUBLICATION_WINDOW)
         report = Report("publication", REVISION)
         complete_work(report, "input")
         transport = Mock()
