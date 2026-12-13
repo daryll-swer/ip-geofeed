@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from enum import Enum
 
-from ip_geofeed.domain.common import no_duplicate_keys
+from ip_geofeed.domain.common import load_json, object_fields
 from ip_geofeed.networking.deadlines import Deadline, FetchError
 from ip_geofeed.networking.transport import (
     TRANSIENT,
@@ -76,16 +75,9 @@ class Reply:
     def json(self) -> object:
         """Decode JSON, rejecting duplicate keys and invalid bodies."""
         try:
-            return json.loads(self.response.body, object_pairs_hook=no_duplicate_keys)
+            return load_json(self.response.body)
         except ValueError, RecursionError:
             raise self.receipt.error("invalid-api-json") from None
-
-
-def object_fields(value: object) -> dict[str, object]:
-    """Require a JSON object; callers still validate the fields they consume."""
-    if not isinstance(value, dict):
-        raise ValueError("expected a JSON object")
-    return value
 
 
 def positive_int(value: object) -> int:
@@ -112,8 +104,7 @@ def seconds(value: str, wall: float, *, retry_after: bool = False) -> float:
 def secondary_limit(body: bytes) -> bool:
     """Recognise secondary rate limits without exposing the response body."""
     try:
-        result = json.loads(body, object_pairs_hook=no_duplicate_keys)
-        message = result.get("message") if isinstance(result, dict) else None
+        message = object_fields(load_json(body)).get("message")
         return isinstance(message, str) and any(
             marker in message.lower() for marker in ("secondary rate limit", "abuse detection")
         )

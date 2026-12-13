@@ -36,6 +36,9 @@ for verification requirements.
 
 ## Typing
 
+Historical results. [ADR 0013](../adr/0013-error-boundaries.md#structured-diagnostics-and-typing)
+adopts the first option set below. The expression probe remains advisory.
+
 The [pinned mypy](../../requirements-dev.txt) diagnostics below supplement
 the required strict checks; they do not change CI policy. Run each option
 set independently with `.tooling/bin/mypy --strict --no-incremental

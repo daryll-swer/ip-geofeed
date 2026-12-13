@@ -21,6 +21,9 @@ known-first-party = ["ip_geofeed", "tests", "tools"]
 
 [tool.mypy]
 strict = true
+disallow_any_explicit = true
+disallow_any_unimported = true
+disallow_any_decorated = true
 mypy_path = "src"
 cache_dir = ".tooling/mypy-cache"
 warn_unreachable = true

@@ -25,11 +25,10 @@ from ip_geofeed.domain.reports import (
 )
 from ip_geofeed.geofeed.parser import parse_feed
 from ip_geofeed.github.client import GitHubAPI
-from ip_geofeed.github.currency import current_run
+from ip_geofeed.github.currency import PUBLICATION_REPOSITORY, current_run
 from ip_geofeed.github.issues import (
     BOT,
     MARKER,
-    PUBLISHER_REPOSITORY,
     TITLE,
     Issues,
     TrackingIssue,
@@ -407,7 +406,7 @@ class IssuesTests(unittest.TestCase):
         for field, value in (
             ("GITHUB_ACTIONS", "True"),
             ("GITHUB_REPOSITORY", "owner/repo"),
-            ("GITHUB_REPOSITORY", PUBLISHER_REPOSITORY.upper()),
+            ("GITHUB_REPOSITORY", PUBLICATION_REPOSITORY.upper()),
             ("GITHUB_REF", "refs/heads/feature"),
             ("GITHUB_REF", "refs/tags/main"),
             ("GITHUB_EVENT_NAME", "pull_request"),
@@ -452,7 +451,7 @@ class IssuesTests(unittest.TestCase):
             "GITHUB_ACTIONS": "true",
             "GITHUB_REF": "refs/heads/main",
             "GITHUB_EVENT_NAME": "push",
-            "GITHUB_REPOSITORY": PUBLISHER_REPOSITORY,
+            "GITHUB_REPOSITORY": PUBLICATION_REPOSITORY,
             "GITHUB_SHA": REVISION,
             "GITHUB_RUN_ID": "10",
             "GITHUB_RUN_ATTEMPT": "1",
@@ -471,7 +470,7 @@ class IssuesTests(unittest.TestCase):
             "head_sha": REVISION,
             "created_at": "2026-11-21T16:00:00Z",
             "run_started_at": "2026-11-21T16:00:00Z",
-            "head_repository": {"full_name": PUBLISHER_REPOSITORY},
+            "head_repository": {"full_name": PUBLICATION_REPOSITORY},
         }
         for token in (
             "ghs_" + "a" * 36,

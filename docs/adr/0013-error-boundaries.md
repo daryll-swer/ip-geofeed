@@ -43,3 +43,19 @@ Test permitted, malformed and blocked redirects, including a subsequent
 independent URL. Test regular files, FIFO, symlink and size boundaries.
 Test 1,023, 1,024 and 1,025 distinct prefixes, both families and overlap.
 Keep the original network, geography, publication and delegation policies.
+
+## Structured diagnostics and typing
+
+Keep input error code, severity and optional line number as data. Format
+the CLI message for people only. Changing a message must not alter the
+wire code, and a wire finding must not contain the location text. Preserve
+the difference between unreadable input and invalid input. The v3 schema
+does not change.
+
+The required strict mypy check also rejects explicit `Any`, types lost
+through unfollowed imports and decorated functions with dynamic types.
+Apply the same three rules to source, tooling and tests. At external
+boundaries prefer explicit narrowing and validation to assertions about
+untrusted types. The additional expression-level probe is advisory: mock,
+reflection and library types can produce several diagnostics per value.
+Do not mask those results with general casts or suppressions.

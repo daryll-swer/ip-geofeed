@@ -1,14 +1,13 @@
 """Bound local policy, file and Git reads separately from feed parsing."""
 
 import errno
-import json
 import os
 import re
 import stat
 import subprocess
 from pathlib import Path
 
-from ip_geofeed.domain.common import BODY_LIMIT, InputError, hostname, no_duplicate_keys
+from ip_geofeed.domain.common import BODY_LIMIT, InputError, hostname, load_json, object_fields
 from ip_geofeed.domain.networks import Network, network
 from ip_geofeed.domain.policy import Policy
 from ip_geofeed.domain.reports import SHA
@@ -51,10 +50,10 @@ def _delegations(items: list[object]) -> tuple[Network, ...]:
 
 
 def _port_entry(item: object) -> tuple[str, int]:
-    if not isinstance(item, dict) or set(item) != {"host", "port"}:
+    fields = object_fields(item)
+    if set(fields) != {"host", "port"}:
         raise ValueError
-    host: object = item["host"]
-    port: object = item["port"]
+    host, port = fields["host"], fields["port"]
     if (
         not isinstance(host, str)
         or host != hostname(host)
@@ -70,8 +69,8 @@ def _port_entry(item: object) -> tuple[str, int]:
 def load_policy(path: Path) -> Policy:
     """Load reviewed delegations and HTTPS port exceptions as a unit."""
     try:
-        doc: object = json.loads(read_bounded(path, 65536), object_pairs_hook=no_duplicate_keys)
-        if not isinstance(doc, dict) or set(doc) != {"version", "delegations", "https_ports"}:
+        doc = object_fields(load_json(read_bounded(path, 65536)))
+        if set(doc) != {"version", "delegations", "https_ports"}:
             raise ValueError
         if type(doc["version"]) is not int or doc["version"] != 1:
             raise ValueError

@@ -3,7 +3,7 @@
 import json
 import re
 from collections.abc import Hashable, Iterable, Mapping
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Literal
 
@@ -91,6 +91,9 @@ class Work:
     attempted: int
     evaluated: int
 
+    def document(self) -> dict[str, int | None]:
+        return {"expected": self.expected, "attempted": self.attempted, "evaluated": self.evaluated}
+
 
 @dataclass(frozen=True, slots=True)
 class Execution:
@@ -100,6 +103,9 @@ class Execution:
     reason: StageReason | None
     work: Work
 
+    def document(self) -> dict[str, object]:
+        return {"state": self.state, "reason": self.reason, "work": self.work.document()}
+
 
 @dataclass(frozen=True, slots=True)
 class DiscoveryCounts:
@@ -107,6 +113,9 @@ class DiscoveryCounts:
 
     selected_urls: int
     managed_urls: int
+
+    def document(self) -> dict[str, int]:
+        return {"selected_urls": self.selected_urls, "managed_urls": self.managed_urls}
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,10 +187,10 @@ class ReportSnapshot:
             "mode": self.mode,
             "revision": self.revision,
             "outcome": self.outcome,
-            "stages": {stage: asdict(execution) for stage, execution in self.stages},
+            "stages": {stage: execution.document() for stage, execution in self.stages},
             "findings": [finding.document() for finding in self.findings],
             "observations": dict(self.observations),
-            "discovery": asdict(self.discovery) if self.discovery is not None else None,
+            "discovery": self.discovery.document() if self.discovery is not None else None,
         }
 
     def serialise(self) -> str:
@@ -230,16 +239,18 @@ def _eviction_index(findings: list[Finding]) -> int:
         if finding.severity in {"failure", "superseded"}:
             representatives.setdefault((finding.stage, finding.severity), i)
     protected = set(representatives.values())
-    return min(
-        range(len(findings)),
-        key=lambda i: (
-            findings[i].code
+
+    def eviction_key(index: int) -> tuple[bool, int, int]:
+        finding = findings[index]
+        return (
+            finding.code
             in {SIZE_LIMIT, RPKI_EVIDENCE_MISSING, EMPTY_BGP, NO_MANAGED, OWNED_UNDISCOVERABLE}
-            or i in protected,
-            SEVERITY[findings[i].severity],
-            -i,
-        ),
-    )
+            or index in protected,
+            SEVERITY[finding.severity],
+            -index,
+        )
+
+    return min(range(len(findings)), key=eviction_key)
 
 
 def _trim(findings: list[Finding], lost: set[ReportStage]) -> None:

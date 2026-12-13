@@ -11,6 +11,7 @@ from typing import Literal
 from urllib.parse import urlencode
 
 from ip_geofeed import runtime
+from ip_geofeed.domain.common import object_fields
 from ip_geofeed.domain.observations import EvaluationWindow
 from ip_geofeed.domain.reports import SHA, RunBinding
 from ip_geofeed.github.client import (
@@ -20,10 +21,10 @@ from ip_geofeed.github.client import (
     GitHubAPI,
     Operation,
     Reply,
-    object_fields,
     positive_int,
 )
 from ip_geofeed.github.currency import (
+    PUBLICATION_REPOSITORY,
     TRUSTED_EVENTS,
     publisher_current,
     repository_name,
@@ -33,7 +34,6 @@ from ip_geofeed.github.reporting import DecodedReport, decode_report, render_iss
 from ip_geofeed.networking.deadlines import Clock, Deadline, FetchError
 from ip_geofeed.networking.transport import Transport, validate_github_token
 
-PUBLISHER_REPOSITORY = "daryll-swer/ip-geofeed"
 TITLE = "Geofeed validation findings"
 MARKER = "<!-- ip-geofeed-live-audit:v1 -->"
 BOT = "github-actions[bot]"
@@ -332,12 +332,12 @@ def main(argv: list[str]) -> int:
         prog="geofeed reconcile-issue", description=__doc__, allow_abbrev=False
     )
     parser.add_argument("--apply", action="store_true", help="Allow trusted GitHub workflow writes")
-    args = parser.parse_args(argv)
+    apply: bool = parser.parse_args(argv).apply
     env = os.environ
     if (
-        not args.apply
+        not apply
         or env.get("GITHUB_ACTIONS") != "true"
-        or env.get("GITHUB_REPOSITORY") != PUBLISHER_REPOSITORY
+        or env.get("GITHUB_REPOSITORY") != PUBLICATION_REPOSITORY
         or env.get("GITHUB_REF") != "refs/heads/main"
         or env.get("GITHUB_EVENT_NAME") not in TRUSTED_EVENTS
     ):

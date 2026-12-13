@@ -36,6 +36,14 @@ class _Arguments:
     revision: str | None
 
 
+class _Options(argparse.Namespace):
+    geofeed: Path
+    policy: Path
+    asn: str
+    repository: str
+    revision: str | None
+
+
 def _arguments(mode: ReportMode, argv: list[str]) -> _Arguments:
     command = "audit" if mode == "audit" else "verify-publication"
     parser = argparse.ArgumentParser(prog=f"geofeed {command}", description=__doc__)
@@ -48,7 +56,8 @@ def _arguments(mode: ReportMode, argv: list[str]) -> _Arguments:
         "--repository", default=PUBLICATION_REPOSITORY, help="GitHub owner/repository"
     )
     parser.add_argument("--revision", help="Accepted commit SHA, required for publication")
-    args = parser.parse_args(argv)
+    args = _Options()
+    parser.parse_args(argv, namespace=args)
     if args.revision is not None and not SHA.fullmatch(args.revision):
         parser.error("--revision must be a full lowercase commit SHA")
     if mode == "publication" and args.revision is None:

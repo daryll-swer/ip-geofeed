@@ -9,7 +9,7 @@ import urllib.parse
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from ip_geofeed.domain.common import BODY_LIMIT, no_duplicate_keys
+from ip_geofeed.domain.common import BODY_LIMIT, load_json, object_fields
 from ip_geofeed.networking.addresses import Target, dial, url_target
 from ip_geofeed.networking.deadlines import Deadline, FetchError
 from ip_geofeed.networking.http import Reader, headers, read_body, read_status
@@ -273,9 +273,6 @@ def decode_json(response: Response) -> dict[str, object]:
     if response.status != 200:
         raise FetchError("api-http-status")
     try:
-        value: object = json.loads(response.body, object_pairs_hook=no_duplicate_keys)
-        if not isinstance(value, dict):
-            raise ValueError
+        return object_fields(load_json(response.body))
     except ValueError, RecursionError:
         raise FetchError("malformed-api-response") from None
-    return value

@@ -1,11 +1,10 @@
 """Check for stable CPython release drift without changing the exact pin."""
 
 import argparse
-import json
 import re
 from collections.abc import Sequence
 
-from ip_geofeed.domain.common import no_duplicate_keys
+from ip_geofeed.domain.common import load_json, object_fields
 from ip_geofeed.networking.deadlines import Clock, Deadline, FetchError
 from ip_geofeed.networking.transport import Response, Transport
 from ip_geofeed.runtime import VERSION, Version, read_pin, require_runtime
@@ -16,20 +15,24 @@ RELEASES = (
 
 
 def _release_version(row: object) -> tuple[Version, bool]:
+    try:
+        fields = object_fields(row)
+    except ValueError:
+        raise FetchError("invalid-release-row") from None
+    version, name, latest = fields.get("version"), fields.get("name"), fields.get("is_latest")
     if (
-        not isinstance(row, dict)
-        or type(row.get("version")) is not int
-        or row["version"] != 3
-        or row.get("is_published") is not True
-        or row.get("pre_release") is not False
-        or type(row.get("is_latest")) is not bool
-        or not isinstance(row.get("name"), str)
+        type(version) is not int
+        or version != 3
+        or fields.get("is_published") is not True
+        or fields.get("pre_release") is not False
+        or type(latest) is not bool
+        or not isinstance(name, str)
     ):
         raise FetchError("invalid-release-row")
-    match = re.fullmatch(r"Python " + VERSION, row["name"])
+    match = re.fullmatch(r"Python " + VERSION, name)
     if match is None:
         raise FetchError("invalid-release-name")
-    return (int(match[1]), int(match[2]), int(match[3])), row["is_latest"] is True
+    return (int(match[1]), int(match[2]), int(match[3])), latest
 
 
 def latest_stable(response: Response, pinned: Version) -> Version:
@@ -37,7 +40,7 @@ def latest_stable(response: Response, pinned: Version) -> Version:
     if response.status != 200:
         raise FetchError("release-http-status")
     try:
-        rows = json.loads(response.body, object_pairs_hook=no_duplicate_keys)
+        rows = load_json(response.body)
     except ValueError, RecursionError:
         raise FetchError("malformed-release-json") from None
     if not isinstance(rows, list) or not rows:

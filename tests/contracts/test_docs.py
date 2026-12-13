@@ -2,6 +2,7 @@
 
 import json
 import re
+import tomllib
 import unittest
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -131,6 +132,29 @@ class DocumentationTests(unittest.TestCase):
             (ROOT / PIN).read_text(encoding="ascii"),
             r"\A3\.(?:0|[1-9][0-9]{0,2})\.(?:0|[1-9][0-9]{0,2})\n?\Z",
         )
+
+    def test_documented_typing_gates_are_enabled(self) -> None:
+        from tools.verification import TOOL_BIN, _quality_commands
+
+        executable, *arguments = _quality_commands()["mypy strict"]
+        self.assertEqual(Path(executable), TOOL_BIN / "mypy")
+        self.assertCountEqual(arguments, ("--strict", "src", "tools", "tests"))
+        policy: dict[str, object] = tomllib.loads(text(ROOT / "pyproject.toml"))
+        for section in ("tool", "mypy"):
+            value = policy[section]
+            if not isinstance(value, dict):
+                self.fail(f"Expected a TOML table for {section}")
+            policy = value
+        guide = text(ROOT / "AGENTS.md")
+        self.assertIs(policy["strict"], True)
+        for option in (
+            "disallow_any_explicit",
+            "disallow_any_unimported",
+            "disallow_any_decorated",
+        ):
+            with self.subTest(option=option):
+                self.assertIn(f"`{option}`", guide)
+                self.assertIs(policy.get(option), True)
 
     def test_documented_network_and_publisher_budgets_match_code(self) -> None:
         from ip_geofeed.github.currency import REF_SECONDS

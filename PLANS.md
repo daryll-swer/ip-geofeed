@@ -9,10 +9,9 @@ Baseline: `f1e6417`, 334 test IDs. Four protected PRs, in sequence:
 1. **Verified (phases 1-2):** [v3 evidence](docs/evidence-contract.md)
    for both producers, the adapter and the publisher. Independent reviews
    found and rechecked fixes for clock contradictions and mixed attempts.
-2. **Implemented (phases 3-4):** [input and transport failures](docs/adr/0013-error-boundaries.md)
+2. **Verified (phases 3-4):** [input and transport failures](docs/adr/0013-error-boundaries.md)
    and the discovery cap on distinct work.
-3. **Pending (phase 5):** typed interfaces, structured diagnostics and
-   stricter mypy gates.
+3. **Implemented (phase 5):** [structured diagnostics and typing](docs/adr/0013-error-boundaries.md#structured-diagnostics-and-typing).
 4. **Pending (phases 6-8):** invariant and mutation tests, one inventory,
    infrastructure review, agent recovery and documentation.
 
@@ -22,15 +21,22 @@ validation, successful read-only audit and skipped writer before merging.
 Verify the accepted tree, both main workflows, external bytes and issue
 state on each PR before proceeding. Stop on discrepancies. No protection
 changes, history edits, experimental issues or changes to network data.
-Offline: the launcher rejected a FIFO without a writer. Malformed redirects
-returned incomplete and did not suppress independent requests. All six
-scope cases around the distinct limit passed. Review also caught URL
-resolution silently repairing a missing authority; three valid and seven
-invalid controls now classify correctly. All 371 tests and strict gates
-passed with the prior test identities retained. Next: verify the protected PR
-and accepted publication before starting phase 5.
+
+The three new mypy options rejected deliberate counterexamples. Removing
+the tools target in memory failed the command contract. The advisory
+expression check on all 78 files went from 51/23/833 to 24/9/833
+diagnostics in source/tooling/tests respectively. These include library
+types, reflection and mocks; they are not a count of bugs or a required gate.
+All 373 tests and strict checks passed. Independent review compared
+eight v3 serialisations byte-for-byte with the previous implementation.
+Next: verify the protected PR and production before phases 6-8.
 
 ## Rollout evidence
+
+[PR #17](https://github.com/daryll-swer/ip-geofeed/pull/17) at `e802510`: 371 tests;
+[production](https://github.com/daryll-swer/ip-geofeed/actions/runs/49102510833)
+passed both v3 reports, 9 authority prefixes, 7 observed routes and
+1 managed publication. Both endpoints matched 425 bytes; `issue-unchanged`.
 
 [PR #16](https://github.com/daryll-swer/ip-geofeed/pull/16) at `5450721`: 356 tests;
 [production](https://github.com/daryll-swer/ip-geofeed/actions/runs/49101441980)
