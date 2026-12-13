@@ -6,15 +6,18 @@ import ssl
 import threading
 import unittest
 from collections.abc import Callable
+from datetime import UTC, datetime
+from email.utils import formatdate
 from unittest.mock import MagicMock, Mock, patch
 
 from ip_geofeed.authority.discovery import Discovery, Selection
 from ip_geofeed.domain.networks import Span, network
 from ip_geofeed.domain.reports import REPORT_EXIT, Report, ReportMode, ReportStage, Work
+from ip_geofeed.github.client import ApiError, GitHubAPI, Operation
 from ip_geofeed.github.reporting import validate_report
 from ip_geofeed.networking.addresses import dial, resolve, url_target
 from ip_geofeed.networking.deadlines import Clock, Deadline, FetchError
-from ip_geofeed.networking.http import Reader, headers, read_body
+from ip_geofeed.networking.http import Reader, headers, read_body, retry_after_seconds
 from ip_geofeed.networking.transport import GITHUB_TOKEN_LIMIT, GitHubWireError, Response, Transport
 from ip_geofeed.operations.audit import audit_feeds
 from ip_geofeed.publication.verification import verify_publication
@@ -68,6 +71,166 @@ class Wire:
 
 
 class TransportTests(unittest.TestCase):
+    def test_informational_responses_are_not_the_public_or_authenticated_final_response(
+        self,
+    ) -> None:
+        early = b"HTTP/1.1 103 Early Hints\r\nLink: </preview>\r\nRetry-After: 999\r\n\r\n"
+        control = b"HTTP/1.1 100 Continue\r\n\r\n"
+        final = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+        for interim in (b"", early, early + control):
+            with self.subTest(interim=interim):
+                wire = _http_wire(b"")
+                # Separate receives and buffered heads both exercise the same reader.
+                wire.recv.side_effect = [interim + final[:5], final[5:]]
+                client = Transport()
+                with patch("ip_geofeed.networking.transport.dial", return_value=wire):
+                    public = client.get(A_FEED, Timer().deadline)
+                    self.assertEqual(
+                        (public.status, public.headers, public.body),
+                        (200, {"content-length": "2"}, b"ok"),
+                    )
+                    wire.recv.side_effect = [interim + final]
+                    authenticated = client.github_exchange(
+                        "/repos/a/b/issues", Timer().deadline, "synthetic"
+                    )
+                    self.assertEqual(
+                        (authenticated.status, authenticated.headers, authenticated.body),
+                        (200, {"content-length": "2"}, b"ok"),
+                    )
+
+    def test_informational_heads_have_shared_count_and_byte_limits_and_no_framing(self) -> None:
+        early = b"HTTP/1.1 103 Early Hints\r\n"
+        final = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        padding = b"X-Pad: " + b"x" * 7000 + b"\r\n"
+        for prefix, limit in (
+            (b"", None),
+            ((early + b"\r\n") * 8, None),
+            ((early + b"\r\n") * 9, "http-interim-response-limit"),
+            (
+                (early + padding * 2 + b"\r\n") * 5,
+                "http-line-limit|invalid-http-line|http-header-limit",
+            ),
+            (early + b"Content-Length: 0\r\n\r\n", "invalid-interim-http-framing"),
+            (early + b"Transfer-Encoding: chunked\r\n\r\n", "invalid-interim-http-framing"),
+            (b"HTTP/1.1 101 Switching Protocols\r\n\r\n", "unsupported-http-upgrade"),
+        ):
+            with self.subTest(length=len(prefix), limit=limit):
+                timer = Timer()
+                wire = Wire(prefix + final, timer, chunk=997)
+                sock = MagicMock()
+                sock.__enter__.return_value = sock
+                sock.recv.side_effect = wire.recv
+                with patch("ip_geofeed.networking.transport.dial", return_value=sock):
+                    client = Transport()
+                    if limit is None:
+                        self.assertEqual(client.get(A_FEED, timer.deadline).status, 200)
+                    else:
+                        with self.assertRaisesRegex(FetchError, limit):
+                            client.get(A_FEED, timer.deadline)
+                sock.sendall.assert_called_once()
+
+    def test_github_write_attributes_a_partial_reply_only_to_a_final_status(self) -> None:
+        early = b"HTTP/1.1 103 Early Hints\r\nRetry-After: 7200\r\n\r\n"
+        for final, status, ambiguous in (
+            (b"", None, True),
+            (b"HTTP/1.1 101 Switching Protocols\r\n\r\n", None, True),
+            (b"HTTP/1.1 429 Too Many Requests\r\nBad header\r\n", 429, False),
+            (b"HTTP/1.1 503 Busy\r\nBad header\r\n", 503, True),
+        ):
+            with self.subTest(status=status, ambiguous=ambiguous):
+                sock = _http_wire(b"")
+                sock.recv.side_effect = [early + final, b""]
+                api = GitHubAPI(Transport(), "synthetic", Timer().deadline)
+                with (
+                    patch("ip_geofeed.networking.transport.dial", return_value=sock) as connect,
+                    self.assertRaises(ApiError) as error,
+                ):
+                    api.write(Operation.CREATE, "/repos/a/b/issues", {"title": "fixture"})
+                self.assertEqual(error.exception.receipt.status, status)
+                self.assertEqual(error.exception.ambiguous, ambiguous)
+                self.assertEqual(
+                    error.exception.receipt.throttle, "secondary" if status == 429 else "none"
+                )
+                connect.assert_called_once()
+                sock.sendall.assert_called_once()
+
+    def test_public_transient_response_honours_retry_after_seconds(self) -> None:
+        for status in (429, 503):
+            with self.subTest(status=status):
+                timer = Timer(300)
+                times: list[float] = []
+
+                def connect(
+                    *_args: object,
+                    clock: Timer = timer,
+                    attempts: list[float] = times,
+                    status_code: int = status,
+                    **_kwargs: object,
+                ) -> MagicMock:
+                    attempts.append(clock.tick)
+                    if len(attempts) == 1:
+                        return _http_wire(
+                            f"HTTP/1.1 {status_code} Busy\r\nRetry-After: 120\r\n\r\n".encode(
+                                "ascii"
+                            )
+                        )
+                    return _feed_wire()
+
+                with patch("ip_geofeed.networking.transport.dial", side_effect=connect):
+                    self.assertEqual(Transport().get(A_FEED, timer.deadline).body, FEED)
+                self.assertEqual(times, [0, 120])
+
+    def test_retry_after_http_date_persists_at_redirect_target_without_long_sleeps(self) -> None:
+        timer = Timer(7200)
+        wall_skew = 0.0
+        clock = Clock(timer.clock.now, timer.clock.sleep, lambda: timer.clock.wall() + wall_skew)
+        deadline = Deadline(clock, 7200)
+        visits: list[tuple[str, float]] = []
+        delay = 7000
+        date = formatdate(clock.wall() + delay, usegmt=True)
+
+        def connect(host: str, *_args: object, **_kwargs: object) -> MagicMock:
+            visits.append((host, timer.tick))
+            if host == "first.example":
+                return _redirect_wire(B_FEED if len(visits) == 1 else "https://signed.example/new")
+            if len(visits) == 2:
+                return _http_wire(
+                    f"HTTP/1.1 429 Busy\r\nRetry-After: {date}\r\n\r\n".encode("ascii")
+                )
+            return _feed_wire()
+
+        client = Transport()
+        with patch("ip_geofeed.networking.transport.dial", side_effect=connect):
+            with self.assertRaisesRegex(FetchError, "http-retry-after-budget-exceeded"):
+                client.get(A_FEED, deadline)
+            self.assertEqual(timer.tick, 0)
+            wall_skew = 7200
+            for target in (A_FEED, B_FEED):
+                with self.assertRaisesRegex(FetchError, "http-retry-after-budget-exceeded"):
+                    client.get(target, deadline)
+            self.assertEqual(visits, [("first.example", 0), ("second.example", 0)])
+            self.assertEqual(client.get("https://second.example/other", deadline).body, FEED)
+
+            timer.sleep(delay - 1)
+            with self.assertRaisesRegex(FetchError, "http-retry-after-budget-exceeded"):
+                client.get(B_FEED, Deadline(clock, delay))
+            self.assertEqual(timer.tick, delay - 1)
+            self.assertEqual(client.get(A_FEED, deadline).body, FEED)
+            self.assertEqual(visits[-2:], [("first.example", delay), ("signed.example", delay)])
+            self.assertEqual(client.get(B_FEED, deadline).body, FEED)
+            self.assertEqual(visits[-1], ("second.example", delay))
+            self.assertEqual(timer.tick, delay)
+
+    def test_retry_after_obsolete_http_date_uses_rolling_year(self) -> None:
+        now = datetime(2026, 1, 1, tzinfo=UTC).timestamp()
+        future = datetime(2069, 11, 6, 8, 49, 37, tzinfo=UTC)
+        self.assertEqual(
+            retry_after_seconds("Wednesday, 06-Nov-69 08:49:37 GMT", now),
+            future.timestamp() - now,
+        )
+        self.assertEqual(retry_after_seconds("Tuesday, 06-Nov-94 08:49:37 GMT", now), 0)
+        self.assertIsNone(retry_after_seconds("Wed, 06 Nov 2069 08:49:37 GMT, 0", now))
+
     def test_rejects_credentials_special_ranges_and_ports_before_dial(self) -> None:
         for url in (
             "http://example.org/feed",

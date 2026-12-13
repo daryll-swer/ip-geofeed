@@ -27,7 +27,7 @@ from ip_geofeed.geofeed.parser import Feed
 from ip_geofeed.github.ref_channel import END_ENV, FD_ENV, inherited_main_ref
 from ip_geofeed.github.reporting import validate_report
 from ip_geofeed.networking.deadlines import Deadline, FetchError
-from ip_geofeed.networking.transport import Response
+from ip_geofeed.networking.transport import Response, Transport
 from ip_geofeed.operations.audit import audit, audit_feeds
 from ip_geofeed.operations.publication import main
 from tests.support import (
@@ -64,6 +64,46 @@ def fake_evidence() -> Mock:
 
 
 class RegistryTests(unittest.TestCase):
+    def test_equal_range_whois_withdrawal_is_not_filtered_before_timestamp_ordering(self) -> None:
+        prefix = "8.8.8.0/24"
+        older = datetime(2026, 1, 1, tzinfo=UTC)
+        newer = datetime(2026, 1, 2, tzinfo=UTC)
+        transport = Transport()
+        remote = reg(prefix)
+        old = reg(prefix, (MANAGED,), updated=older)
+        absent = reg(prefix, updated=newer)
+        for local in ([old, absent], [absent, old]):
+            with self.subTest(local=local):
+                self.assertIsNone(merge_reference(remote, local, transport))
+                self.assertEqual(merge_reference(reg(prefix, (CHILD,)), local, transport), CHILD)
+        self.assertEqual(
+            merge_reference(
+                remote,
+                [reg(prefix, updated=older), reg(prefix, (MANAGED,), updated=newer)],
+                transport,
+            ),
+            MANAGED,
+        )
+        for update in (None, older):
+            with (
+                self.subTest(update=update),
+                self.assertRaisesRegex(FetchError, "ambiguous-registry-reference"),
+            ):
+                merge_reference(remote, [old, reg(prefix, updated=update)], transport)
+
+    def test_whois_legacy_remark_requires_the_literal_marker(self) -> None:
+        base = "% APNIC\n\ninetnum: 8.8.8.0 - 8.8.8.255\nsource: APNIC\n"
+        for marker, expected in (
+            ("Geofeed ", (CHILD,)),
+            ("geofeed ", ()),
+            ("GEOFEED ", ()),
+            ("Geofeed\t", ()),
+        ):
+            with self.subTest(marker=marker):
+                text = base + f"remarks: {marker}{CHILD}\n"
+                self.assertEqual(whois_ranges(text)[0].urls, expected)
+                self.assertEqual(whois_ranges(text + f"geofeed: {MANAGED}\n")[0].urls, (MANAGED,))
+
     def test_malformed_rdap_links_prevent_whois_fallback(self) -> None:
         prefix = network("8.8.8.0/24")
         base = {

@@ -6,13 +6,20 @@ from typing import Final
 
 from ip_geofeed.authority.discovery import Discovery
 from ip_geofeed.domain.common import InputError
-from ip_geofeed.domain.reports import Report, ReportOutcome, StageReason, StageState
+from ip_geofeed.domain.reports import (
+    CURRENCY_CHECK_SECONDS,
+    Report,
+    ReportOutcome,
+    StageReason,
+    StageState,
+)
 from ip_geofeed.geofeed.parser import parse_feed
 from ip_geofeed.networking.deadlines import Deadline, FetchError
 from ip_geofeed.networking.transport import Transport
 from ip_geofeed.publication.cache import BACKOFF_CAP, cache_delay
 
 _DISCOVERY_REFRESH_RESERVE = 10 * 60
+_LAST_SWEEP_LEAD = 15
 _CURRENCY_INTERVAL = 120
 _STAGE: Final = "publication"
 
@@ -109,19 +116,20 @@ class _Poll:
             return _PollResult("incomplete", exc.code, byte_mismatch=byte_mismatch)
         return verdict
 
-    def poll(self, urls: set[str], budget: Deadline) -> bool:
-        # Only the current sweep can prove a result. Attempts remain distinct
-        # across sweeps until rediscovery replaces the selection.
-        self.results.clear()
+    def poll(self, urls: set[str], budget: Deadline, latest_guard: float) -> bool:
+        # A guard may use the remaining download time before any new fetch starts.
+        # Once a fetch starts, only this sweep can prove a result.
+        sweep: dict[str, _PollResult] = {}
         for url in sorted(urls):
-            if budget.clock.now() >= budget.end:
+            if budget.clock.now() >= min(budget.end, latest_guard):
                 break
             if not self.guard():
                 return False
             if budget.clock.now() >= budget.end:
                 break
             self.report.attempt(_STAGE, url)
-            self.results[url] = self.fetch(url, budget)
+            self.results = sweep
+            sweep[url] = self.fetch(url, budget)
         return True
 
     def matched(self, urls: set[str]) -> bool:
@@ -133,18 +141,24 @@ class _Poll:
             self.report.finish(_STAGE)
         return True
 
-    def wait(self, now: float, backoff: int, refresh_at: float | None) -> bool:
+    def wait(
+        self, now: float, backoff: int, latest_wake: float, *, guard_before: float | None = None
+    ) -> bool:
         delay = max([backoff] + [item.cache_delay for item in self.results.values()])
-        # Leave room for current-head verification before the window closes.
-        wake = min(now + delay, self.deadline.end - min(45, (self.deadline.end - now) / 2))
-        if refresh_at is not None:
-            wake = min(wake, refresh_at)
+        cutoff = latest_wake if guard_before is None else min(latest_wake, guard_before)
+        wake = min(now + delay, cutoff)
         clock = self.deadline.clock
         while (remaining := wake - clock.now()) > 0:
             clock.sleep(min(_CURRENCY_INTERVAL, remaining))
             # The next poll already checks currency at the final wake.
             if clock.now() < wake and not self.guard():
                 return False
+        # Once optional work closes, wait for mandatory rediscovery without
+        # starting another ordinary guard that could consume its reserve.
+        if cutoff < latest_wake and (tick := clock.now()) >= cutoff:
+            while tick < latest_wake:
+                clock.sleep(latest_wake - tick)
+                tick = clock.now()
         return True
 
     def finish(self, urls: set[str], *, refreshed: bool) -> None:
@@ -208,30 +222,49 @@ def verify_publication(
 ) -> None:
     """Poll managed publications and refresh discovery before final mismatch findings."""
     poll = _Poll(expected, discovery, current, transport, deadline, report, final_currency)
-    refresh_at: float | None = deadline.end - min(
-        _DISCOVERY_REFRESH_RESERVE, (deadline.end - deadline.clock.now()) / 4
+    refresh_reserve = min(_DISCOVERY_REFRESH_RESERVE, (deadline.end - deadline.clock.now()) / 4)
+    refresh_time = deadline.end - refresh_reserve
+    # Leave room for one ordinary guard, the last downloads, and final confirmation.
+    # On short windows split the final phase; never shorten an actual IPC call.
+    guard_reserve = min(CURRENCY_CHECK_SECONDS, refresh_reserve / 3)
+    downloads = Deadline(deadline.clock, deadline.end - guard_reserve)
+    latest_guard = downloads.end - guard_reserve
+    # An optional replacement must leave the full ordinary and final IPC budgets.
+    # A short window can still attempt its first post-refresh sweep.
+    optional_guard = deadline.end - 2 * CURRENCY_CHECK_SECONDS
+    last_sweep = optional_guard - min(
+        _LAST_SWEEP_LEAD, max(0.0, (optional_guard - refresh_time) / 2)
     )
+    refresh_at: float | None = refresh_time
     urls = poll.select()
-    backoff = 60
     if urls is None:
         return
-    while (now := deadline.clock.now()) < deadline.end:
+    backoff = 60
+    sweep_guard = latest_guard
+    while (now := deadline.clock.now()) < (
+        latest_guard if refresh_at is not None else optional_guard
+    ):
         if refresh_at is not None and now >= refresh_at:
             urls = poll.select()
             if urls is None:
                 return
             refresh_at = None
-        budget = deadline if refresh_at is None else Deadline(deadline.clock, refresh_at)
-        if not poll.poll(urls, budget):
+            sweep_guard = latest_guard
+        budget = downloads if refresh_at is None else Deadline(deadline.clock, refresh_at)
+        if not poll.poll(urls, budget, sweep_guard):
             return
         now = deadline.clock.now()
-        if now >= budget.end:
+        if refresh_at is not None and now >= refresh_at:
             continue
         if poll.matched(urls):
             return
-        if refresh_at is None and deadline.end - now <= 60:
+        if refresh_at is None and now >= last_sweep:
             break
-        if not poll.wait(now, backoff, refresh_at):
+        sweep_guard = (
+            optional_guard if refresh_at is None else refresh_at - 2 * CURRENCY_CHECK_SECONDS
+        )
+        wake = last_sweep if refresh_at is None else refresh_at
+        if not poll.wait(now, backoff, wake, guard_before=sweep_guard):
             return
         backoff = min(BACKOFF_CAP, backoff * 2)
     poll.finish(urls, refreshed=refresh_at is None)

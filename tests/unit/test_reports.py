@@ -10,6 +10,7 @@ from ip_geofeed.authority.discovery import Discovery, Selection
 from ip_geofeed.domain.common import InputError
 from ip_geofeed.domain.networks import Span, network
 from ip_geofeed.domain.reports import (
+    CURRENCY_CHECK_SECONDS,
     MAX_FINDINGS,
     MAX_REPORT_CHARS,
     PUBLICATION_WINDOW,
@@ -371,13 +372,63 @@ class PublicationReportTests(unittest.TestCase):
                 check_budget()
             raise InputError("synthetic-evidence-error", severity="incomplete")
 
+        def final(budget: Deadline) -> bool:
+            timer.sleep(budget.remaining())
+            return True
+
         with patch("ip_geofeed.publication.verification.parse_feed", side_effect=parse):
             verify_publication(
-                EXPECTED, discover, lambda _: True, transport, timer.deadline, report
+                EXPECTED,
+                discover,
+                lambda _: True,
+                transport,
+                timer.deadline,
+                report,
+                final_currency=final,
             )
         self.assertEqual(timer.tick, PUBLICATION_WINDOW)
         self.assertEqual(report.outcome, "incomplete")
         self.assertNotIn("publication-byte-mismatch", {row["code"] for row in report.findings})
+
+    def test_optional_parse_using_only_the_download_budget_preserves_full_body_mismatch(
+        self,
+    ) -> None:
+        timer = Timer(PUBLICATION_WINDOW)
+        report = Report("publication", REVISION)
+        complete_work(report, "input")
+        url = "https://managed.example/feed"
+        transport = Mock()
+        transport.get.return_value = Response(200, STALE, {}, url)
+
+        def discover(_deadline: Deadline, status: Report) -> Discovery:
+            complete_discovery(status)
+            return selection(url)
+
+        def parse(_body: bytes, *, own: bool, check_budget: Callable[[], float]) -> Never:
+            if timer.tick >= PUBLICATION_WINDOW - 600:
+                timer.sleep(check_budget())
+                check_budget()
+            raise InputError("synthetic-evidence-error", severity="incomplete")
+
+        final = Mock(return_value=True)
+        with patch("ip_geofeed.publication.verification.parse_feed", side_effect=parse):
+            verify_publication(
+                EXPECTED,
+                discover,
+                lambda _: True,
+                transport,
+                timer.deadline,
+                report,
+                final_currency=final,
+            )
+        self.assertEqual(timer.tick, PUBLICATION_WINDOW - CURRENCY_CHECK_SECONDS)
+        final.assert_called_once_with(timer.deadline)
+        self.assertEqual(validate_report(report.serialise(), "publication", REVISION), "failure")
+        self.assertEqual(report.stages["publication"].work, Work(1, 1, 1))
+        self.assertEqual(
+            {(row["code"], row["severity"]) for row in report.findings},
+            {("publication-byte-mismatch", "failure"), ("deadline-exceeded", "warning")},
+        )
 
     def test_polling_without_a_body_cannot_claim_byte_mismatch(self) -> None:
         timer = Timer(PUBLICATION_WINDOW)

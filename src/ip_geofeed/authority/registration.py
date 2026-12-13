@@ -125,7 +125,7 @@ def whois_ranges(text: str) -> list[Registration]:
             urls = obj.get("geofeed", []) or [
                 match[1]
                 for remark in obj.get("remarks", [])
-                if (match := re.fullmatch(r"geofeed[ \t]+(\S+)", remark, re.IGNORECASE))
+                if (match := re.fullmatch(r"Geofeed (\S+)", remark))
             ]
             org = scalar(obj, "org").upper() if "org" in obj else None
             updated = timestamp(scalar(obj, "last-modified")) if "last-modified" in obj else None
@@ -189,13 +189,13 @@ def _reference(reg: Registration, transport: Transport) -> str | None:
 
 
 def _whois_reference(local: list[Registration], transport: Transport) -> str | None:
-    with_ref = [row for row in local if row.urls]
-    if not with_ref:
+    if not local:
         return None
-    dates = [row.updated for row in with_ref if row.updated is not None]
-    # Without an ordering timestamp, distinct equal-range records are ambiguous.
-    newest = max(dates) if len(dates) == len(with_ref) else None
-    applicable = [row for row in with_ref if newest is None or row.updated == newest]
+    dates = [row.updated for row in local if row.updated is not None]
+    # A newer row without a reference withdraws the previous WHOIS binding.
+    # When order is unknown, absence must agree just like any other reference.
+    newest = max(dates) if len(dates) == len(local) else None
+    applicable = [row for row in local if newest is None or row.updated == newest]
     choices = {_reference(row, transport) for row in applicable}
     if len(choices) > 1:
         raise FetchError("ambiguous-registry-reference")

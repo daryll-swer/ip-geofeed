@@ -20,6 +20,11 @@ The POSIX [launcher](geofeed) selects the interpreter and executes [src](src/__m
 
 ## Data and trust boundaries
 
+[ADR 0017](docs/adr/0017-final-evidence-and-http.md) covers equal-range
+WHOIS precedence, bounded interim HTTP responses, public retry delays
+and the final revision check. These decisions do not change the v3
+report format or the authenticated publisher's retry policy.
+
 [ADR 0013](docs/adr/0013-error-boundaries.md) covers regular-file inputs,
 malformed redirects and the 1,024-prefix limit on the distinct union of
 candidate and delegation scopes. Sharing a lookup does not authorise a row.

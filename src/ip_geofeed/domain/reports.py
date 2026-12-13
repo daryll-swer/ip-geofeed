@@ -23,6 +23,7 @@ REPORT_EXIT: dict[ReportOutcome, int] = {
     "superseded": 3,
 }
 PUBLICATION_WINDOW = 2 * 60 * 60
+CURRENCY_CHECK_SECONDS = 45
 
 STAGES: dict[ReportMode, tuple[ReportStage, ...]] = {
     "audit": ("input", "bgp", "rpki", "authority", "feeds"),

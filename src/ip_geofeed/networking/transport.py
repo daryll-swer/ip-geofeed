@@ -12,11 +12,19 @@ from dataclasses import dataclass
 from ip_geofeed.domain.common import BODY_LIMIT, load_json, object_fields
 from ip_geofeed.networking.addresses import Target, dial, url_target
 from ip_geofeed.networking.deadlines import Deadline, FetchError
-from ip_geofeed.networking.http import Reader, headers, read_body, read_status
+from ip_geofeed.networking.http import (
+    HeaderBudget,
+    Reader,
+    headers,
+    read_body,
+    read_final_status,
+    retry_after_seconds,
+)
 from ip_geofeed.networking.whois import encode_query, query_apnic
 
 ATTEMPT_SECONDS = 120
 ATTEMPTS = 3
+MAX_RETRY_AFTER_SLEEP = 120
 REDIRECTS = 5
 UA = "AS149794-geofeed-ci/2.0"
 GITHUB = "https://api.github.com"
@@ -32,6 +40,12 @@ class GitHubWireError(FetchError):
         """Preserve only the HTTP evidence received before the failure."""
         super().__init__(error.code, transient=error.transient)
         self.status, self.headers = status, fields
+
+
+class _RetryAfter(FetchError):
+    def __init__(self, not_before: float) -> None:
+        super().__init__("http-transient-status", transient=True)
+        self.not_before = not_before
 
 
 @dataclass(frozen=True)
@@ -89,8 +103,6 @@ def _request_bytes(
 def _response_body(
     reader: Reader, fields: dict[str, str], status: int, limit: int, *, github: bool
 ) -> bytes:
-    if not github and status in TRANSIENT:
-        raise FetchError("http-transient-status", transient=True)
     if status in {200, 201}:
         return read_body(reader, fields, limit)
     if github and status == 403:
@@ -127,6 +139,7 @@ class Transport:
     def __init__(self, ports: frozenset[tuple[str, int]] = frozenset()) -> None:
         """Load trust roots and record the reviewed HTTPS port exceptions."""
         self.ports = ports
+        self._public_not_before: dict[str, float] = {}
         # Unlike create_default_context, this never uses SSLKEYLOGFILE.
         self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         self.context.load_default_certs()
@@ -150,8 +163,11 @@ class Transport:
                 sock.settimeout(deadline.remaining())
                 sock.sendall(request)
                 reader = Reader(sock, deadline)
-                status = read_status(reader)
-                fields = headers(reader)
+                head = HeaderBudget()
+                status = read_final_status(reader, head)
+                fields = headers(reader, head)
+                if github_token is None and status in TRANSIENT:
+                    raise self._public_transient(target, fields, deadline)
                 response_body = _response_body(
                     reader, fields, status, limit, github=github_token is not None
                 )
@@ -169,6 +185,32 @@ class Transport:
             raise error from None
         return Response(status, response_body, fields, target.url)
 
+    def _public_transient(
+        self, target: Target, fields: dict[str, str], deadline: Deadline
+    ) -> FetchError:
+        delay = retry_after_seconds(fields.get("retry-after", ""), deadline.clock.wall())
+        if delay is None:
+            return FetchError("http-transient-status", transient=True)
+        not_before = deadline.clock.now() + delay
+        # Store the actual hop here; the caller also records the selected URL.
+        self._public_not_before[target.url] = not_before
+        return _RetryAfter(not_before)
+
+    def _public_exchange(
+        self, target: Target, selected: str, budget: Deadline, limit: int, fields: dict[str, str]
+    ) -> Response:
+        try:
+            not_before = self._public_not_before.get(target.url)
+            if not_before is not None:
+                if budget.clock.now() < not_before:
+                    raise _RetryAfter(not_before)
+                del self._public_not_before[target.url]
+            return self._exchange(target, budget, limit, fields)
+        except _RetryAfter as exc:
+            # A refreshed redirect must not circumvent a wait from an earlier hop.
+            self._public_not_before[selected] = exc.not_before
+            raise
+
     def _retry[T](self, operation: Callable[[Deadline], T], deadline: Deadline) -> T:
         for attempt in range(ATTEMPTS):
             try:
@@ -176,7 +218,14 @@ class Transport:
             except FetchError as exc:
                 if not exc.transient or attempt == ATTEMPTS - 1:
                     raise
-                deadline.pause(2**attempt)
+                delay = 2.0**attempt
+                if isinstance(exc, _RetryAfter):
+                    delay = max(delay, exc.not_before - deadline.clock.now())
+                    # Do not hold a caller (including a polling currency guard)
+                    # for a server-selected interval that exceeds this budget.
+                    if delay > MAX_RETRY_AFTER_SLEEP or delay >= deadline.remaining():
+                        raise FetchError("http-retry-after-budget-exceeded") from None
+                deadline.pause(delay)
         raise AssertionError("unreachable")
 
     def get(
@@ -190,21 +239,23 @@ class Transport:
     ) -> Response:
         """Fetch HTTPS with bounded retries, per-hop validation and no conditional reuse."""
         request_headers = {"Cache-Control": "no-cache"} if fresh else {}
+        selected = url_target(url, self.ports)
 
         def operation(attempt: Deadline) -> Response:
-            current = url
+            target = selected
             seen: set[str] = set()
             for hop in range(REDIRECTS + 1):
-                target = url_target(current, self.ports)
                 if target.url in seen:
                     raise FetchError("redirect-cycle")
                 seen.add(target.url)
-                result = self._exchange(target, attempt, limit, request_headers)
+                result = self._public_exchange(
+                    target, selected.url, attempt, limit, request_headers
+                )
                 if result.status == 304:
                     raise FetchError("unexpected-not-modified")
                 if result.status not in REDIRECT:
                     return result
-                current = _redirect_url(target, result, hop, fixed=fixed)
+                target = url_target(_redirect_url(target, result, hop, fixed=fixed), self.ports)
             raise AssertionError("unreachable")
 
         return self._retry(operation, deadline)

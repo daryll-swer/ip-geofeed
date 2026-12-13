@@ -8,7 +8,7 @@ from urllib.parse import urlencode
 
 from ip_geofeed.domain.common import object_fields
 from ip_geofeed.domain.observations import EvaluationWindow, source_time
-from ip_geofeed.domain.reports import SHA, RunBinding
+from ip_geofeed.domain.reports import CURRENCY_CHECK_SECONDS, SHA, RunBinding
 from ip_geofeed.github.client import (
     READ_ATTEMPTS,
     GitHubAPI,
@@ -23,7 +23,6 @@ TRUSTED_EVENTS = frozenset({"push", "schedule", "workflow_dispatch"})
 WORKFLOW = "live-audit.yml"
 REPO = re.compile(r"[A-Za-z0-9_-]{1,100}/[A-Za-z0-9_.-]{1,100}")
 PUBLICATION_REPOSITORY = "daryll-swer/ip-geofeed"
-REF_SECONDS = 45
 _REF_LIMIT = 65536
 _RUN_NUMBER = re.compile(r"[1-9][0-9]{0,19}")
 
@@ -50,7 +49,7 @@ def current_main(transport: Transport, repository: str, revision: str, deadline:
     result = decode_json(
         transport.get(
             f"{GITHUB}/repos/{name}/git/ref/heads/main",
-            deadline.child(REF_SECONDS),
+            deadline.child(CURRENCY_CHECK_SECONDS),
             fixed=True,
             fresh=True,
             limit=_REF_LIMIT,
@@ -97,7 +96,7 @@ class MainRefReader:
     def current(self) -> bool:
         """Read fresh evidence within the guard budget; keep throttle state across guards."""
         try:
-            budget = self.deadline.child(REF_SECONDS)
+            budget = self.deadline.child(CURRENCY_CHECK_SECONDS)
         except FetchError:
             raise Receipt(Operation.MAIN_REF, None, 0).error("deadline-exceeded") from None
         reply = self._api.get(

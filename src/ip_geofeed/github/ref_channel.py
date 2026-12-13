@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Never
 
-from ip_geofeed.github.currency import REF_SECONDS
+from ip_geofeed.domain.reports import CURRENCY_CHECK_SECONDS
 from ip_geofeed.networking.deadlines import Deadline, FetchError
 
 FD_ENV = "GEOFEED_CI_REF_FD"
@@ -37,7 +37,7 @@ def _unavailable(_deadline: Deadline) -> Never:
 
 def _query(sock: socket.socket, deadline: Deadline, request: bytes) -> bool:
     try:
-        budget = deadline.child(REF_SECONDS)
+        budget = deadline.child(CURRENCY_CHECK_SECONDS)
         sock.settimeout(budget.remaining())
         sock.sendall(request)
         sock.settimeout(budget.remaining())
