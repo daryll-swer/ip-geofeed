@@ -58,6 +58,7 @@ CANONICAL = {
     "authority.discovery": "Selection Discovery discover",
     "operations.audit": "audit",
     "github.currency": "current_main repository_name current_run publisher_current",
+    "publication.schedule": "Schedule PollState Action",
     "publication.verification": "verify_publication",
     "runtime": "require_runtime",
 }
@@ -346,6 +347,16 @@ class ArchitectureTests(unittest.TestCase):
             tuple(TopologicalSorter(graph).static_order())
         except CycleError as exc:
             self.fail(f"checkout import cycle: {exc.args[1]}")
+
+    def test_publication_scheduler_does_not_import_an_executor_or_clock(self) -> None:
+        module = "ip_geofeed.publication.schedule"
+        self.assertLessEqual(
+            {name for _, name in self.dependencies[module]}, {"dataclasses", "enum"}
+        )
+        self.assertIn(
+            module,
+            reachable_imports("ip_geofeed.publication.verification", self.dependencies),
+        )
 
     def test_http_retry_after_protocol_is_shared_and_stdlib_only(self) -> None:
         module = "ip_geofeed.networking.protocol"

@@ -1,8 +1,10 @@
 """Full producer receipts under publication, audit and diagnostic limits."""
 
 import json
+import socket
 import unittest
 from dataclasses import replace
+from functools import partial
 from unittest.mock import Mock, patch
 
 from ip_geofeed.authority.discovery import Discovery, discover
@@ -16,13 +18,25 @@ from ip_geofeed.evidence.validation import authority_scope_problem, decode_repor
 from ip_geofeed.geofeed.parser import parse_feed
 from ip_geofeed.geofeed.scope import revision_obligations
 from ip_geofeed.github import issues
-from ip_geofeed.networking.deadlines import Deadline
+from ip_geofeed.github.currency import MainRefReader
+from ip_geofeed.github.ref_channel import (
+    BEFORE_SWEEP,
+    CHECK,
+    CURRENT,
+    DISCOVER,
+    FINAL,
+    POLL,
+    START_SWEEP,
+    MainRefChecks,
+)
+from ip_geofeed.networking.deadlines import Deadline, FetchError
 from ip_geofeed.networking.transport import Response
 from ip_geofeed.publication.verification import verify_publication
 from tests.reference.obligations import accepted_inputs
 from tests.support import wire
 from tests.support.audit import fake_evidence, reg
 from tests.support.fixtures import Timer, complete_work
+from tools import live_checks
 
 
 def capped_discovery(report: Report, count: int) -> tuple[bytes, bytes, list[str]]:
@@ -55,6 +69,134 @@ def capped_discovery(report: Report, count: int) -> tuple[bytes, bytes, list[str
 
 
 class ReceiptCompactionTests(unittest.TestCase):
+    def test_refreshed_two_url_sweeps_pass_parent_ipc_without_reusing_interrupted_bodies(
+        self,
+    ) -> None:
+        candidate = b"8.8.8.0/24,US,,,\r\n9.9.9.0/24,US,,,\r\n"
+        policy_bytes = b'{"version":1,"delegations":[],"https_ports":[]}'
+        feed = parse_feed(candidate, own=True)
+        policy = Policy((), frozenset())
+        first = "https://a.example/feed"
+        second = "https://b.example/feed"
+        records = {
+            network("8.8.8.0/24"): reg("8.8.8.0/24", (first,)),
+            network("9.9.9.0/24"): reg("9.9.9.0/24", (second,)),
+        }
+        evidence = fake_evidence()
+        evidence.ranges.side_effect = lambda prefix, _: ([records[prefix]], records[prefix])
+
+        def registry(budget: Deadline, report: Report) -> Discovery:
+            return discover(
+                feed,
+                policy,
+                evidence,
+                budget,
+                report,
+                lambda: None,
+                required=frozenset(records),
+            )
+
+        with patch(
+            "ip_geofeed.geofeed.scope.read_revision_inputs", return_value=(candidate, policy_bytes)
+        ):
+            obligations = revision_obligations(wire.REVISION)
+        self.assertIsNotNone(obligations)
+        for interrupted in (False, True):
+            with self.subTest(interrupted=interrupted):
+                body = Response(200, candidate, {}, second)
+                transport = Mock()
+                transport.get.side_effect = (
+                    Response(200, candidate.replace(b"US", b"AU"), {}, first),
+                    body,
+                    Response(200, candidate, {}, first),
+                    FetchError("http-timeout") if interrupted else body,
+                )
+                report = Report("publication", wire.REVISION)
+                complete_work(report, "input")
+                reader = Mock(spec=MainRefReader)
+                reader.current.return_value = True
+                session = live_checks._ReferenceSession(reader)
+                requests: list[tuple[bytes, float]] = []
+                parent, child = socket.socketpair()
+                with parent, child:
+                    parent.settimeout(1)
+                    child.settimeout(1)
+
+                    def check(
+                        request: bytes,
+                        budget: Deadline,
+                        requests: list[tuple[bytes, float]] = requests,
+                        parent: socket.socket = parent,
+                        child: socket.socket = child,
+                        session: live_checks._ReferenceSession = session,
+                    ) -> bool:
+                        requests.append((request, budget.end))
+                        child.sendall(request)
+                        self.assertTrue(session.serve(parent))
+                        return child.recv(1) == CURRENT
+
+                    checkpoints = MainRefChecks(
+                        partial(check, CHECK),
+                        partial(check, FINAL),
+                        partial(check, DISCOVER),
+                        partial(check, BEFORE_SWEEP),
+                        partial(check, START_SWEEP),
+                        partial(check, POLL),
+                    )
+                    verify_publication(
+                        candidate,
+                        registry,
+                        checkpoints.current,
+                        transport,
+                        Timer(120).deadline,
+                        report,
+                        final_currency=checkpoints.final,
+                        checkpoints=checkpoints,
+                    )
+                self.assertEqual(
+                    requests,
+                    [
+                        (DISCOVER, 120),
+                        (BEFORE_SWEEP, 120),
+                        (START_SWEEP, 90),
+                        (POLL, 120),
+                        (DISCOVER, 120),
+                        (BEFORE_SWEEP, 120),
+                        (START_SWEEP, 110),
+                        (POLL, 120),
+                        (FINAL, 120),
+                    ],
+                )
+                text, outcome = serialise_report(report.snapshot())
+                status = REPORT_EXIT[outcome]
+                self.assertEqual(status, 2 if interrupted else 0)
+                forwarded = live_checks._report(
+                    wire.child_output(text),
+                    "publication",
+                    wire.REVISION,
+                    status,
+                    obligations=obligations,
+                    session=session,
+                    run=wire.BINDING,
+                )
+                decoded = decode_report(forwarded, "publication", wire.REVISION, run=wire.BINDING)
+                self.assertIsNone(authority_scope_problem(decoded, obligations))
+                receipts = decoded.receipts
+                if receipts is None:
+                    self.fail("expected projected work for the actual refreshed generation")
+                self.assertEqual(receipts.generation, 2)
+                self.assertEqual(
+                    receipts.groups,
+                    (
+                        Disposition.COMPLETE,
+                        Disposition.INCOMPLETE if interrupted else Disposition.COMPLETE,
+                    ),
+                )
+                codes = {"geofeed-signature-not-verified"}
+                if interrupted:
+                    codes.add("http-timeout")
+                self.assertEqual({finding.code for finding in decoded.findings}, codes)
+
     def test_compaction_keeps_empty_managed_and_unavailable_bgp_skip_prerequisites(self) -> None:
         cases: tuple[tuple[ReportMode, int], ...] = (
             ("publication", 98),
@@ -136,6 +278,15 @@ class ReceiptCompactionTests(unittest.TestCase):
                     candidate, registry, lambda _: True, transport, Timer(120).deadline, report
                 )
                 snapshot = report.snapshot()
+                complete_text, complete_outcome = serialise_report(snapshot)
+                complete = decode_report(complete_text, "publication", wire.REVISION)
+                receipts = complete.receipts
+                if receipts is None:
+                    self.fail("actual mixed discovery and publication must project receipts")
+                self.assertEqual(receipts.generation, 1 if matches else 2)
+                self.assertEqual(len(receipts.selections), 3)
+                self.assertEqual(len(receipts.groups), 2)
+                self.assertEqual(complete_outcome, "pass" if matches else "failure")
                 if not matches:
                     snapshot = replace(snapshot, source=replace(snapshot.source, prefixes=()))
                 text, outcome = serialise_report(snapshot)

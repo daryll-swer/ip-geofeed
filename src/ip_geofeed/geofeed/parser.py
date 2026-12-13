@@ -1,8 +1,9 @@
 """Pure parsing of managed and independent feed bytes."""
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 
 from ip_geofeed.domain.common import InputError
 from ip_geofeed.domain.networks import Network
@@ -16,8 +17,12 @@ type Location = tuple[str, str, str, str]
 class Feed:
     """Canonical prefixes and locations, with ordered public warnings."""
 
-    rows: dict[Network, Location]
+    rows: Mapping[Network, Location]
     warnings: tuple[tuple[str, int], ...]
+
+    def __post_init__(self) -> None:
+        rows: MappingProxyType[Network, Location] = MappingProxyType(dict(self.rows))
+        object.__setattr__(self, "rows", rows)
 
 
 def _normalise_codes(country: str, region: str, number: int) -> tuple[str, str]:

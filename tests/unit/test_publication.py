@@ -21,7 +21,20 @@ from ip_geofeed.networking.addresses import Target
 from ip_geofeed.networking.deadlines import Clock, Deadline, FetchError
 from ip_geofeed.networking.transport import Response, Transport
 from ip_geofeed.operations.publication import main as run_live_check
-from ip_geofeed.publication.verification import _Poll, verify_publication
+from ip_geofeed.publication.schedule import (
+    Confirm,
+    Discover,
+    Discovered,
+    DiscoveryStatus,
+    Fetch,
+    Fetched,
+    PollState,
+    Revision,
+    Schedule,
+    Wait,
+    Waited,
+)
+from ip_geofeed.publication.verification import verify_publication
 from tests.support.fixtures import (
     OBSERVATION_TIME,
     Timer,
@@ -491,40 +504,42 @@ class PublicationTests(unittest.TestCase):
         )
 
     def test_poll_wait_uses_one_clock_sample_to_decide_and_bound_sleep(self) -> None:
+        schedule, waiting = self._initial_wait(PUBLICATION_WINDOW)
+        early = schedule.advance(waiting, Waited(0), 59.75)
+        self.assertIsInstance(early.action, Confirm)
+        resumed = schedule.advance(early, Revision.CURRENT, 59.75)
+        action = resumed.action
+        if not isinstance(action, Wait):
+            self.fail("an early wake should wait only for the remaining quarter second")
+        self.assertEqual(action.until - 59.75, 0.25)
         for next_sample in (60.0, 60.125):
             with self.subTest(next_sample=next_sample):
-                now = Mock(side_effect=[59.75, next_sample, next_sample, next_sample])
-                sleep = Mock()
-                current = Mock()
-                clock = Clock(now, sleep)
-                poll = _Poll(
-                    EXPECTED,
-                    Mock(),
-                    current,
-                    self.transport,
-                    Deadline(clock, PUBLICATION_WINDOW),
-                    self.report,
-                )
-                self.assertTrue(poll.wait(0, 60, PUBLICATION_WINDOW))
-                sleep.assert_called_once_with(0.25)
-                current.assert_not_called()
+                retry = schedule.advance(resumed, Waited(59.75), next_sample)
+                guard = retry.action
+                if not isinstance(guard, Confirm):
+                    self.fail("retry must check currency before fetching")
+                self.assertIsInstance(guard.then, Fetch)
 
     def test_poll_wait_does_not_sleep_or_check_currency_at_or_after_final_wake(self) -> None:
-        for now in (30, 31):
+        schedule, waiting = self._initial_wait(120)
+        for now in (90, 91):
             with self.subTest(now=now):
-                sleep = Mock()
-                current = Mock()
-                poll = _Poll(
-                    EXPECTED,
-                    Mock(),
-                    current,
-                    self.transport,
-                    Deadline(Clock(Mock(return_value=now), sleep), PUBLICATION_WINDOW),
-                    self.report,
-                )
-                self.assertTrue(poll.wait(0, 60, 30))
-                sleep.assert_not_called()
-                current.assert_not_called()
+                refresh = schedule.advance(waiting, Waited(0), now)
+                self.assertEqual(refresh.action, Confirm(Discover(2)))
+
+    def _initial_wait(self, end: float) -> tuple[Schedule, PollState]:
+        schedule = Schedule.create(0, end, revision_seconds=45, backoff_cap=900)
+        discovering = schedule.advance(schedule.begin(), Revision.CURRENT, 0)
+        planned = schedule.advance(
+            discovering, Discovered(Discover(1), DiscoveryStatus.READY, (URL,)), 0
+        )
+        reading = schedule.advance(planned, Revision.CURRENT, 0)
+        fetch = reading.action
+        if not isinstance(fetch, Fetch):
+            self.fail("initial discovery should be followed by a fetch")
+        waiting = schedule.advance(reading, Fetched(fetch, False, 0), 0)
+        self.assertIsInstance(waiting.action, Wait)
+        return schedule, waiting
 
     def test_exact_decoded_bytes_not_rows_and_ignore_delegated_feed(self) -> None:
         self.transport.get.side_effect = [
