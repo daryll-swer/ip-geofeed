@@ -73,6 +73,8 @@ for what the automated checks can and cannot establish.
 
 This repository publishes CRLF line endings. Independent feeds using LF remain readable with a warning. [Publication verification](docs/adr/0016-publication-integrity.md) checks the CSV and policy against the same accepted revision. It compares full response bodies with the accepted CSV, allowing up to two hours for convergence. Superseded revisions do not replace newer findings.
 
+All managed feeds must match in the same [polling round](docs/adr/0022-publication-scheduling.md). Before reporting persistent divergence, the verifier refreshes discovery and checks the resulting selection again.
+
 Pull requests run the audit without publication verification. On trusted main runs, a read-only [GitHub revision check](docs/adr/0011-publication-currency.md) confirms that the accepted commit is still current. If GitHub cannot confirm it, verification is incomplete. That alone does not indicate incorrect published bytes.
 
 Live audits run on changes, on request and weekly (Saturday, 12:00 IST). Scheduling is best effort. Trusted runs maintain one tracking issue for warnings, failures and incomplete results. [Issue reporting](docs/adr/0003-issue-reconciliation.md) can fail independently of the audit. The separate Python maintenance workflow is configured to report release drift weekly in its job summary. It cannot upgrade the runtime or raise a geofeed incident.

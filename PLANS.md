@@ -16,14 +16,61 @@ Do not infer authorisation from this file.
    redirect delays, keep authenticated operations isolated.
 3. Verified: [PR #25](https://github.com/daryll-swer/ip-geofeed/pull/25#issuecomment-7675857891) at `b892910`.
    Independent model, generated tests, inventory and test ID migration.
-4. Locally verified: `refactor/evidence-contract-v4`. Typed transitions, bounded
+4. Verified: [PR #26](https://github.com/daryll-swer/ip-geofeed/pull/26#issuecomment-7676559192) at `65ff2fa`. Typed transitions, bounded
    receipts, atomic migration of both producers and receivers.
-5. Pending: `refactor/publication-state-machine`. Separate scheduling
-   decisions from I/O, then independently re-audit the merged tree.
+5. Locally verified: `refactor/publication-state-machine`. Scheduling
+   decisions separated from I/O. Hosted verification and final review
+   belong on the [scheduler PR](https://github.com/daryll-swer/ip-geofeed/pulls?q=is%3Apr+head%3Arefactor%2Fpublication-state-machine).
 
-Next: check the protected PR tree and both hosted jobs. Verify v4
-reports, forwarded binding, issue behaviour and both publications on
-accepted main before proceeding to scheduling. No mixed-version recovery.
+Next: check the scheduler PR for the reviewed tree, protected CI, accepted
+main runs, actual report handoff, issue state and independent re-audit.
+Complete missing [release checks](#release-sequence) in order. If the
+evidence is complete and consistent, no further change is planned.
+
+### Publication scheduling
+
+[ADR 0022](docs/adr/0022-publication-scheduling.md). On `65ff2fa`,
+the two short and delayed discovery controls passed. Clearing a source
+mapping emptied a supposedly frozen feed. With a synthetic clock that
+never advanced, the previous poll kept sleeping in both 120-second and
+7,200-second windows (stopped after six calls). This is a laboratory
+progress check, not a reported incident.
+
+All 3,920 offline traces matched the baseline: 800 combinations of result, latency and selection;
+960 boundary cases; 720 cache and late-wake cases; 1,440 cases using
+the parent revision session with synthetic replies. Include the first
+ordinary wake after 60 seconds: a draft scheduled a second wait to
+6,510 instead of attempting the next sweep.
+
+Additional checks inject pre-emption between action selection and
+dispatch. A draft slept a full minute after 59.75 seconds had already
+elapsed, and could start the second discovery guard at 7,110. After
+correction the wake was at 60. The second guard started at 7,109.999,
+but not at 7,110 or 7,111. A final clock read and a system call are
+not atomic.
+
+Two additional sets of 4,320 offline scheduler traces, with and without
+dispatch delays, checked missing and superseded currency, stale action
+results, terminal states, progress and guard windows. Stalled timers
+stopped incomplete after one sleep. These simulated timings are not
+service latency or a guarantee of real-time execution.
+
+The [independent trace rules](tests/reference/scheduling.py) checked 108
+generated one-URL cases. Removing guard checks or replacing the second
+URL checkpoint with a generic check failed the intended regressions.
+The production executor and parent session also agreed on two-URL
+replacement sweeps at 7,095: a successful control evaluated both;
+interrupting either download left one evaluated and no recovery.
+
+Local gate: 518 tests, including every one of the 502 discovered IDs
+at `65ff2fa` unchanged. All 426 original IDs accounted for, including
+101 moved. Match the exact candidate SHA and tree on the scheduler PR
+before relying on the results. Statement coverage 3,971/4,430
+(89.6%). Strict mypy and Ruff passed on 124 files. Formatting,
+actionlint, limited scan, validation, comparison and whitespace checks
+passed. Independent architecture and security reviews cleared the
+corrected code. No changes to feed bytes, policy, workflow permissions,
+production dependencies or runtime pin.
 
 ### Execution receipts
 
@@ -64,8 +111,11 @@ passed. Advisory production Any diagnostics: 23. Independent reviewers
 cleared the corrected implementation. The local inspector rejected
 v3, oversized input, invalid bindings and unknown fields. See the
 [mixed publication regression](tests/properties/test_receipt_compaction.py)
-for byte mismatch plus unavailable receipts. Record candidate and
-accepted commit identities with hosted verification on the PR.
+for byte mismatch plus unavailable receipts. On accepted main, both
+reports matched the publisher handoff and seven observed route
+evaluations passed. Both endpoints matched Git. Replaying the pair
+offline accepted the originals and rejected 2,401 altered inputs.
+See PR #26 above for hosted runs and issue state.
 
 ### Independent verification
 

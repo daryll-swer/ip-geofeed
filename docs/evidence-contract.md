@@ -63,6 +63,12 @@ limits downloads, not revision checks. Interim HTTP responses are not
 evaluations. Unresolved equal-range reference conflicts are incomplete
 authority evidence, not proof that a feed is absent.
 
+For [publication scheduling](adr/0022-publication-scheduling.md),
+distinguish a guard from a sweep start. A guard alone supplies no
+body. A new sweep replaces all prior body evidence, including results
+for unchanged URLs. A poll ending in a full match still requires a
+separate final currency confirmation.
+
 Discovery requires `0 <= managed_urls <= selected_urls <= 4096`. Audit
 uses `selected_urls`; publication uses `managed_urls`. Changing the
 selection invalidates old work. Findings carry `stage`, `severity`,

@@ -19,10 +19,27 @@ from ip_geofeed.github.ref_channel import MainRefChecks
 from ip_geofeed.networking.deadlines import Deadline, FetchError
 from ip_geofeed.networking.transport import Transport
 from ip_geofeed.publication.cache import BACKOFF_CAP, cache_delay
+from ip_geofeed.publication.schedule import (
+    Confirm,
+    Discover,
+    Discovered,
+    DiscoveryStatus,
+    Fetch,
+    Fetched,
+    Finish,
+    FinishKind,
+    PollState,
+    Result,
+    Revision,
+    Schedule,
+    StopIncomplete,
+    Superseded,
+    SweepId,
+    SweepUnavailable,
+    Wait,
+    Waited,
+)
 
-_DISCOVERY_REFRESH_RESERVE = 10 * 60
-_LAST_SWEEP_LEAD = 15
-_CURRENCY_INTERVAL = 120
 _STAGE: Final = "publication"
 
 type _Discover = Callable[[Deadline, Report], Discovery]
@@ -38,7 +55,7 @@ class _PollResult:
 
 
 @dataclass
-class _Poll:
+class _Execution:
     expected: bytes
     discovery: _Discover
     current: _Current
@@ -48,15 +65,16 @@ class _Poll:
     final_currency: _Current | None = None
     results: dict[str, _PollResult] = field(default_factory=dict)
     checkpoints: MainRefChecks | None = None
+    sweep: SweepId | None = None
 
-    def guard(self, *, final: bool = False, check: _Current | None = None) -> bool:
+    def confirm(self, action: Confirm) -> Revision:
+        check = self._revision_check(action)
         # Every guard replaces the prior currency proof, including a failed final check.
         self.report.reset("currency")
         self.report.start("currency", ("head",))
         try:
             self.deadline.remaining()
             self.report.attempt("currency", "head")
-            check = (self.final_currency or self.current) if final else check or self.current
             try:
                 current = check(self.deadline)
             except OSError:
@@ -65,19 +83,30 @@ class _Poll:
                 self.deadline.remaining()
         except FetchError as exc:
             self.report.add("currency", "incomplete", exc.code)
-            return False
+            return Revision.UNAVAILABLE
         self.report.evaluate("currency", "head")
         if not current:
             self.report.supersede()
             if self.report.execution("authority").work.expected is None:
                 self.report.skip("authority", StageReason.STALE_REVISION)
-            return False
+            return Revision.SUPERSEDED
         self.report.finish("currency")
-        return True
+        return Revision.CURRENT
 
-    def discover(self) -> set[str] | None:
+    def _revision_check(self, action: Confirm) -> _Current:
+        if isinstance(action.then, Finish):
+            return self.final_currency or self.current
+        if self.checkpoints is not None:
+            if isinstance(action.then, Discover):
+                return self.checkpoints.discover
+            if isinstance(action.then, Fetch):
+                return self.checkpoints.poll if action.then.index else self.checkpoints.before_sweep
+        return self.current
+
+    def discover(self, request: Discover) -> Discovered:
         self.report.reset("authority")
         self.results.clear()
+        self.sweep = None
         try:
             self.deadline.remaining()
             selected = self.discovery(self.deadline, self.report)
@@ -86,10 +115,14 @@ class _Poll:
             selected = Discovery(())
         if not self.report.matches_selection(choice.witness() for choice in selected.selected):
             self.report.add("publication", "incomplete", "authority-selection-mismatch")
-            return None
-        return selected.managed
+            return Discovered(request, DiscoveryStatus.INCOMPLETE)
+        if self.report.execution(
+            "authority"
+        ).state != StageState.COMPLETE or self.report.has_failure("authority"):
+            return Discovered(request, DiscoveryStatus.BLOCKED)
+        return Discovered(request, DiscoveryStatus.READY, tuple(sorted(selected.managed)))
 
-    def fetch(self, url: str, budget: Deadline) -> _PollResult:
+    def _read(self, url: str, budget: Deadline) -> _PollResult:
         try:
             response = self.transport.get(url, budget, fresh=True)
             budget.remaining()
@@ -122,30 +155,23 @@ class _Poll:
             return _PollResult("incomplete", exc.code, byte_mismatch=byte_mismatch)
         return verdict
 
-    def poll(self, urls: set[str], budget: Deadline, latest_guard: float) -> bool:
-        # A guard may use the remaining download time before any new fetch starts.
-        # Once a fetch starts, only this sweep can prove a result.
-        sweep: dict[str, _PollResult] = {}
-        for url in sorted(urls):
-            if budget.clock.now() >= min(budget.end, latest_guard):
-                break
-            check = None
-            if self.checkpoints is not None:
-                check = self.checkpoints.poll if sweep else self.checkpoints.before_sweep
-            if not self.guard(check=check):
-                return False
-            if budget.clock.now() >= budget.end:
-                break
-            if not sweep:
-                self.report.reset(_STAGE)
-                self.report.start(_STAGE, urls)
-                self.results = sweep
-                if not self._start_sweep(budget):
-                    return False
-            self.report.attempt(_STAGE, url)
-            self.results = sweep
-            sweep[url] = self.fetch(url, budget)
-        return True
+    def fetch(self, action: Fetch, urls: tuple[str, ...]) -> Fetched | SweepUnavailable:
+        budget = Deadline(self.deadline.clock, action.download_by)
+        if action.index == 0:
+            # The guard alone did not replace the previous sweep. Starting this
+            # one destroys it even if the start acknowledgement or first read fails.
+            self.report.reset(_STAGE)
+            self.report.start(_STAGE, urls)
+            self.results.clear()
+            self.sweep = action.sweep
+            if not self._start_sweep(budget):
+                return SweepUnavailable(action)
+        if action.sweep != self.sweep:
+            raise ValueError("publication fetch does not belong to the active sweep")
+        self.report.attempt(_STAGE, action.url)
+        result = self._read(action.url, budget)
+        self.results[action.url] = result
+        return Fetched(action, result.outcome == "pass", result.cache_delay)
 
     def _start_sweep(self, budget: Deadline) -> bool:
         if self.checkpoints is None:
@@ -159,88 +185,75 @@ class _Poll:
             self.report.add(_STAGE, "incomplete", "main-reference-ipc-unavailable")
         return False
 
-    def matched(self, urls: set[str]) -> bool:
-        if not all(url in self.results and self.results[url].outcome == "pass" for url in urls):
-            return False
-        if self.guard(final=True):
-            for url in urls:
-                self.report.evaluate(_STAGE, url)
-            self.report.finish(_STAGE)
-        return True
+    def finish(self, action: Finish, state: PollState) -> None:
+        if action.kind == FinishKind.BLOCKED:
+            self.report.skip(_STAGE, StageReason.AUTHORITY_BLOCKED)
+        elif action.kind == FinishKind.NO_MANAGED:
+            self.report.skip(_STAGE, StageReason.NO_MANAGED_URLS)
+            self.report.add(_STAGE, "warning", "no-managed-publications")
+        else:
+            identity = state.sweep.identity if state.sweep else None
+            if identity != self.sweep or state.selection is None:
+                raise ValueError("publication finish does not belong to the active sweep")
+            self._assess(state.selection.urls)
 
-    def wait(
-        self, now: float, backoff: int, latest_wake: float, *, guard_before: float | None = None
-    ) -> bool:
-        delay = max([backoff] + [item.cache_delay for item in self.results.values()])
-        cutoff = latest_wake if guard_before is None else min(latest_wake, guard_before)
-        wake = min(now + delay, cutoff)
-        clock = self.deadline.clock
-        while (remaining := wake - clock.now()) > 0:
-            clock.sleep(min(_CURRENCY_INTERVAL, remaining))
-            # The next poll already checks currency at the final wake.
-            if clock.now() < wake and not self.guard():
-                return False
-        # Once optional work closes, wait for mandatory rediscovery without
-        # starting another ordinary guard that could consume its reserve.
-        if cutoff < latest_wake and (tick := clock.now()) >= cutoff:
-            while tick < latest_wake:
-                clock.sleep(latest_wake - tick)
-                tick = clock.now()
-        return True
-
-    def finish(self, urls: set[str], *, refreshed: bool) -> None:
-        if not refreshed:
-            self.report.add(_STAGE, "incomplete", "publication-final-check-unavailable")
-            return
-        if not self.guard(final=True):
-            return
+    def _assess(self, urls: tuple[str, ...]) -> None:
         # Record exact-byte evidence first so it survives if other findings fill the report.
-        if any(self.results[url].byte_mismatch for url in urls if url in self.results):
+        if any(verdict.byte_mismatch for verdict in self.results.values()):
             self.report.add(_STAGE, "failure", "publication-byte-mismatch")
-        for url in sorted(urls):
-            verdict = self.results.get(url)
-            if verdict is None:
-                self.report.add(_STAGE, "incomplete", "publication-final-check-unavailable")
-                continue
-            if verdict.outcome != "incomplete" or verdict.byte_mismatch:
-                self.report.evaluate(
-                    _STAGE,
-                    url,
-                    Disposition.COMPLETE if verdict.outcome == "pass" else Disposition.FAILURE,
-                )
-            if verdict.outcome != "pass":
-                # Once complete bytes prove divergence, the optional parse cannot
-                # invalidate that evidence. Missing bodies still remain incomplete.
-                severity = "warning" if verdict.byte_mismatch else verdict.outcome
-                self.report.add(_STAGE, severity, verdict.code)
+        for url in urls:
+            self._record(url)
         self.report.finish(_STAGE)
 
-    def plan(self, urls: set[str]) -> bool:
-        # Check expiry after discovery, even if it returned no URLs.
-        if self.deadline.clock.now() >= self.deadline.end:
-            self.guard()
-            return False
-        if self.report.execution(
-            "authority"
-        ).state != StageState.COMPLETE or self.report.has_failure("authority"):
-            self.report.skip(_STAGE, StageReason.AUTHORITY_BLOCKED)
-            return False
-        if not urls:
-            if self.guard(final=True):
-                self.report.skip(_STAGE, StageReason.NO_MANAGED_URLS)
-                self.report.add(_STAGE, "warning", "no-managed-publications")
-            return False
-        self.report.start(_STAGE, urls)
-        return True
+    def _record(self, url: str) -> None:
+        verdict = self.results.get(url)
+        if verdict is None:
+            self.report.add(_STAGE, "incomplete", "publication-final-check-unavailable")
+            return
+        if verdict.outcome != "incomplete" or verdict.byte_mismatch:
+            self.report.evaluate(
+                _STAGE,
+                url,
+                Disposition.COMPLETE if verdict.outcome == "pass" else Disposition.FAILURE,
+            )
+        if verdict.outcome != "pass":
+            # A diagnostic parse does not invalidate a full body that proved divergence.
+            severity = "warning" if verdict.byte_mismatch else verdict.outcome
+            self.report.add(_STAGE, severity, verdict.code)
 
-    def select(self) -> set[str] | None:
-        # A regular currency check still uses the true deadline and IPC budget.
-        if not self.guard(check=self.checkpoints.discover if self.checkpoints else None):
-            return None
-        urls = self.discover()
-        if urls is None:
-            return None
-        return urls if self.plan(urls) else None
+    def run(self, schedule: Schedule) -> None:
+        state = schedule.begin()
+        while True:
+            state = schedule.before_action(state, self.deadline.clock.now())
+            action = state.action
+            if isinstance(action, Finish):
+                self.finish(action, state)
+                return
+            if isinstance(action, StopIncomplete):
+                if action.final_check_unavailable:
+                    self.report.add(_STAGE, "incomplete", "publication-final-check-unavailable")
+                return
+            if isinstance(action, Superseded):
+                return
+            result = self._execute(action, state)
+            state = schedule.advance(state, result, self.deadline.clock.now())
+            if isinstance(result, Discovered) and state.selection is not None:
+                self.report.start(_STAGE, state.selection.urls)
+
+    def _execute(self, action: Confirm | Discover | Fetch | Wait, state: PollState) -> Result:
+        if isinstance(action, Confirm):
+            return self.confirm(action)
+        if isinstance(action, Discover):
+            return self.discover(action)
+        if isinstance(action, Wait):
+            clock = self.deadline.clock
+            checked_at = clock.now()
+            if (remaining := action.until - checked_at) > 0:
+                clock.sleep(remaining)
+            return Waited(checked_at)
+        if state.selection is None:
+            raise ValueError("publication fetch lacks a selection")
+        return self.fetch(action, state.selection.urls)
 
 
 def verify_publication(
@@ -255,7 +268,7 @@ def verify_publication(
     checkpoints: MainRefChecks | None = None,
 ) -> None:
     """Poll managed publications and refresh discovery before final mismatch findings."""
-    poll = _Poll(
+    execution = _Execution(
         expected,
         discovery,
         current,
@@ -265,49 +278,11 @@ def verify_publication(
         final_currency,
         checkpoints=checkpoints,
     )
-    refresh_reserve = min(_DISCOVERY_REFRESH_RESERVE, (deadline.end - deadline.clock.now()) / 4)
-    refresh_time = deadline.end - refresh_reserve
-    # Leave room for one ordinary guard, the last downloads, and final confirmation.
-    # On short windows split the final phase; never shorten an actual IPC call.
-    guard_reserve = min(CURRENCY_CHECK_SECONDS, refresh_reserve / 3)
-    downloads = Deadline(deadline.clock, deadline.end - guard_reserve)
-    latest_guard = downloads.end - guard_reserve
-    # An optional replacement must leave the full ordinary and final IPC budgets.
-    # A short window can still attempt its first post-refresh sweep.
-    optional_guard = deadline.end - 2 * CURRENCY_CHECK_SECONDS
-    last_sweep = optional_guard - min(
-        _LAST_SWEEP_LEAD, max(0.0, (optional_guard - refresh_time) / 2)
-    )
-    refresh_at: float | None = refresh_time
-    urls = poll.select()
-    if urls is None:
-        return
-    backoff = 60
-    sweep_guard = latest_guard
-    while (now := deadline.clock.now()) < (
-        latest_guard if refresh_at is not None else optional_guard
-    ):
-        if refresh_at is not None and now >= refresh_at:
-            urls = poll.select()
-            if urls is None:
-                return
-            refresh_at = None
-            sweep_guard = latest_guard
-        budget = downloads if refresh_at is None else Deadline(deadline.clock, refresh_at)
-        if not poll.poll(urls, budget, sweep_guard):
-            return
-        now = deadline.clock.now()
-        if refresh_at is not None and now >= refresh_at:
-            continue
-        if poll.matched(urls):
-            return
-        if refresh_at is None and now >= last_sweep:
-            break
-        sweep_guard = (
-            optional_guard if refresh_at is None else refresh_at - 2 * CURRENCY_CHECK_SECONDS
+    execution.run(
+        Schedule.create(
+            deadline.clock.now(),
+            deadline.end,
+            revision_seconds=CURRENCY_CHECK_SECONDS,
+            backoff_cap=BACKOFF_CAP,
         )
-        wake = last_sweep if refresh_at is None else refresh_at
-        if not poll.wait(now, backoff, wake, guard_before=sweep_guard):
-            return
-        backoff = min(BACKOFF_CAP, backoff * 2)
-    poll.finish(urls, refreshed=refresh_at is None)
+    )

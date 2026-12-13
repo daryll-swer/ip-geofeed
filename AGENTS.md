@@ -100,6 +100,12 @@ successful earlier sweep cannot supply later guards or bodies. A
 confirmed obsolete revision must still stop issue handling if the
 child fails to return a valid report.
 
+For [polling](docs/adr/0022-publication-scheduling.md), trace the
+monotonic times of each guard, sweep start, fetch and final reply.
+Distinguish a delayed guard from an interrupted replacement. Recheck
+both optional guard cutoffs and short windows with synthetic clocks.
+Test the scheduler and the actual parent/child handoff separately.
+
 For [publication](docs/adr/0016-publication-integrity.md), check both Git
 blobs. A policy-only change can block verification even with identical
 CSV data. Distinguish missing accepted bytes from confirmed drift. An

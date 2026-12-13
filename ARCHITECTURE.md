@@ -10,7 +10,7 @@ The POSIX [launcher](geofeed) selects the interpreter and executes [src](src/__m
 | --- | --- | --- |
 | `validate`, `compare` | `geofeed/comparison.py`, `files.py`, `parser.py`, `geography.py` | Read candidate, policy and optional comparison; never rewrite data |
 | `audit` | `operations/publication.py` and `operations/audit.py` | Check authority, selected publications and observed route origins |
-| `verify-publication` | `operations/publication.py`, `publication/verification.py`, `publication/cache.py` | Check accepted main bytes and poll managed publications |
+| `verify-publication` | `operations/publication.py`, `publication/verification.py`, `publication/schedule.py`, `publication/cache.py` | Check accepted main bytes and poll managed publications |
 | `reconcile-issue` | `github/issues.py`, `reporting.py`, `currency.py`, `client.py` | Check reports, run identity and issue state before an authorised mutation |
 | `inspect-evidence` | `operations/inspection.py` | Decode a bounded local v4 report without credentials, site packages or network access |
 | `check-runtime` | `operations/maintenance.py` | Query Python.org for stable releases; no geofeed report or pin change |
@@ -63,6 +63,15 @@ responses, not cached bodies. The first polling phase yields to
 rediscovery without reducing the revision channel's outer deadline.
 The launcher disables site packages in the CI parent from process start;
 only the credential-free live children need the ISO data.
+
+[Publication scheduling](docs/adr/0022-publication-scheduling.md) is
+split at the I/O boundary. `publication/schedule.py` takes an immutable
+poll state, a result and a monotonic clock reading. It returns the next
+state and action. Discovery generation and sweep number distinguish
+retries from replacement work. `publication/verification.py` executes
+the action, holds private results, checks revision currency and updates
+the report. Neither a planned fetch nor a scheduled wake counts as an
+evaluation. Cache metadata can affect the wait, never the byte verdict.
 
 PRs run only the audit. On trusted main events the [workflow adapter](tools/live_checks.py) receives a read-only token. It checks the fixed main ref against the event SHA on demand. The audit and publication processes receive neither the credential nor the job output file path. Only publication can request a fresh verdict over an inherited socket. Local verification uses public reads. See [ADR 0011](docs/adr/0011-publication-currency.md) for budgets and failure handling.
 

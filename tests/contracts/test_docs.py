@@ -67,9 +67,10 @@ class DocumentationTests(unittest.TestCase):
         for name in sorted(ROOT_DOCS):
             with self.subTest(document=name):
                 self.assertTrue((ROOT / name).is_file())
-        for number in range(1, 22):
+        for number in range(1, 23):
             with self.subTest(adr=number):
                 self.assertEqual(len(read_adrs(number)), 1, "expected exactly one numbered ADR")
+        self.assertTrue((ROOT / "docs/adr/0022-publication-scheduling.md").is_file())
 
     def test_relative_links_and_anchors(self) -> None:
         for doc in documents():
