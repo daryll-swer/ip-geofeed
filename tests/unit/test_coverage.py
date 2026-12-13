@@ -1,5 +1,6 @@
 """Check statement gates and branch-arm counting without sharing monitoring IDs."""
 
+import ast
 import io
 import json
 import os
@@ -8,12 +9,12 @@ import sys
 import tempfile
 import unittest
 from collections.abc import Iterator
-from contextlib import AbstractContextManager, redirect_stderr, redirect_stdout
+from contextlib import AbstractContextManager, nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
 from ip_geofeed.runtime import ROOT, STRICT_FLAGS
-from tools import statement_coverage
+from tools import statement_coverage, verification
 from tools.statement_coverage import Coverage
 
 _CHOOSE = '''\
@@ -192,3 +193,61 @@ class CoverageTests(unittest.TestCase):
                             Coverage()
                     finally:
                         alias.unlink()
+
+    def test_invalid_coverage_source_fails_check_safely_and_both_later_gates_run(self) -> None:
+        src = self.source / "src"
+        src.mkdir()
+        for name, source, line in (
+            ("bad_parse.py", "value = 1\nprivate_source_marker = (\n", 2),
+            ("bad_compile.py", "value = 1\nreturn 'private_source_marker'\n", 2),
+            ("null_byte.py", "private_source_marker = \x00\n", None),
+            ("bad\n\x1b.py", "private_source_marker = (\n", 1),
+            ("long_" + "x" * 210 + ".py", "private_source_marker = (\n", 1),
+        ):
+            path = src / name
+            path.write_text(source, encoding="ascii")
+            with (
+                self.subTest(name=name),
+                patch.object(statement_coverage, "SOURCE", src),
+                patch.object(verification, "_test_files", return_value=[]),
+                patch.object(verification, "_discover"),
+                patch.object(verification, "_run_suite", return_value=True),
+                patch.object(verification, "load_checkout_package"),
+                patch.object(verification, "OFFLINE", verification._Offline()),
+                patch.object(Coverage, "watch", return_value=nullcontext()),
+                patch("sys.addaudithook"),
+                patch.object(
+                    verification, "_quality", side_effect=ValueError("quality failed")
+                ) as quality,
+                patch.object(verification, "_scan_secrets", return_value=True) as scan,
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(io.StringIO()) as errors,
+            ):
+                try:
+                    self.assertEqual(verification.main("check", []), 1)
+                finally:
+                    path.unlink()
+                quality.assert_called_once_with()
+                scan.assert_called_once_with()
+                diagnostic, quality_message = errors.getvalue().splitlines()
+                location = f":{line}" if line is not None else ": line unavailable"
+                if len(name) <= 200:
+                    self.assertIn(f"src/{ascii(name)[1:-1]}{location}", diagnostic)
+                else:
+                    self.assertIn(f"src/{name[:40]}", diagnostic)
+                    self.assertTrue(diagnostic.endswith(location))
+                self.assertLessEqual(len(diagnostic), 240)
+                self.assertNotIn("private_source_marker", diagnostic)
+                self.assertNotIn(str(self.source), diagnostic)
+                self.assertNotIn("Traceback", diagnostic)
+                self.assertEqual(quality_message, "quality checks: quality failed")
+
+    def test_coverage_compilation_does_not_swallow_keyboard_interrupt(self) -> None:
+        (self.source / "fixture.py").write_text(_CHOOSE, encoding="ascii")
+        with (
+            patch.object(statement_coverage, "SOURCE", self.source),
+            patch.object(ast, "parse", side_effect=KeyboardInterrupt),
+            redirect_stdout(io.StringIO()),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            Coverage().report(enforce=False)

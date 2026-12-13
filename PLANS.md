@@ -2,7 +2,38 @@
 
 Read [AGENTS.md](AGENTS.md), [architecture](ARCHITECTURE.md) and the applicable ADR before editing. Recheck the actual checkout, protection and current workflow results; recorded observations are not live health.
 
-## Local hardening complete
+## Verification changes ready for review
+
+The 280-test candidate [`9d8223b`](https://github.com/daryll-swer/ip-geofeed/commit/9d8223bd9399af71ededa3ba4403b6b5ef777cf3)
+was committed and pushed. The remote feature ref matched the full local
+commit ID; `main` remained at `d423998`. That push did not request a PR.
+
+All four [review findings](docs/reviews/2026-12-13-hardening.md)
+are addressed. The [verification rules](docs/adr/0005-strict-verification.md#verification-failure-modes)
+cover command order and execution, coverage failures, per-suite execution,
+fixture exits, the audit hook and site-free launcher. No production package,
+workflow, dependency, policy or geofeed changes relative to `9d8223b`.
+
+- All 280 baseline IDs retained. The full check passed 290 tests, Ruff lint
+  and formatting, strict mypy, actionlint and the limited pattern scan.
+  In-process source coverage is unchanged; it does not measure the runner.
+- Separate in-memory checks rejected all 13 altered workflows (previously
+  two) and all 24 ordered mixed-suite skip cases (previously none). Three
+  compile failures returned 1 and attempted each later gate once.
+- Independent review exposed a pin-drift test failing for the wrong reason.
+  The corrected test fails when only the pin consistency guard is removed.
+  Coverage errors omit source; Ruff and test tracebacks may still show it.
+- The three extra mypy restrictions passed across 72 files. Expression-level
+  checks remain diagnostic, not a CI gate. No typing policy change.
+
+**Next:** confirm the remote head and review the
+[feature PR](https://github.com/daryll-swer/ip-geofeed/pulls?q=is%3Apr+head%3Afix%2Fgeofeed-evidence-and-reconciliation).
+Hosted results are pending at this commit. Use the PR verification record
+and Actions runs for the exact candidate. Require a passing `validate`,
+review the read-only live audit and confirm the privileged publisher was
+skipped. Stop for explicit merge approval. No deployment is authorised.
+
+## Published branch checkpoint
 
 Branch `fix/geofeed-evidence-and-reconciliation` starts at `d423998` (264 tests).
 The four fixes cover missing RPKI evidence on observed routes, malformed
@@ -22,12 +53,6 @@ Statement lines: 2,377/2,713 (87.6%); informational bytecode arms:
 actionlint, the limited pattern scan and diff whitespace checks passed.
 The CSV matched the baseline hash below. A separate 36-case offline matrix
 checked the producer, workflow adapter and issue recovery together.
-
-**Next:** confirm the pushed feature branch SHA matches this 280-test
-candidate. Remote confirmation is pending at this checkpoint. Then address
-the four [engineering review](docs/reviews/2026-12-13-hardening.md) findings
-as a separate local change. Stop for review before committing that change
-or opening a PR. No live audit, issue write or deployment is authorised.
 
 ## Baseline and rollout
 

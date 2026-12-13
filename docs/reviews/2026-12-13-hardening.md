@@ -1,7 +1,9 @@
 # Engineering review: geofeed hardening
 
-Local comparison with `d423998`. These are review findings, not approved
-workflow or dependency changes. See [task state](../../PLANS.md) for delivery.
+Historical comparison of `9d8223b` with `d423998`. The findings below describe
+the 280-test candidate, not the current checkout. See [task state](../../PLANS.md)
+for follow-up results and [ADR 0005](../adr/0005-strict-verification.md#verification-failure-modes)
+for verification requirements.
 
 ## Findings in priority order
 
@@ -49,7 +51,10 @@ set independently with `.tooling/bin/mypy --strict --no-incremental
 The [decoder](../../src/ip_geofeed/networking/transport.py) now returns
 values typed as `object`. Callers must narrow them. Report literals restrict
 internal states; runtime checks still validate incoming fields before casts.
-The first option set is a candidate for separate enforcement. The expression
+The first option set detected deliberate examples of an explicit `Any`,
+an unfollowed import leaking into an argument type and a decorator erasing
+the result type. Recommend enabling these three flags together in a separate
+policy decision after confirming the pinned CI environment. The expression
 check counts diagnostics, not defects: one untyped value can affect many
 expressions. The expanded tests include dynamic mock payloads. Prefer typed
 fixture builders and explicit assertions at JSON boundaries to blanket casts.

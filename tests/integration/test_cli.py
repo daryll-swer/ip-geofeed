@@ -3,6 +3,7 @@
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from itertools import permutations
@@ -110,6 +111,41 @@ class CliTests(unittest.TestCase):
                 result = self.cli(*invalid)
                 self.assertEqual((result.returncode, result.stdout), (2, ""))
                 self.assertIn("usage: geofeed", result.stderr)
+
+    def test_site_free_commands_use_real_launcher_on_local_and_ci_paths_without_credentials(
+        self,
+    ) -> None:
+        # The shim distinguishes CI's PATH lookup from the local checkout interpreter.
+        python = self.work / "python3"
+        python.write_text(
+            "#!/bin/sh\n"
+            "printf 'CI interpreter selected\\n' >&2\n"
+            'exec "$TEST_PINNED_PYTHON" "$@"\n',
+            encoding="ascii",
+        )
+        python.chmod(0o700)
+        before = set(self.work.iterdir())
+        for switch in (None, "CI", "GITHUB_ACTIONS"):
+            with self.subTest(switch=switch):
+                env = {
+                    "PATH": f"{self.work}{os.pathsep}{os.defpath}",
+                    "TEST_PINNED_PYTHON": sys.executable,
+                }
+                if switch is not None:
+                    env[switch] = "true"
+                stderr = "" if switch is None else "CI interpreter selected\n"
+                for command in ("reconcile-issue", "check-runtime"):
+                    with self.subTest(command=command):
+                        result = self.cli(command, "--help", env=env)
+                        self.assertEqual((result.returncode, result.stderr), (0, stderr))
+                        self.assertTrue(result.stdout.startswith(f"usage: geofeed {command} "))
+                result = self.cli("reconcile-issue", env=env)
+                self.assertEqual(
+                    (result.returncode, result.stdout, result.stderr),
+                    (2, "issue-publisher-not-authorised\n", stderr),
+                )
+                self.assertEqual(set(self.work.iterdir()), before)
+                self.assertEqual(self.candidate.read_bytes(), CANDIDATE)
 
     def test_launcher_ignores_injected_pythonpath_and_preserves_relative_paths(self) -> None:
         for name in ("ip_geofeed.py", "sitecustomize.py", "pycountry.py"):

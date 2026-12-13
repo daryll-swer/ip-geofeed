@@ -45,6 +45,6 @@ Observation counts determine whether RPKI evidence is required. The producer mus
 
 ## Maintenance decisions
 
-The [engineering review](docs/reviews/2026-12-13-hardening.md) records measured typing and test-infrastructure gaps. Its recommendations are not active gates.
+The [engineering review](docs/reviews/2026-12-13-hardening.md) records the baseline findings. [ADR 0005](docs/adr/0005-strict-verification.md#verification-failure-modes) describes the verification rules. The additional mypy probes remain advisory.
 
 [Source package](docs/adr/0004-source-package.md) · [Strict verification](docs/adr/0005-strict-verification.md) · [HTTP boundary](docs/adr/0006-http-boundary.md). The [original CI decision](docs/adr/0001-geofeed-ci.md) is historical. Change entry points, workflow callers, documentation and contract tests together.

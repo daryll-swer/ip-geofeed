@@ -4,6 +4,7 @@ import io
 import sys
 import tempfile
 import unittest
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from types import ModuleType
 from unittest.mock import Mock, patch
@@ -201,42 +202,46 @@ class LoadingTests(unittest.TestCase):
 
 
 class ExecutionTests(unittest.TestCase):
-    def run_with_diagnostics(self, suite: unittest.TestSuite) -> tuple[bool, str]:
+    def run_with_diagnostics(self, *cases: unittest.TestCase) -> tuple[bool, str]:
         with patch("sys.stderr", new_callable=io.StringIO) as output:
-            passed = verification._run_suite(suite)
+            passed = verification._run_suite({"unit": list(cases)})
         return passed, output.getvalue()
 
     def test_fixture_system_exit_fails_check_and_still_runs_both_gates(self) -> None:
-        class Fixture(unittest.TestCase):
-            def test_never_runs(self) -> None:
-                self.fail("fixture should have interrupted this case")
-
-        module = ModuleType("verification_exit_fixture")
-        Fixture.__module__ = module.__name__
         for hook, code in (
+            ("setUp", 0),
             ("setUpClass", 0),
             ("setUpModule", 0),
             ("setUpModule", "private-payload"),
+            ("tearDown", 0),
+            ("tearDownClass", 0),
+            ("tearDownModule", 0),
+            ("caseCleanup", 0),
+            ("classCleanup", 0),
+            ("moduleCleanup", 0),
         ):
             with self.subTest(hook=hook, code=code):
-                self.assert_fixture_exit_fails_check(Fixture, module, hook, code)
+                self.assert_fixture_exit_fails_check(hook, code)
 
-    def assert_fixture_exit_fails_check(
-        self, fixture: type[unittest.TestCase], module: ModuleType, hook: str, code: int | str
-    ) -> None:
+    def assert_fixture_exit_fails_check(self, hook: str, code: int | str) -> None:
+        body = Mock()
+
+        class Fixture(unittest.TestCase):
+            def test_probe(self) -> None:
+                body()
+
+        module = ModuleType("verification_exit_fixture")
+        Fixture.__module__ = module.__name__
+        case = Fixture("test_probe")
+        abort = Mock(side_effect=SystemExit(code))
         with (
-            patch.object(
-                fixture if hook == "setUpClass" else module,
-                hook,
-                side_effect=SystemExit(code),
-                create=True,
-            ),
+            ExitStack() as stack,
             patch.dict(sys.modules, {module.__name__: module}),
             patch.object(verification, "_test_files", return_value=[]),
             patch.object(
                 verification,
                 "_discover",
-                return_value=unittest.TestSuite([fixture("test_never_runs")]),
+                return_value={"unit": [case]},
             ),
             patch.object(verification, "load_checkout_package"),
             patch.object(verification, "Coverage", autospec=True),
@@ -246,13 +251,30 @@ class ExecutionTests(unittest.TestCase):
             patch.object(verification, "_scan_secrets", return_value=True) as scan,
             patch("sys.stderr", new_callable=io.StringIO) as output,
         ):
+            if hook == "caseCleanup":
+                case.addCleanup(abort)
+            elif hook == "classCleanup":
+                Fixture.addClassCleanup(abort)
+            elif hook == "moduleCleanup":
+                stack.enter_context(patch("unittest.case._module_cleanups", []))
+                unittest.addModuleCleanup(abort)
+            else:
+                target = {"setUp": case, "tearDown": case}
+                owner = target.get(hook, Fixture if hook.endswith("Class") else module)
+                stack.enter_context(patch.object(owner, hook, new=abort, create=True))
             self.assertEqual(verification.main("check", []), 1)
+        abort.assert_called_once_with()
+        self.assertEqual(body.call_count, 0 if hook.startswith("setUp") else 1)
         quality.assert_called_once_with()
         scan.assert_called_once_with()
-        self.assertIn(
-            "offline tests: cannot discover or run offline tests: unexpected SystemExit",
-            output.getvalue(),
-        )
+        if hook in {"setUp", "tearDown", "caseCleanup"}:
+            self.assertIn("FAILED (errors=1)", output.getvalue())
+            self.assertIn("SystemExit: 0", output.getvalue())
+        else:
+            self.assertIn(
+                "offline tests: cannot discover or run offline tests: unexpected SystemExit",
+                output.getvalue(),
+            )
         self.assertNotIn("private-payload", output.getvalue())
 
     def test_argparse_help_and_keyboard_interrupt_are_not_verification_failures(self) -> None:
@@ -281,10 +303,9 @@ class ExecutionTests(unittest.TestCase):
             def test_omitted(self) -> None:
                 self.fail("setup should have skipped this case")
 
-        suite = unittest.TestSuite(
-            [unittest.FunctionTestCase(lambda: None), Unavailable("test_omitted")]
+        passed, output = self.run_with_diagnostics(
+            unittest.FunctionTestCase(lambda: None), Unavailable("test_omitted")
         )
-        passed, output = self.run_with_diagnostics(suite)
         self.assertFalse(passed)
         self.assertIn("ran 1 of 2 cases", output)
 
@@ -300,6 +321,77 @@ class ExecutionTests(unittest.TestCase):
 
         for name, wanted in (("test_whole_case", False), ("test_subtest", True)):
             with self.subTest(case=name):
-                passed, output = self.run_with_diagnostics(unittest.TestSuite([Skips(name)]))
+                passed, output = self.run_with_diagnostics(Skips(name))
                 self.assertIs(passed, wanted)
                 self.assertEqual("no test cases executed" in output, not wanted)
+
+    def test_selected_suite_cannot_hide_all_method_skips_behind_another_suite(self) -> None:
+        events: list[str] = []
+
+        class Shared(unittest.TestCase):
+            @classmethod
+            def setUpClass(cls) -> None:
+                events.append("class setup")
+
+            @classmethod
+            def tearDownClass(cls) -> None:
+                events.append("class teardown")
+
+            def test_passing(self) -> None:
+                events.append("integration")
+
+            @unittest.skip("synthetic whole-method skip")
+            def test_skipped(self) -> None:
+                self.fail("the whole case should be skipped")
+
+            def test_subtest_skip(self) -> None:
+                events.append("unit")
+                with self.subTest():
+                    self.skipTest("synthetic subtest skip")
+
+        module = ModuleType("verification_shared_fixture")
+        module.__dict__["setUpModule"] = lambda: events.append("module setup")
+        module.__dict__["tearDownModule"] = lambda: events.append("module teardown")
+        Shared.__module__ = module.__name__
+        files = [
+            verification.TESTS / name / "test_synthetic.py" for name in ("integration", "unit")
+        ]
+        for mixed in (True, False):
+            events.clear()
+            unit = [Shared("test_skipped")]
+            if mixed:
+                unit.append(Shared("test_subtest_skip"))
+            with (
+                self.subTest(mixed=mixed),
+                patch.dict(sys.modules, {module.__name__: module}),
+                patch.object(verification, "_test_files", return_value=files),
+                patch.object(
+                    verification,
+                    "_load_test_suite",
+                    side_effect=[
+                        unittest.TestSuite([Shared("test_passing")]),
+                        unittest.TestSuite(unit),
+                    ],
+                ),
+                patch.object(verification, "load_checkout_package"),
+                patch.object(verification, "Coverage", autospec=True) as coverage,
+                patch.object(verification, "OFFLINE", verification._Offline()),
+                patch("sys.addaudithook"),
+                patch("sys.stderr", new_callable=io.StringIO) as output,
+            ):
+                coverage.return_value.watch.return_value = nullcontext()
+                coverage.return_value.report.return_value = True
+                self.assertIs(verification._run_tests(("integration", "unit")), mixed)
+            self.assertEqual(
+                events,
+                [
+                    "module setup",
+                    "class setup",
+                    "integration",
+                    *(["unit"] if mixed else []),
+                    "class teardown",
+                    "module teardown",
+                ],
+            )
+            if not mixed:
+                self.assertIn("no test cases executed in suite: unit", output.getvalue())

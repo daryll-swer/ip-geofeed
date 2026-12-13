@@ -1,5 +1,6 @@
 import io
 import runpy
+import subprocess
 import sys
 import tempfile
 import threading
@@ -29,6 +30,34 @@ FLAGS = SimpleNamespace(
     warn_default_encoding=1,
     no_site=0,
 )
+_AUDIT_PROBE = """\
+import sys
+import threading
+from pathlib import Path
+
+sys.path.insert(0, str(Path(sys.argv[1]) / "src"))
+from ip_geofeed.runtime import load_checkout_package, require_runtime
+
+require_runtime(no_site=False)
+load_checkout_package("tools")
+from tools.verification import _Offline
+
+guard = _Offline()
+original = sys.unraisablehook, threading.excepthook
+with guard.watch():
+    assert sys.unraisablehook is not original[0]
+    assert threading.excepthook is not original[1]
+    try:
+        sys.audit("socket.getaddrinfo", "private-audit-argument")
+    except RuntimeError as exc:
+        assert str(exc) == "offline tests must not perform network I/O"
+    else:
+        raise AssertionError("audit event was not blocked")
+assert (sys.unraisablehook, threading.excepthook) == original
+sys.audit("socket.getaddrinfo", "private-outside-guard")
+assert guard.network == ["socket.getaddrinfo"]
+assert guard.failed()
+"""
 
 
 def interpreter(implementation: str = "cpython", version: object = FINAL) -> SimpleNamespace:
@@ -255,9 +284,26 @@ class ReleaseTests(unittest.TestCase):
 
 
 class VerificationTests(unittest.TestCase):
+    def test_real_offline_audit_hook_records_caught_event_and_restores_exception_hooks(
+        self,
+    ) -> None:
+        # Audit hooks are permanent in a process. Exercise registration in an isolated child.
+        result = subprocess.run(  # noqa: S603 - fixed synthetic probe; never constructs a socket.
+            [sys.executable, *runtime_pin.STRICT_FLAGS, "-c", _AUDIT_PROBE, str(runtime_pin.ROOT)],
+            env={},
+            capture_output=True,
+            encoding="ascii",
+            check=False,
+            timeout=10,
+        )
+        self.assertEqual(
+            (result.returncode, result.stdout, result.stderr),
+            (0, "", "offline tests: socket.getaddrinfo\n"),
+        )
+
     def test_test_package_load_is_offline_guarded(self) -> None:
         guard = verification._Offline()
-        suite = unittest.TestSuite([unittest.FunctionTestCase(lambda: None)])
+        suites = {"unit": [unittest.FunctionTestCase(lambda: None)]}
 
         def package_init(name: str) -> None:
             self.assertEqual(name, "tests")
@@ -269,7 +315,7 @@ class VerificationTests(unittest.TestCase):
             patch.object(verification, "OFFLINE", guard),
             patch.object(verification, "Coverage", autospec=True) as coverage,
             patch.object(verification, "_test_files", return_value=[]),
-            patch.object(verification, "_discover", return_value=suite),
+            patch.object(verification, "_discover", return_value=suites),
             patch.object(verification, "load_checkout_package", side_effect=package_init),
             patch("sys.addaudithook"),
             patch("sys.stderr", new_callable=io.StringIO) as output,

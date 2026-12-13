@@ -33,11 +33,24 @@ def _code_objects(code: CodeType) -> Iterator[CodeType]:
             yield from _code_objects(item)
 
 
-def _inventory(file: Path) -> tuple[set[int], dict[_Arm, int]]:
-    # Count executable AST statement lines, not continuation lines or docstrings.
+def _compile_source(file: Path) -> tuple[ast.Module, CodeType]:
     source = file.read_bytes()
     filename = str(file)
-    tree = ast.parse(source, filename)
+    try:
+        return ast.parse(source, filename), compile(source, filename, "exec")
+    except (SyntaxError, ValueError, OverflowError, RecursionError, Warning) as exc:
+        # Compiler exceptions can include source text and absolute paths.
+        name = ascii(f"src/{file.relative_to(SOURCE).as_posix()}")[1:-1]
+        if len(name) > 160:
+            name = name[:157] + "..."
+        line = exc.lineno if isinstance(exc, SyntaxError) else None
+        location = f"{name}:{line}" if line is not None else f"{name}: line unavailable"
+        raise ValueError(f"cannot compile coverage source: {location}") from None
+
+
+def _inventory(file: Path) -> tuple[set[int], dict[_Arm, int]]:
+    # Count executable AST statement lines, not continuation lines or docstrings.
+    tree, code = _compile_source(file)
     statements = {node.lineno for node in ast.walk(tree) if isinstance(node, ast.stmt)}
     for node in ast.walk(tree):
         if (
@@ -45,7 +58,7 @@ def _inventory(file: Path) -> tuple[set[int], dict[_Arm, int]]:
             and ast.get_docstring(node, clean=False) is not None
         ):
             statements.discard(node.body[0].lineno)
-    codes = tuple(_code_objects(compile(source, filename, "exec")))
+    codes = tuple(_code_objects(code))
     lines = {line for code in codes for _, line in dis.findlinestarts(code) if line is not None}
     events = sys.monitoring.events
     # Code objects from the same source compare equal across compiles on the pinned runtime.

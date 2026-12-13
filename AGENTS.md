@@ -108,6 +108,15 @@ For structured reports, exit codes are 0 for pass/warning, 1 for failure, 2 for 
 
 Unavailable accepted Git data and unreadable policy are incomplete. A proven byte mismatch or malformed policy is a failure. Neither condition changes advisory comparison behaviour. See [ADR 0008](docs/adr/0008-live-reports.md) for evidence and issue-closure rules.
 
+## Engineering checks
+
+- Before material changes, define the expected result for valid, invalid, missing, contradictory and boundary inputs. Identify what must not happen on failure.
+- Reproduce defects with failing offline tests first. For each critical guarantee, introduce a controlled counterexample and check that the intended guard rejects it. Keep a valid control so unconditional rejection cannot pass.
+- Test both sides of a handoff independently. For reports, include inconsistent JSON and exit status, not just producer-generated successes. Assert that rejected evidence cannot cause recovery or an unintended write.
+- Compare discovered test IDs with the baseline. Each selected suite must execute at least one method. Check setup, teardown and cleanup failures as well as test bodies. Keep network and credential fixtures synthetic.
+- Prefer existing language and library facilities. Justify bespoke checks with a concrete failure a simpler alternative misses. Do not introduce a second runner or change enforcement just to improve a metric.
+- Before deployment, obtain independent review of architecture, security and correctness. Confirm a fresh reader can recover the decision, evidence, approval boundaries and next action from the repository.
+
 ## Maintenance
 
 Read the **Python maintenance** job summary as well as its conclusion. A newer stable release warns with exit 0; unavailable or inconsistent release evidence is incomplete. Neither is a geofeed finding.
@@ -117,6 +126,8 @@ Use `./geofeed test` for all suites or select one or more of `unit`, `properties
 Keep `-I -B -bb -X dev -X warn_default_encoding -W error` on project Python entry points, plus `-S` for publisher and release discovery. Do not suppress warnings or reduce coverage floors to get a pass. See [ADR 0005](docs/adr/0005-strict-verification.md).
 
 Both `test` and `check` require a Git checkout. For discovery failures, compare `git ls-files -- tests` with the working tree. Check regular package initialisers, suite placement, unique case IDs and import errors. Review deleted methods and staged removals against the previous revision. Keep fixtures offline. Do not add the checkout root to `sys.path`, follow a symlink to find tests or use a custom `load_tests` hook to replace cases.
+
+If coverage cannot compile a source, inspect the reported file and line when available. Inspect the separate quality and pattern-scan results too. Review logs before sharing: third-party diagnostics may include source. If workflow contracts fail, review every step, its execution conditions and permissions against [ADR 0005](docs/adr/0005-strict-verification.md#verification-failure-modes). Never accept changed expectations just because the YAML is valid.
 
 On release drift, verify the final CPython version on Python.org, runner availability and compatible wheels. Update `.python-version` in a reviewed PR. Review Ruff's language target on minor upgrades. Refresh affected hashes from upstream, test clean setup on supported platforms and check the merged workflows. Bootstrap requires a new `.tooling/` path to prevent writes through stale environment files. Do not float the pin, auto-upgrade or classify missing release data as a geofeed fault.
 
