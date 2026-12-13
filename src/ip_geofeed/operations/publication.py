@@ -1,6 +1,7 @@
 """Run a live authority audit or verify an accepted geofeed publication."""
 
 import argparse
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -14,7 +15,8 @@ from ip_geofeed.domain.policy import Policy
 from ip_geofeed.domain.reports import SHA, STAGES, Report, ReportMode, StageReason
 from ip_geofeed.geofeed.files import POLICY_PATH, accepted_blob, load_policy, read_bounded
 from ip_geofeed.geofeed.parser import Feed, parse_feed
-from ip_geofeed.github.currency import current_main, repository_name
+from ip_geofeed.github.currency import PUBLICATION_REPOSITORY, current_main, repository_name
+from ip_geofeed.github.ref_channel import MainRefChecks, inherited_main_ref
 from ip_geofeed.networking.deadlines import Clock, Deadline, FetchError
 from ip_geofeed.networking.transport import Transport
 from ip_geofeed.operations.audit import audit
@@ -22,7 +24,6 @@ from ip_geofeed.publication.verification import WINDOW, verify_publication
 
 AUDIT_SECONDS = 15 * 60
 EXIT = {"pass": 0, "warning": 0, "failure": 1, "incomplete": 2, "superseded": 3}
-_REPOSITORY = "daryll-swer/ip-geofeed"
 _ASN = "149794"
 
 
@@ -43,7 +44,9 @@ def _arguments(mode: ReportMode, argv: list[str]) -> _Arguments:
     parser.add_argument("--geofeed", type=Path, default=Path("geofeed.csv"))
     parser.add_argument("--policy", type=Path, default=POLICY_PATH)
     parser.add_argument("--asn", default=_ASN)
-    parser.add_argument("--repository", default=_REPOSITORY, help="GitHub owner/repository")
+    parser.add_argument(
+        "--repository", default=PUBLICATION_REPOSITORY, help="GitHub owner/repository"
+    )
     parser.add_argument("--revision", help="Accepted commit SHA, required for publication")
     args = parser.parse_args(argv)
     if args.revision is not None and not SHA.fullmatch(args.revision):
@@ -122,6 +125,7 @@ def _run_checks(
     candidate: tuple[Policy, bytes, Feed],
     deadline: Deadline,
     report: Report,
+    reference: MainRefChecks | None,
 ) -> None:
     policy, raw, feed = candidate
     try:
@@ -138,10 +142,13 @@ def _run_checks(
                 lambda budget, status: _discover_publication(
                     feed, policy, transport, args.asn, budget, status
                 ),
-                lambda budget: current_main(transport, args.repository, revision, budget),
+                reference.current
+                if reference is not None
+                else (lambda budget: current_main(transport, args.repository, revision, budget)),
                 transport,
                 deadline,
                 report,
+                final_currency=reference.final if reference is not None else None,
             )
     except OSError:
         report.add("authority", "incomplete", "transport-initialisation-unavailable")
@@ -156,9 +163,15 @@ def main(mode: ReportMode, argv: list[str]) -> int:
     report = Report(mode, args.revision)
     clock = Clock()
     deadline = Deadline(clock, clock.now() + (AUDIT_SECONDS if mode == "audit" else WINDOW))
-    candidate = _local_input(mode, args, deadline, report)
-    if candidate is not None:
-        _run_checks(mode, args, candidate, deadline, report)
+    with (
+        inherited_main_ref(deadline) if mode == "publication" else nullcontext((deadline, None))
+    ) as (
+        budget,
+        current,
+    ):
+        candidate = _local_input(mode, args, budget, report)
+        if candidate is not None:
+            _run_checks(mode, args, candidate, budget, report, current)
     snapshot = report.snapshot()
     print(snapshot.serialise())
     return EXIT[snapshot.outcome]

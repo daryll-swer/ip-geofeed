@@ -27,8 +27,24 @@ REVIEWED_PINS = {
     CHECKOUT: "3d3c42e5aac5ba805825da76410c181273ba90b1",
     SETUP_PYTHON: "6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
 }
-MAIN = "github.ref == 'refs/heads/main'"
-REPOSITORY = "github.repository == 'daryll-swer/ip-geofeed'"
+MAIN_REF = "refs/heads/main"
+REPOSITORY_NAME = "daryll-swer/ip-geofeed"
+MAIN = f"github.ref == '{MAIN_REF}'"
+REPOSITORY = f"github.repository == '{REPOSITORY_NAME}'"
+PR_EVENT = "github.event_name == 'pull_request'"
+TRUSTED_EVENTS = (
+    "(github.event_name == 'push' || github.event_name == 'schedule' "
+    "|| github.event_name == 'workflow_dispatch')"
+)
+TRUSTED_MAIN = f"{REPOSITORY} && {MAIN} && {TRUSTED_EVENTS}"
+TRUSTED_CONTEXT_OK = "steps.trusted-context.outcome == 'success'"
+CHECK_EXACT_CONTEXT = (
+    'case "$GITHUB_EVENT_NAME" in push|schedule|workflow_dispatch) ;; *) exit 1 ;; esac\n'
+    f'test "$GITHUB_REPOSITORY" = {REPOSITORY_NAME} &&\n'
+    f'test "$GITHUB_REF" = {MAIN_REF}\n'
+)
+CI_LIVE = "./geofeed ci-live"
+GITHUB_CREDENTIAL_EXPRESSION = "${{ github.token }}"
 MAIN_EVENTS: Fields = {event: {"branches": ["main"]} for event in ("push", "pull_request")}
 READ_ONLY: Fields = {"contents": "read"}
 INSTALL_ISO = (
@@ -226,10 +242,21 @@ def _live(document: Fields) -> None:
         _live_jobs(document)["live"],
         "live",
         LIVE_TIMEOUT,
-        ({"run": INSTALL_ISO}, {"id": "checks", "run": "./geofeed ci-live"}),
+        (
+            {"run": INSTALL_ISO},
+            {"if": PR_EVENT, "run": CI_LIVE},
+            {"id": "trusted-context", "if": TRUSTED_MAIN, "run": CHECK_EXACT_CONTEXT},
+            {
+                "id": "checks",
+                "if": f"{TRUSTED_CONTEXT_OK} && {TRUSTED_MAIN}",
+                "env": {"GH_REF_TOKEN": GITHUB_CREDENTIAL_EXPRESSION},
+                "run": CI_LIVE,
+            },
+        ),
         options={
-            "if": f"github.event_name == 'pull_request' || {MAIN}",
+            "if": f"{PR_EVENT} || {MAIN}",
             "permissions": READ_ONLY,
+            # Only the trusted step supplies the publisher's two inputs.
             "outputs": {
                 kind: f"${{{{ steps.checks.outputs.{kind} }}}}" for kind in ("audit", "publication")
             },
@@ -433,6 +460,7 @@ class WorkflowTests(unittest.TestCase):
         _validate(parse_workflow(config("validate.yml")))
 
     def test_live_audit_has_no_credentials_and_hands_off_through_strict_adapter(self) -> None:
+        # This also checks that the separate trusted step gets only the ref token.
         _live(parse_workflow(config("live-audit.yml")))
         self.assertLess(sum(CHECK_SECONDS.values()) + 2 * REAP_SECONDS, LIVE_TIMEOUT * 60)
 
@@ -562,7 +590,7 @@ class WorkflowTests(unittest.TestCase):
                 ),
                 "disabled step": (
                     _set((*steps, 3, "if"), "${{ false }}"),
-                    "live.steps[4]: unexpected or missing keys",
+                    "live.steps[4].if",
                 ),
                 "tolerated job failure": (
                     _set((*LIVE_JOB, "continue-on-error"), True),
@@ -786,6 +814,145 @@ class WorkflowTests(unittest.TestCase):
                 "extra event": (
                     _set(("on", "pull_request_target"), None),
                     "live-audit.yml.on: unexpected or missing keys",
+                ),
+            },
+        )
+
+    def test_ref_token_step_requires_repo_main_and_trusted_event(self) -> None:
+        pr = (*LIVE_JOB, "steps", 3)
+        context = (*LIVE_JOB, "steps", 4)
+        trusted = (*LIVE_JOB, "steps", 5)
+        wrong_gates = {
+            "fork main admitted": f"{MAIN} && {TRUSTED_EVENTS}",
+            "non-main dispatch admitted": f"{REPOSITORY} && {TRUSTED_EVENTS}",
+            "arbitrary event on canonical main admitted": f"{REPOSITORY} && {MAIN}",
+            "pull request on canonical main admitted": TRUSTED_MAIN.replace(
+                "'push'", "'pull_request'"
+            ),
+            "schedule or dispatch bypasses ref and repository": TRUSTED_MAIN.replace(
+                TRUSTED_EVENTS, TRUSTED_EVENTS[1:-1]
+            ),
+            "trusted step disabled": "${{ false }}",
+        }
+        self._reject_workflow_changes(
+            "live-audit.yml",
+            _live,
+            {
+                **{
+                    case: (
+                        _set((*trusted, "if"), f"{TRUSTED_CONTEXT_OK} && {gate}"),
+                        "live.steps[6].if",
+                    )
+                    for case, gate in wrong_gates.items()
+                },
+                "trusted step unconditional": (
+                    _delete(trusted, "if"),
+                    "live.steps[6]: unexpected or missing keys",
+                ),
+                "preflight outcome ignored": (
+                    _set((*trusted, "if"), TRUSTED_MAIN),
+                    "live.steps[6].if",
+                ),
+                "preflight failure masked by conclusion": (
+                    _set(
+                        (*trusted, "if"),
+                        f"{TRUSTED_CONTEXT_OK.replace('.outcome', '.conclusion')} && {TRUSTED_MAIN}",
+                    ),
+                    "live.steps[6].if",
+                ),
+                "case-sensitive identity check omitted": (
+                    _set((*context, "run"), "true"),
+                    "live.steps[5].run",
+                ),
+                "PR path also runs on push": (
+                    _set((*pr, "if"), f"{PR_EVENT} || github.event_name == 'push'"),
+                    "live.steps[4].if",
+                ),
+            },
+        )
+
+    def test_ref_token_is_only_in_trusted_step_environment(self) -> None:
+        steps = (*LIVE_JOB, "steps")
+        trusted = (*steps, 5)
+        env: Fields = {"GH_REF_TOKEN": GITHUB_CREDENTIAL_EXPRESSION}
+        self._reject_workflow_changes(
+            "live-audit.yml",
+            _live,
+            {
+                "workflow credential": (
+                    _set(("env",), env),
+                    "live-audit.yml: unexpected or missing keys",
+                ),
+                "job credential": (
+                    _set((*LIVE_JOB, "env"), env),
+                    "live: unexpected or missing keys",
+                ),
+                "checkout credential": (
+                    _set((*steps, 0, "env"), env),
+                    "live.checkout: unexpected or missing keys",
+                ),
+                "ISO bootstrap credential": (
+                    _set((*steps, 2, "env"), env),
+                    "live.steps[3]: unexpected or missing keys",
+                ),
+                "PR credential": (
+                    _set((*steps, 3, "env"), env),
+                    "live.steps[4]: unexpected or missing keys",
+                ),
+                "preflight credential": (
+                    _set((*steps, 4, "env"), env),
+                    "live.steps[5]: unexpected or missing keys",
+                ),
+                "missing ref token": (
+                    _delete((*trusted, "env"), "GH_REF_TOKEN"),
+                    "live.steps[6].env: unexpected or missing keys",
+                ),
+                "unexpected credential source": (
+                    _set((*trusted, "env", "GH_REF_TOKEN"), "${{ secrets.TEST_TOKEN }}"),
+                    "live.steps[6].env.GH_REF_TOKEN",
+                ),
+                "read token placed in an output": (
+                    _set((*LIVE_JOB, "outputs", "audit"), GITHUB_CREDENTIAL_EXPRESSION),
+                    "live.outputs.audit",
+                ),
+            },
+        )
+
+    def test_trusted_live_results_have_no_fallback(self) -> None:
+        trusted = (*LIVE_JOB, "steps", 5)
+        self._reject_workflow_changes(
+            "live-audit.yml",
+            _live,
+            {
+                "unchecked failure": (
+                    _set((*trusted, "continue-on-error"), True),
+                    "live.steps[6]: unexpected or missing keys",
+                ),
+                "tolerated preflight failure": (
+                    _set((*LIVE_JOB, "steps", 4, "continue-on-error"), True),
+                    "live.steps[5]: unexpected or missing keys",
+                ),
+                "anonymous retry in shell": (
+                    _set((*trusted, "run"), f"{CI_LIVE} || env -u GH_REF_TOKEN {CI_LIVE}"),
+                    "live.steps[6].run",
+                ),
+                "incorrect report step id": (
+                    _set((*trusted, "id"), "other"),
+                    "live.steps[6].id",
+                ),
+                "audit output falls back to PR": (
+                    _set(
+                        (*LIVE_JOB, "outputs", "audit"),
+                        "${{ steps.checks.outputs.audit || steps.pr-checks.outputs.audit }}",
+                    ),
+                    "live.outputs.audit",
+                ),
+                "publication output falls back to success": (
+                    _set(
+                        (*LIVE_JOB, "outputs", "publication"),
+                        "${{ steps.checks.outputs.publication || 'success' }}",
+                    ),
+                    "live.outputs.publication",
                 ),
             },
         )

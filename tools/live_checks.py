@@ -1,19 +1,42 @@
 """Forward bounded geofeed reports from the unprivileged GitHub Actions job."""
 
+import json
 import os
 import selectors
 import signal
+import socket
 import subprocess
 import sys
 import time
-from contextlib import suppress
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager, suppress
+from dataclasses import dataclass
 from pathlib import Path
+from types import FrameType
 from typing import Literal
 
 from ip_geofeed.domain.reports import MAX_REPORT_CHARS, SHA
-from ip_geofeed.github.currency import TRUSTED_EVENTS, repository_name
+from ip_geofeed.github.client import ApiError, Operation, Receipt
+from ip_geofeed.github.currency import (
+    PUBLICATION_REPOSITORY,
+    TRUSTED_EVENTS,
+    MainRefReader,
+    repository_name,
+)
+from ip_geofeed.github.ref_channel import (
+    CHECK,
+    CURRENT,
+    END_ENV,
+    FD_ENV,
+    FINAL,
+    SUPERSEDED,
+    UNAVAILABLE,
+)
 from ip_geofeed.github.reporting import validate_report
+from ip_geofeed.networking.deadlines import Clock, Deadline, FetchError
+from ip_geofeed.networking.transport import Transport, validate_github_token
 from ip_geofeed.operations.publication import EXIT
+from ip_geofeed.publication.verification import WINDOW
 from ip_geofeed.runtime import ROOT
 
 type Mode = Literal["audit", "publication"]
@@ -22,6 +45,56 @@ COMMANDS: dict[Mode, str] = {"audit": "audit", "publication": "verify-publicatio
 # Leave time for startup and cleanup within the 140-minute live job.
 CHECK_SECONDS: dict[Mode, float] = {"audit": 16 * 60, "publication": 121 * 60}
 REAP_SECONDS = 2
+_REF_ENV = "GH_REF_TOKEN"
+_IDLE_RECEIPT = Receipt(Operation.MAIN_REF, None, 0)
+_REF_CODES = {
+    "github-http-status",
+    "github-backoff-budget-exceeded",
+    "deadline-exceeded",
+    "invalid-api-json",
+    "malformed-main-reference",
+    "network-io-unavailable",
+    "decoded-body-limit",
+    "transferred-body-limit",
+    "truncated-response",
+    "dns-timeout",
+    "dns-resolver-busy",
+    "dns-no-usable-answer",
+    "connect-unavailable",
+    "tls-verification-failed",
+    "tls-protocol-error",
+    "non-public-address",
+}
+
+
+class _Cancelled(Exception):
+    """The parent must abort and reap any running child."""
+
+
+@dataclass
+class _Cancellation:
+    requested: bool = False
+    active: bool = False
+
+    def signal(self, _number: int, _frame: FrameType | None) -> None:
+        if not self.requested:
+            self.requested = True
+            if self.active:
+                raise _Cancelled
+
+    def check(self) -> None:
+        if self.requested:
+            raise _Cancelled
+
+
+@contextmanager
+def _cancellation() -> Iterator[_Cancellation]:
+    cancel = _Cancellation()
+    with ExitStack() as stack:
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            old = signal.signal(signum, cancel.signal)
+            stack.callback(signal.signal, signum, old)
+        yield cancel
 
 
 def _report(raw: bytes, mode: Mode, revision: str, status: int) -> str:
@@ -43,71 +116,234 @@ def _remaining(deadline: float) -> float:
     return remaining
 
 
-def _read_stdout(fd: int, deadline: float) -> bytes:
+def _stderr(message: str) -> None:
+    print(message, file=sys.stderr, flush=True)
+
+
+@dataclass
+class _ReferenceSession:
+    reader: MainRefReader
+    current_answers: int = 0
+    final_accepted: bool = False
+    terminal: bytes | None = None
+    rejected: bool = False
+
+    def serve(self, channel: socket.socket) -> bool:
+        """Serve one selected request; close the channel on EOF or terminal results."""
+        try:
+            request = channel.recv(2)
+            if not request:
+                return False
+            if (
+                request not in {CHECK, FINAL}
+                or self.final_accepted
+                or (request == FINAL and self.current_answers == 0)
+            ):
+                self.rejected = True
+                _stderr(_IDLE_RECEIPT.message("main-reference-ipc-invalid"))
+                return False
+            try:
+                answer = CURRENT if self.reader.current() else SUPERSEDED
+            except ApiError as exc:
+                code = (
+                    exc.reason if exc.reason in _REF_CODES else "main-reference-request-unavailable"
+                )
+                _stderr(exc.receipt.message(code))
+                answer = UNAVAILABLE
+            channel.sendall(answer)
+        except OSError:
+            self.rejected = True
+            return False
+        if answer != CURRENT:
+            self.terminal = answer
+            return False
+        if request == FINAL:
+            self.final_accepted = True
+        else:
+            self.current_answers += 1
+        return True
+
+    def verify(self, status: int, raw: str) -> None:
+        """Corroborate conclusive child verdicts with this invocation's replies."""
+        if status == 2:
+            return
+        if status == 3:
+            if self.terminal != SUPERSEDED or self.rejected:
+                raise ValueError
+            return
+        # The report envelope and stage values were independently validated first.
+        document = json.loads(raw)
+        stages = document["stages"]
+        if status == 1 and stages["currency"]["state"] != "complete":
+            return  # Invalid local input can fail before any guard.
+        if status == 1 and stages["publication"]["state"] == "skipped":
+            final = False  # Authority failed after the initial guard, before any poll.
+            required = 1
+        else:
+            final = True
+            required = 1
+            if stages["publication"]["state"] == "complete":
+                required += document["discovery"]["managed_urls"]
+        if (
+            self.rejected
+            or self.terminal is not None
+            or self.current_answers < required
+            or (final and not self.final_accepted)
+        ):
+            raise ValueError
+
+
+def _read_stdout(
+    fd: int, deadline: float, reference: tuple[socket.socket, _ReferenceSession] | None
+) -> bytes:
     limit = MAX_REPORT_CHARS + 1  # Include the required LF.
     data = bytearray()
     with selectors.DefaultSelector() as ready:
         ready.register(fd, selectors.EVENT_READ)
+        if reference is not None:
+            ready.register(reference[0], selectors.EVENT_READ)
         while True:
-            if not ready.select(_remaining(deadline)):
+            events = ready.select(_remaining(deadline))
+            if not events:
                 raise TimeoutError
-            chunk = os.read(fd, limit + 1 - len(data))
-            if not chunk:
+            eof = False
+            for key, _ in events:
+                if key.fd == fd:
+                    chunk = os.read(fd, limit + 1 - len(data))
+                    if not chunk:
+                        eof = True
+                    data.extend(chunk)
+                    if len(data) > limit:
+                        raise ValueError
+                elif reference is not None and not reference[1].serve(reference[0]):
+                    ready.unregister(reference[0])
+                    reference[0].close()
+            if eof:
                 return bytes(data)
-            data.extend(chunk)
-            if len(data) > limit:
-                raise ValueError
 
 
-def _capture(command: list[str], timeout: float) -> tuple[bytes, int]:
-    env = dict(os.environ)
-    env.pop("GITHUB_OUTPUT", None)
+def _capture(
+    command: list[str],
+    timeout: float,
+    cancel: _Cancellation,
+    session: _ReferenceSession | None,
+) -> tuple[bytes, int]:
     deadline = time.monotonic() + timeout
-    # Only stdout feeds the handoff. The child owns stderr diagnostics.
-    child = subprocess.Popen(  # noqa: S603 - fixed launcher, validated arguments, no shell.
-        command,
-        cwd=ROOT,
-        stdout=subprocess.PIPE,
-        stdin=subprocess.DEVNULL,
-        env=env,
-        start_new_session=True,
-    )
-    try:
-        if child.stdout is None:
-            raise OSError
-        with child.stdout as stream:
-            raw = _read_stdout(stream.fileno(), deadline)
+    env = {"PATH": os.defpath}
+    reference = None
+    inherited = None
+    with ExitStack() as stack:
+        if session is not None:
+            parent, inherited = socket.socketpair()
+            stack.enter_context(parent)
+            stack.enter_context(inherited)
+            parent.setblocking(False)
+            env.update({FD_ENV: str(inherited.fileno()), END_ENV: str(session.reader.deadline.end)})
+            reference = (parent, session)
+        cancel.check()
+        # During spawn and reap a signal records cancellation without interrupting ownership.
+        child = subprocess.Popen(  # noqa: S603 - fixed launcher, validated arguments, no shell.
+            command,
+            cwd=ROOT,
+            stdout=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
+            env=env,
+            pass_fds=() if inherited is None else (inherited.fileno(),),
+            start_new_session=True,
+        )
+        try:
+            cancel.active = True
+            cancel.check()
+            if inherited is not None:
+                inherited.close()
+            if child.stdout is None:
+                raise OSError
+            raw = _read_stdout(child.stdout.fileno(), deadline, reference)
+            if reference is not None:
+                reference[0].close()
             return raw, child.wait(timeout=_remaining(deadline))
-    finally:
-        if child.returncode is None:
-            # A descendant can hold stdout open even after the leader exits.
-            # Do not reap the leader before signalling its process group.
-            with suppress(ProcessLookupError):
-                os.killpg(child.pid, signal.SIGKILL)
-            child.wait(timeout=REAP_SECONDS)
+        finally:
+            cancel.active = False
+            if child.stdout is not None:
+                with suppress(OSError):
+                    child.stdout.close()
+            if child.returncode is None:
+                # A descendant can hold stdout open after the leader exits.
+                # Signal the group before reaping the leader.
+                with suppress(ProcessLookupError):
+                    os.killpg(child.pid, signal.SIGKILL)
+                child.wait(timeout=REAP_SECONDS)
 
 
-def _check(mode: Mode, revision: str, output: Path, repository: str = "") -> int:
+def _check(
+    mode: Mode,
+    revision: str,
+    output: Path,
+    cancel: _Cancellation,
+    reader: MainRefReader | None = None,
+) -> int:
     command = [str(ROOT / "geofeed"), COMMANDS[mode], "--asn", "149794", "--revision", revision]
     if mode == "publication":
-        command.extend(("--repository", repository))
+        command.extend(("--repository", PUBLICATION_REPOSITORY))
+    session = _ReferenceSession(reader) if reader is not None else None
     try:
-        raw, status = _capture(command, CHECK_SECONDS[mode])
+        raw, status = _capture(command, CHECK_SECONDS[mode], cancel, session)
+        cancel.check()
         report = _report(raw, mode, revision, status)
+        if session is not None:
+            session.verify(status, report)
+        cancel.check()
     except TimeoutError, subprocess.TimeoutExpired:
+        cancel.check()
         print(f"ERROR: {mode} timed out", file=sys.stderr)
         return 2
     except OSError, ValueError, RecursionError:
+        cancel.check()
         print(f"ERROR: {mode} returned no valid report", file=sys.stderr)
         return 2
     print(report, flush=True)
+    cancel.check()
     try:
         with output.open("a", encoding="ascii", newline="\n") as handle:
             handle.write(f"{mode}={report}\n")
     except OSError:
+        cancel.check()
         print(f"ERROR: {mode} report handoff unavailable", file=sys.stderr)
         return 2
+    cancel.check()
     return status
+
+
+def _checks(event: str, revision: str, output: Path, token: str | None) -> int:
+    with _cancellation() as cancel:
+        try:
+            audit = _check("audit", revision, output, cancel)
+            cancel.check()
+            if event == "pull_request":
+                return audit
+            cancel.check()
+            try:
+                validate_github_token(token or "")
+                clock = Clock()
+                reader = MainRefReader(
+                    Transport(),
+                    token or "",
+                    revision,
+                    Deadline(clock, clock.now() + WINDOW),
+                    _stderr,
+                )
+            except FetchError as exc:
+                _stderr(_IDLE_RECEIPT.message(exc.code))
+                return max(audit, 2)
+            except OSError:
+                _stderr(_IDLE_RECEIPT.message("main-reference-transport-unavailable"))
+                return max(audit, 2)
+            publication = _check("publication", revision, output, cancel, reader)
+            cancel.check()
+            return max(audit, publication)
+        except _Cancelled:
+            _stderr("ERROR: live checks cancelled")
+            return 2
 
 
 def main(argv: list[str]) -> int:
@@ -121,6 +357,7 @@ def main(argv: list[str]) -> int:
     event = os.environ.get("GITHUB_EVENT_NAME", "")
     revision = os.environ.get("GITHUB_SHA", "")
     output = os.environ.get("GITHUB_OUTPUT", "")
+    token = os.environ.pop(_REF_ENV, None)
     try:
         repository = repository_name(os.environ.get("GITHUB_REPOSITORY", ""))
         if (
@@ -129,12 +366,17 @@ def main(argv: list[str]) -> int:
             or event not in TRUSTED_EVENTS | {"pull_request"}
             or not SHA.fullmatch(revision)
             or not output
+            or (event == "pull_request" and token is not None)
+            or (
+                event in TRUSTED_EVENTS
+                and (
+                    repository != PUBLICATION_REPOSITORY
+                    or os.environ.get("GITHUB_REF") != "refs/heads/main"
+                )
+            )
         ):
             raise ValueError
     except OSError, ValueError:
         print("ERROR: invalid live check environment", file=sys.stderr)
         return 2
-    audit = _check("audit", revision, Path(output))
-    if event == "pull_request":
-        return audit
-    return max(audit, _check("publication", revision, Path(output), repository))
+    return _checks(event, revision, Path(output), token)

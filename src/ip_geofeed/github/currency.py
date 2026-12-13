@@ -1,6 +1,7 @@
 """Main-revision and workflow-run currency, without access to discovered feeds."""
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from urllib.parse import urlencode
 
@@ -10,6 +11,7 @@ from ip_geofeed.github.client import (
     READ_ATTEMPTS,
     GitHubAPI,
     Operation,
+    Receipt,
     object_fields,
     positive_int,
 )
@@ -19,6 +21,9 @@ from ip_geofeed.networking.transport import GITHUB, Transport, decode_json
 TRUSTED_EVENTS = frozenset({"push", "schedule", "workflow_dispatch"})
 WORKFLOW = "live-audit.yml"
 REPO = re.compile(r"[A-Za-z0-9_-]{1,100}/[A-Za-z0-9_.-]{1,100}")
+PUBLICATION_REPOSITORY = "daryll-swer/ip-geofeed"
+REF_SECONDS = 45
+_REF_LIMIT = 65536
 
 
 def repository_name(value: str) -> str:
@@ -34,10 +39,10 @@ def current_main(transport: Transport, repository: str, revision: str, deadline:
     result = decode_json(
         transport.get(
             f"{GITHUB}/repos/{name}/git/ref/heads/main",
-            deadline.child(45),
+            deadline.child(REF_SECONDS),
             fixed=True,
             fresh=True,
-            limit=65536,
+            limit=_REF_LIMIT,
         )
     )
     try:
@@ -59,6 +64,47 @@ def main_sha(value: object) -> str:
     ):
         raise ValueError
     return sha
+
+
+class MainRefReader:
+    """Read only the canonical main ref, comparing against the parent-bound event SHA."""
+
+    def __init__(
+        self,
+        transport: Transport,
+        token: str,
+        revision: str,
+        deadline: Deadline,
+        log: Callable[[str], None],
+    ) -> None:
+        if not SHA.fullmatch(revision):
+            raise ValueError("invalid revision")
+        self._api = GitHubAPI(transport, token, deadline, log)
+        self._revision = revision
+        self.deadline = deadline
+
+    def current(self) -> bool:
+        """Read fresh evidence within the guard budget; keep throttle state across guards."""
+        try:
+            budget = self.deadline.child(REF_SECONDS)
+        except FetchError:
+            raise Receipt(Operation.MAIN_REF, None, 0).error("deadline-exceeded") from None
+        reply = self._api.get(
+            Operation.MAIN_REF,
+            f"/repos/{PUBLICATION_REPOSITORY}/git/ref/heads/main",
+            budget=budget,
+            limit=_REF_LIMIT,
+        )
+        try:
+            current = main_sha(reply.json()) == self._revision
+        except KeyError, TypeError, ValueError:
+            raise reply.receipt.error("malformed-main-reference") from None
+        self._api.log(
+            reply.receipt.message(
+                "main-reference-current" if current else "main-reference-superseded"
+            )
+        )
+        return current
 
 
 def run_order(run: dict[str, object]) -> tuple[int, int, int]:

@@ -232,6 +232,7 @@ class Transport:
         *,
         method: str = "GET",
         payload: dict[str, str] | None = None,
+        limit: int = 4 * 1024 * 1024,
     ) -> Response:
         """Perform one authenticated exchange, without redirects, a proxy or retries."""
         if (
@@ -247,7 +248,7 @@ class Transport:
         return self._exchange(
             target,
             deadline,
-            4 * 1024 * 1024,
+            limit,
             {
                 "Accept": "application/vnd.github+json",
                 "Cache-Control": "no-cache",

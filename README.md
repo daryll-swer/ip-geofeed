@@ -54,6 +54,8 @@ A valid BGP snapshot with no observed routes produces a warning. It does not pro
 
 This repository publishes CRLF line endings. Independent feeds using LF remain readable with a warning. Publication verification preserves exact file bytes and allows up to two hours for convergence; superseded revisions do not replace newer findings.
 
+Pull requests run the audit without publication verification. On trusted main runs, a read-only [GitHub revision check](docs/adr/0011-publication-currency.md) confirms that the accepted commit is still current. If GitHub cannot confirm it, verification is incomplete. That alone does not indicate incorrect published bytes.
+
 Live audits run on changes, on request and weekly (Saturday, 12:00 IST). Scheduling is best effort. Trusted runs maintain one tracking issue for warnings, failures and incomplete results. [Issue reporting](docs/adr/0003-issue-reconciliation.md) can fail independently of the audit. The separate Python maintenance workflow is configured to report release drift weekly in its job summary. It cannot upgrade the runtime or raise a geofeed incident.
 
 The geofeed remains unsigned. Missing RDAP geofeed links can permit WHOIS discovery; malformed link evidence cannot. Plaintext WHOIS, limited collector visibility and operator-supplied locations remain limitations. See [the current design and trust boundaries](docs/adr/0002-independent-validation-and-publication.md).

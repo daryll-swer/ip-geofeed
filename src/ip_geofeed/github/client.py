@@ -1,4 +1,4 @@
-"""Fixed-origin publisher API: bounded reads, throttling and single-attempt writes."""
+"""Fixed-origin GitHub API: bounded reads, throttling and single-attempt writes."""
 
 from __future__ import annotations
 
@@ -40,12 +40,8 @@ class ApiError(FetchError):
     """Safe diagnostic; ambiguity means a mutation may have committed."""
 
     def __init__(self, reason: str, receipt: Receipt, *, ambiguous: bool = False) -> None:
-        super().__init__(
-            f"{reason} operation={receipt.operation.value} "
-            f"status={receipt.status if receipt.status is not None else 'none'} "
-            f"attempt={receipt.attempt} throttle={receipt.throttle}"
-        )
-        self.receipt, self.ambiguous = receipt, ambiguous
+        super().__init__(receipt.message(reason))
+        self.reason, self.receipt, self.ambiguous = reason, receipt, ambiguous
 
 
 @dataclass(frozen=True)
@@ -56,6 +52,14 @@ class Receipt:
     status: int | None
     attempt: int
     throttle: str = "none"
+
+    def message(self, code: str) -> str:
+        """Format only safe result and receipt fields."""
+        status = self.status if self.status is not None else "none"
+        return (
+            f"{code} operation={self.operation.value} status={status} "
+            f"attempt={self.attempt} throttle={self.throttle}"
+        )
 
     def error(self, reason: str, *, ambiguous: bool = False) -> ApiError:
         """Attach request metadata to a safe error code."""
@@ -163,22 +167,22 @@ class GitHubAPI:
         """Tell whether GitHub's throttle permits an immediate request."""
         return self._block_receipt is None or self.deadline.clock.now() >= self._blocked_until
 
-    def wait(self) -> None:
+    def wait(self, budget: Deadline | None = None) -> None:
         """Wait for a known throttle only if the delay fits the publisher budget."""
         receipt = self._block_receipt
         if receipt is not None:
             delay = self._blocked_until - self.deadline.clock.now()
             if delay > 0:
-                self._pause(delay, receipt)
+                self._pause(delay, receipt, budget or self.deadline)
 
-    def _pause(self, delay: float, receipt: Receipt) -> None:
+    def _pause(self, delay: float, receipt: Receipt, budget: Deadline) -> None:
         try:
-            if delay >= self.deadline.remaining():
+            if delay >= budget.remaining():
                 raise FetchError("deadline-exceeded")
             if delay > 0:
                 self.pauses += 1
                 self.log(receipt.error("github-backoff").code)
-                self.deadline.pause(delay)
+                budget.pause(delay)
         except FetchError:
             raise receipt.error("github-backoff-budget-exceeded") from None
 
@@ -200,16 +204,33 @@ class GitHubAPI:
         server_delay = seconds(after, wall, retry_after=True) if after is not None else 0
         return kind, max(delay, server_delay)
 
-    def get(self, operation: Operation, path: str) -> Reply:
+    def get(
+        self,
+        operation: Operation,
+        path: str,
+        *,
+        budget: Deadline | None = None,
+        limit: int | None = None,
+    ) -> Reply:
         """Read with bounded transient retries and throttle handling."""
-        return self._request(operation, path, "GET", None)
+        budget = (
+            self.deadline
+            if budget is None
+            else Deadline(self.deadline.clock, min(self.deadline.end, budget.end))
+        )
+        return self._request(operation, path, "GET", None, budget, limit)
 
     def write(self, operation: Operation, path: str, payload: dict[str, str]) -> Reply:
         """Send one mutation; never wait or retry after the caller's guard."""
         if operation not in {Operation.CREATE, Operation.PATCH}:
             raise ValueError("invalid write operation")
         return self._request(
-            operation, path, "POST" if operation is Operation.CREATE else "PATCH", payload
+            operation,
+            path,
+            "POST" if operation is Operation.CREATE else "PATCH",
+            payload,
+            self.deadline,
+            None,
         )
 
     def _exchange(
@@ -219,18 +240,21 @@ class GitHubAPI:
         method: str,
         payload: dict[str, str] | None,
         attempt: int,
+        deadline: Deadline,
+        limit: int | None,
     ) -> tuple[_Exchange, float]:
         status = None
         fields: dict[str, str] = {}
         reason = "github-http-status"
         transient = False
         try:
-            budget = self.deadline.child(CALL_SECONDS)
+            budget = deadline.child(CALL_SECONDS)
         except FetchError:
             raise Receipt(operation, None, attempt).error("deadline-exceeded") from None
         try:
+            limits = {"limit": limit} if limit is not None else {}
             response = self.transport.github_exchange(
-                path, budget, self._token, method=method, payload=payload
+                path, budget, self._token, method=method, payload=payload, **limits
             )
             status, fields = response.status, response.headers
             budget.remaining()
@@ -248,18 +272,26 @@ class GitHubAPI:
         return _Exchange(response, receipt, reason, transient), delay
 
     def _request(
-        self, operation: Operation, path: str, method: str, payload: dict[str, str] | None
+        self,
+        operation: Operation,
+        path: str,
+        method: str,
+        payload: dict[str, str] | None,
+        budget: Deadline,
+        limit: int | None,
     ) -> Reply:
         read = method == "GET"
         expected = 201 if method == "POST" else 200
         attempts = READ_ATTEMPTS if read else 1
         for attempt in range(1, attempts + 1):
             if read:
-                self.wait()
+                self.wait(budget)
             elif (block := self._block_receipt) is not None and not self.ready:
                 # Waiting here would invalidate the publisher's currency guard.
                 raise block.error("write-requires-fresh-currency")
-            exchange, delay = self._exchange(operation, path, method, payload, attempt)
+            exchange, delay = self._exchange(
+                operation, path, method, payload, attempt, budget, limit
+            )
             if exchange.response is not None and exchange.receipt.status == expected:
                 return Reply(exchange.response, exchange.receipt)
             if not read:
@@ -267,5 +299,5 @@ class GitHubAPI:
             if not exchange.retryable(expected) or attempt == attempts:
                 raise exchange.receipt.error(exchange.reason)
             if delay == 0:
-                self._pause(2 ** (attempt - 1), exchange.receipt)
+                self._pause(2 ** (attempt - 1), exchange.receipt, budget)
         raise AssertionError("unreachable")

@@ -1,5 +1,7 @@
 import io
 import json
+import os
+import socket
 import unittest
 from collections.abc import Callable
 from contextlib import redirect_stderr
@@ -21,6 +23,7 @@ from ip_geofeed.domain.networks import Network, Span, network
 from ip_geofeed.domain.policy import Policy
 from ip_geofeed.domain.reports import Report, ReportMode, Work
 from ip_geofeed.geofeed.parser import Feed
+from ip_geofeed.github.ref_channel import END_ENV, FD_ENV, inherited_main_ref
 from ip_geofeed.github.reporting import validate_report
 from ip_geofeed.networking.deadlines import Deadline, FetchError
 from ip_geofeed.networking.transport import Response
@@ -599,10 +602,13 @@ class AuthorityCommandTests(unittest.TestCase):
             transport: object,
             deadline: Deadline,
             report: Report,
+            *,
+            final_currency: Callable[[Deadline], bool] | None,
         ) -> None:
             self.assertEqual(raw, self.raw)
             self.assertIs(transport, client.return_value)
             self.assertFalse(current(deadline))
+            self.assertIsNone(final_currency)
             stale_currency(report)
 
         with (
@@ -622,6 +628,64 @@ class AuthorityCommandTests(unittest.TestCase):
         )
         document = json.loads(output.call_args.args[0])
         self.assertEqual((document["mode"], document["outcome"]), ("publication", "superseded"))
+
+    def test_broken_ci_channel_does_not_fall_back_to_anonymous_currency(self) -> None:
+        for env in ({FD_ENV: "-1"}, {END_ENV: "nan"}, {FD_ENV: "2", END_ENV: "100"}):
+            with (
+                self.subTest(env=env),
+                patch.dict(os.environ, env, clear=True),
+                patch(f"{self.command}.load_policy", return_value=NO_POLICY),
+                patch(f"{self.command}.read_bounded", return_value=self.raw),
+                patch(f"{self.command}.accepted_blob", return_value=self.raw),
+                patch(f"{self.command}.Transport"),
+                patch(f"{self.command}.current_main") as anonymous,
+                patch(f"{self.command}._discover_publication") as discovery,
+                patch("builtins.print") as output,
+            ):
+                status = main("publication", ["--revision", self.revision])
+            anonymous.assert_not_called()
+            discovery.assert_not_called()
+            self.assertEqual(status, 2)
+            raw = output.call_args.args[0]
+            self.assertEqual(validate_report(raw, "publication", self.revision), "incomplete")
+            self.assertIn("main-reference-ipc-unavailable", raw)
+
+    def test_inherited_connector_bounds_and_consumes_private_environment(self) -> None:
+        for reply, expected in (
+            (b"+", True),
+            (b"-", False),
+            (b"+other", None),
+            (b"!", None),
+            (b"", None),
+        ):
+            with self.subTest(reply=reply):
+                original, parent = socket.socketpair()
+                with original, parent:
+                    fd = os.dup(original.fileno())
+                    if reply:
+                        parent.sendall(reply)
+                    parent.shutdown(socket.SHUT_WR)
+                    timer = Timer(100)
+                    with (
+                        patch.dict(os.environ, {FD_ENV: str(fd), END_ENV: "55"}, clear=True),
+                        inherited_main_ref(timer.deadline) as (budget, reference),
+                    ):
+                        self.assertIsNotNone(reference)
+                        assert reference is not None
+                        self.assertEqual(budget.end, 55)
+                        self.assertNotIn(FD_ENV, os.environ)
+                        self.assertNotIn(END_ENV, os.environ)
+                        self.assertFalse(os.get_inheritable(fd))
+                        if expected is None:
+                            with self.assertRaisesRegex(
+                                FetchError, "main-reference-(ipc-)?unavailable"
+                            ):
+                                reference.final(budget)
+                        else:
+                            self.assertIs(reference.final(budget), expected)
+                        self.assertEqual(parent.recv(2), b"F")
+                    with self.assertRaises(OSError):
+                        os.fstat(fd)
 
     def test_publication_rejects_missing_revision_and_old_mode_option(self) -> None:
         cases: tuple[tuple[ReportMode, list[str]], ...] = (

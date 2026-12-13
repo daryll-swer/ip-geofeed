@@ -114,8 +114,15 @@ class PublicationTests(unittest.TestCase):
             Response(200, EXPECTED, {}, URL),
         ]
         discover = Mock(side_effect=lambda _, report: discover_url(URL, report))
+        current, final = Mock(return_value=True), Mock(return_value=True)
         verify_publication(
-            EXPECTED, discover, lambda _: True, self.transport, self.timer.deadline, self.report
+            EXPECTED,
+            discover,
+            current,
+            self.transport,
+            self.timer.deadline,
+            self.report,
+            final_currency=final,
         )
         self.assertEqual(self.report.outcome, "pass")
         self.assertEqual(issue_lines(self.report.serialise(), "publication", REVISION), (True, []))
@@ -128,6 +135,8 @@ class PublicationTests(unittest.TestCase):
         )
         discover.assert_called_once()
         self.assertEqual(self.timer.tick, 60)
+        self.assertEqual(current.call_count, 3)
+        final.assert_called_once_with(self.timer.deadline)
 
     def test_full_bounded_window_refreshes_discovery_before_final_mismatch(self) -> None:
         discovery_times: list[float] = []
@@ -155,8 +164,15 @@ class PublicationTests(unittest.TestCase):
             )
 
         self.transport.get.side_effect = fetch
+        final = Mock(return_value=True)
         verify_publication(
-            EXPECTED, discover, lambda _: True, self.transport, self.timer.deadline, self.report
+            EXPECTED,
+            discover,
+            lambda _: True,
+            self.transport,
+            self.timer.deadline,
+            self.report,
+            final_currency=final,
         )
         self.assertEqual(self.report.outcome, "failure")
         self.assertIn("publication-byte-mismatch", {item["code"] for item in self.report.findings})
@@ -171,6 +187,7 @@ class PublicationTests(unittest.TestCase):
         )
         self.assertIn(URL + "/extra", {call.args[0] for call in self.transport.get.call_args_list})
         self.assertEqual(self.report.stages["publication"].work, Work(1, 1, 1))
+        final.assert_called_once_with(self.timer.deadline)
         first_new = next(
             call for call in self.transport.get.call_args_list if call.args[0] == NEW_URL
         )
@@ -305,6 +322,30 @@ class PublicationTests(unittest.TestCase):
         self.assertNotIn("no-managed-publications", {row["code"] for row in self.report.findings})
         self.assertEqual(
             validate_report(self.report.serialise(), "publication", REVISION), "incomplete"
+        )
+
+    def test_no_managed_warning_still_uses_distinct_final_guard(self) -> None:
+        def discover(_deadline: Deadline, report: Report) -> Discovery:
+            prefix = network("8.8.8.0/24")
+            span = Span.of(prefix)
+            complete_discovery(report, 1, 0)
+            return Discovery((Selection(prefix, span, span, DELEGATED_URL, True),))
+
+        current, final = Mock(return_value=True), Mock(return_value=True)
+        verify_publication(
+            EXPECTED,
+            discover,
+            current,
+            self.transport,
+            self.timer.deadline,
+            self.report,
+            final_currency=final,
+        )
+        current.assert_called_once_with(self.timer.deadline)
+        final.assert_called_once_with(self.timer.deadline)
+        self.transport.get.assert_not_called()
+        self.assertEqual(
+            validate_report(self.report.serialise(), "publication", REVISION), "warning"
         )
 
 

@@ -41,8 +41,31 @@ jobs:
           python -I -B -bb -X dev -X warn_default_encoding -W error -m pip --python .tooling/bin/python install \
             --no-cache-dir --no-compile --require-hashes --only-binary=:all: --no-deps -r requirements.txt
 
+      - name: Audit pull request
+        if: github.event_name == 'pull_request'
+        run: ./geofeed ci-live
+
+      # Actions expression equality is case-insensitive. Check the exact identity without a token.
+      - name: Check exact trusted run context
+        id: trusted-context
+        if: >-
+          github.repository == 'daryll-swer/ip-geofeed' && github.ref == 'refs/heads/main'
+          && (github.event_name == 'push' || github.event_name == 'schedule'
+          || github.event_name == 'workflow_dispatch')
+        run: |
+          case "$GITHUB_EVENT_NAME" in push|schedule|workflow_dispatch) ;; *) exit 1 ;; esac
+          test "$GITHUB_REPOSITORY" = daryll-swer/ip-geofeed &&
+          test "$GITHUB_REF" = refs/heads/main
+
       - name: Audit and verify accepted publication
         id: checks
+        if: >-
+          steps.trusted-context.outcome == 'success'
+          && github.repository == 'daryll-swer/ip-geofeed' && github.ref == 'refs/heads/main'
+          && (github.event_name == 'push' || github.event_name == 'schedule'
+          || github.event_name == 'workflow_dispatch')
+        env:
+          GH_REF_TOKEN: ${{ github.token }}
         run: ./geofeed ci-live
 
   publish-issue:
