@@ -8,6 +8,7 @@ from enum import StrEnum
 from typing import Literal
 
 from ip_geofeed.domain.networks import Network, public_ip
+from ip_geofeed.domain.observations import OBSERVATION_FIELDS, ObservationEvidence
 
 type ReportMode = Literal["audit", "publication"]
 type ReportStage = Literal["input", "bgp", "rpki", "authority", "feeds", "currency", "publication"]
@@ -28,6 +29,7 @@ SEVERITY: dict[ReportOutcome | ReportSeverity, int] = {
 }
 MAX_FINDINGS = 100
 MAX_REPORT_CHARS = 32768
+REPORT_VERSION = 3
 MAX_CANDIDATES = 1024
 MAX_SELECTIONS = 4096
 RPKI_EVIDENCE_MISSING = "rpki-evidence-missing"
@@ -108,6 +110,22 @@ class DiscoveryCounts:
 
 
 @dataclass(frozen=True, slots=True)
+class RunBinding:
+    """Identity attached by the trusted CI adapter, never by a report producer."""
+
+    id: int
+    attempt: int
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.id) is not int
+            or type(self.attempt) is not int
+            or min(self.id, self.attempt) < 1
+        ):
+            raise ValueError("invalid run binding")
+
+
+@dataclass(frozen=True, slots=True)
 class Finding:
     """An immutable public finding with an optional canonical prefix."""
 
@@ -156,7 +174,7 @@ class ReportSnapshot:
     def document(self) -> dict[str, object]:
         """Return detached JSON fields; caller edits cannot affect this snapshot."""
         return {
-            "version": 2,
+            "version": REPORT_VERSION,
             "mode": self.mode,
             "revision": self.revision,
             "outcome": self.outcome,
@@ -243,6 +261,20 @@ def _observations_fit(observations: dict[str, int | str]) -> bool:
         if remaining < 0:
             return False
     return True
+
+
+def _bounded_routing_fields(
+    observations: dict[str, int | str],
+) -> tuple[tuple[str, int | str], ...]:
+    # An oversized extra field must not erase valid, intrinsically bounded routing evidence.
+    fields: dict[str, object] = {
+        key: value for key, value in observations.items() if key in OBSERVATION_FIELDS
+    }
+    try:
+        evidence = ObservationEvidence.from_document(fields)
+    except ValueError:
+        return ()
+    return tuple(evidence.document().items())
 
 
 @dataclass
@@ -567,7 +599,7 @@ class Report:
             stage = "bgp" if self.mode == "audit" else "publication"
         findings.append(Finding(stage, "incomplete", SIZE_LIMIT))
         _trim(findings, lost)
-        return build(())
+        return build(_bounded_routing_fields(self.observations) if self.mode == "audit" else ())
 
     @property
     def stages(self) -> dict[ReportStage, Execution]:

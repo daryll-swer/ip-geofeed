@@ -11,17 +11,20 @@ import time
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import FrameType
 from typing import Literal
 
-from ip_geofeed.domain.reports import MAX_REPORT_CHARS, SHA
+from ip_geofeed.domain.observations import EvaluationWindow
+from ip_geofeed.domain.reports import MAX_REPORT_CHARS, SHA, RunBinding, StageState
 from ip_geofeed.github.client import ApiError, Operation, Receipt
 from ip_geofeed.github.currency import (
     PUBLICATION_REPOSITORY,
     TRUSTED_EVENTS,
     MainRefReader,
     repository_name,
+    workflow_binding,
 )
 from ip_geofeed.github.ref_channel import (
     CHECK,
@@ -32,7 +35,7 @@ from ip_geofeed.github.ref_channel import (
     SUPERSEDED,
     UNAVAILABLE,
 )
-from ip_geofeed.github.reporting import validate_report
+from ip_geofeed.github.reporting import DecodedReport, decode_report
 from ip_geofeed.networking.deadlines import Clock, Deadline, FetchError
 from ip_geofeed.networking.transport import Transport, validate_github_token
 from ip_geofeed.operations.publication import EXIT
@@ -45,6 +48,7 @@ COMMANDS: dict[Mode, str] = {"audit": "audit", "publication": "verify-publicatio
 # Leave time for startup and cleanup within the 140-minute live job.
 CHECK_SECONDS: dict[Mode, float] = {"audit": 16 * 60, "publication": 121 * 60}
 REAP_SECONDS = 2
+AUDIT_CLOCK_SKEW = timedelta(seconds=2)
 _REF_ENV = "GH_REF_TOKEN"
 _IDLE_RECEIPT = Receipt(Operation.MAIN_REF, None, 0)
 _REF_CODES = {
@@ -97,16 +101,44 @@ def _cancellation() -> Iterator[_Cancellation]:
         yield cancel
 
 
-def _report(raw: bytes, mode: Mode, revision: str, status: int) -> str:
+def _report(
+    raw: bytes,
+    mode: Mode,
+    revision: str,
+    status: int,
+    *,
+    audit_window: EvaluationWindow | None = None,
+    session: _ReferenceSession | None = None,
+    run: RunBinding | None = None,
+) -> str:
     if not 1 < len(raw) <= MAX_REPORT_CHARS + 1 or not raw.endswith(b"\n"):
         raise ValueError
     line = raw[:-1].decode("ascii")
     # The producer emits compact JSON with no spaces in its field values.
     if not line.isprintable() or " " in line:
         raise ValueError
-    if EXIT[validate_report(line, mode, revision)] != status:
+    report = decode_report(line, mode, revision)
+    if EXIT[report.outcome] != status:
         raise ValueError
+    if report.observations is not None and (
+        audit_window is None
+        or not audit_window.includes(report.observations.evaluated_at, skew=AUDIT_CLOCK_SKEW)
+    ):
+        raise ValueError
+    if session is not None:
+        session.verify(status, report)
+    if run is not None:
+        # Decode above already proved this is an unbound compact JSON object.
+        # Attach only the trusted keys while preserving the producer's other bytes.
+        identity = json.dumps({"id": run.id, "attempt": run.attempt}, separators=(",", ":"))
+        line = f'{line[:-1]},"run":{identity}}}'
+        if len(line) > MAX_REPORT_CHARS:
+            raise ValueError
     return line
+
+
+def _wall_utc() -> datetime:
+    return datetime.now(UTC)
 
 
 def _remaining(deadline: float) -> float:
@@ -163,7 +195,7 @@ class _ReferenceSession:
             self.current_answers += 1
         return True
 
-    def verify(self, status: int, raw: str) -> None:
+    def verify(self, status: int, report: DecodedReport) -> None:
         """Corroborate conclusive child verdicts with this invocation's replies."""
         if status == 2:
             return
@@ -171,19 +203,19 @@ class _ReferenceSession:
             if self.terminal != SUPERSEDED or self.rejected:
                 raise ValueError
             return
-        # The report envelope and stage values were independently validated first.
-        document = json.loads(raw)
-        stages = document["stages"]
-        if status == 1 and stages["currency"]["state"] != "complete":
+        stages = report.stages
+        if status == 1 and stages["currency"].state != StageState.COMPLETE:
             return  # Invalid local input can fail before any guard.
-        if status == 1 and stages["publication"]["state"] == "skipped":
+        if status == 1 and stages["publication"].state == StageState.SKIPPED:
             final = False  # Authority failed after the initial guard, before any poll.
             required = 1
         else:
             final = True
             required = 1
-            if stages["publication"]["state"] == "complete":
-                required += document["discovery"]["managed_urls"]
+            if stages["publication"].state == StageState.COMPLETE:
+                if report.discovery is None:
+                    raise ValueError
+                required += report.discovery.managed_urls
         if (
             self.rejected
             or self.terminal is not None
@@ -227,7 +259,7 @@ def _capture(
     timeout: float,
     cancel: _Cancellation,
     session: _ReferenceSession | None,
-) -> tuple[bytes, int]:
+) -> tuple[bytes, int, EvaluationWindow]:
     deadline = time.monotonic() + timeout
     env = {"PATH": os.defpath}
     reference = None
@@ -242,6 +274,7 @@ def _capture(
             reference = (parent, session)
         cancel.check()
         # During spawn and reap a signal records cancellation without interrupting ownership.
+        started = _wall_utc()
         child = subprocess.Popen(  # noqa: S603 - fixed launcher, validated arguments, no shell.
             command,
             cwd=ROOT,
@@ -261,7 +294,8 @@ def _capture(
             raw = _read_stdout(child.stdout.fileno(), deadline, reference)
             if reference is not None:
                 reference[0].close()
-            return raw, child.wait(timeout=_remaining(deadline))
+            status = child.wait(timeout=_remaining(deadline))
+            return raw, status, EvaluationWindow(started, _wall_utc())
         finally:
             cancel.active = False
             if child.stdout is not None:
@@ -281,17 +315,17 @@ def _check(
     output: Path,
     cancel: _Cancellation,
     reader: MainRefReader | None = None,
+    *,
+    run: RunBinding,
 ) -> int:
     command = [str(ROOT / "geofeed"), COMMANDS[mode], "--asn", "149794", "--revision", revision]
     if mode == "publication":
         command.extend(("--repository", PUBLICATION_REPOSITORY))
     session = _ReferenceSession(reader) if reader is not None else None
     try:
-        raw, status = _capture(command, CHECK_SECONDS[mode], cancel, session)
+        raw, status, window = _capture(command, CHECK_SECONDS[mode], cancel, session)
         cancel.check()
-        report = _report(raw, mode, revision, status)
-        if session is not None:
-            session.verify(status, report)
+        report = _report(raw, mode, revision, status, audit_window=window, session=session, run=run)
         cancel.check()
     except TimeoutError, subprocess.TimeoutExpired:
         cancel.check()
@@ -314,10 +348,10 @@ def _check(
     return status
 
 
-def _checks(event: str, revision: str, output: Path, token: str | None) -> int:
+def _checks(event: str, revision: str, output: Path, token: str | None, run: RunBinding) -> int:
     with _cancellation() as cancel:
         try:
-            audit = _check("audit", revision, output, cancel)
+            audit = _check("audit", revision, output, cancel, run=run)
             cancel.check()
             if event == "pull_request":
                 return audit
@@ -338,7 +372,7 @@ def _checks(event: str, revision: str, output: Path, token: str | None) -> int:
             except OSError:
                 _stderr(_IDLE_RECEIPT.message("main-reference-transport-unavailable"))
                 return max(audit, 2)
-            publication = _check("publication", revision, output, cancel, reader)
+            publication = _check("publication", revision, output, cancel, reader, run=run)
             cancel.check()
             return max(audit, publication)
         except _Cancelled:
@@ -360,6 +394,7 @@ def main(argv: list[str]) -> int:
     token = os.environ.pop(_REF_ENV, None)
     try:
         repository = repository_name(os.environ.get("GITHUB_REPOSITORY", ""))
+        run = workflow_binding(os.environ)
         if (
             os.environ.get("GITHUB_ACTIONS") != "true"
             or Path.cwd() != ROOT
@@ -379,4 +414,4 @@ def main(argv: list[str]) -> int:
     except OSError, ValueError:
         print("ERROR: invalid live check environment", file=sys.stderr)
         return 2
-    return _checks(event, revision, Path(output), token)
+    return _checks(event, revision, Path(output), token, run)

@@ -44,9 +44,9 @@ This separate check contacts external services. Run it only with approval for ne
 ./geofeed audit --asn 149794
 ```
 
-The audit and publication commands emit one **version 2** JSON line on stdout. Capture it with the exit status from the same invocation. Version 1 is no longer accepted. A warning and a pass both exit 0; only a pass establishes successful evaluation. Missing output or unfinished work is incomplete.
+The audit and publication commands emit one **version 3** JSON line on stdout. Capture it with the exit status from the same invocation. Older versions are rejected. A warning and a pass both exit 0; only a pass establishes successful evaluation. Missing output or unfinished work is incomplete.
 
-Each stage reports its execution state separately from findings. For example, evaluating six of seven observed prefixes is incomplete even if all six are valid. Check the expected, attempted and evaluated counts, and the reason for any skip. See the [report decision table](docs/adr/0009-execution-evidence.md#decision-table).
+Each stage reports execution separately from findings. Evaluating six of seven observed prefixes is incomplete even if all six are valid. The [evidence contract](docs/evidence-contract.md) also checks that counts are possible and the snapshot was fresh when evaluated.
 
 A valid BGP snapshot with no observed routes produces a warning. It does not prove an outage or successful RPKI validation. A confirmed invalid route can have both an origin and a length finding. See [routing outcomes](docs/adr/0002-independent-validation-and-publication.md#clarification-corroborating-route-evidence).
 

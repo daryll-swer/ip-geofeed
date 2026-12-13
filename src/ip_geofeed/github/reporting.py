@@ -1,10 +1,14 @@
 """Verify the untrusted workflow report before rendering public issue text."""
 
 import json
+from collections.abc import Mapping
+from dataclasses import dataclass
+from types import MappingProxyType
 from typing import cast
 
-from ip_geofeed.domain.common import no_duplicate_keys, timestamp
+from ip_geofeed.domain.common import no_duplicate_keys
 from ip_geofeed.domain.networks import network, public_ip
+from ip_geofeed.domain.observations import ObservationEvidence
 from ip_geofeed.domain.reports import (
     CODE,
     EMPTY_BGP,
@@ -15,6 +19,7 @@ from ip_geofeed.domain.reports import (
     MAX_SELECTIONS,
     NO_MANAGED,
     OWNED_UNDISCOVERABLE,
+    REPORT_VERSION,
     RPKI_EVIDENCE_MISSING,
     SEVERITY,
     SHA,
@@ -27,6 +32,7 @@ from ip_geofeed.domain.reports import (
     ReportOutcome,
     ReportSeverity,
     ReportStage,
+    RunBinding,
     StageReason,
     StageState,
     Work,
@@ -43,7 +49,6 @@ _REPORT_FIELDS = {
     "observations",
     "discovery",
 }
-_OBSERVATION_FIELDS = {"scope", "timestamp", "collectors", "matching_paths", "prefixes"}
 _SUPERSEDED = "main-revision-superseded"
 _AUTHORITY_INFO = {
     "geofeed-signature-not-verified",
@@ -59,6 +64,17 @@ _UNREADABLE = {
     "policy-unavailable",
     "record-size-limit",
     "row-count-limit",
+}
+_RESERVED_FINDINGS: dict[str, tuple[ReportStage, ReportSeverity]] = {
+    OWNED_UNDISCOVERABLE: ("authority", "warning"),
+    "rpki-not-found": ("rpki", "failure"),
+    "rpki-invalid-asn": ("rpki", "failure"),
+    "rpki-invalid-length": ("rpki", "failure"),
+    "feed-http-status": ("feeds", "failure"),
+    "publication-byte-mismatch": ("publication", "failure"),
+    "publication-http-status": ("publication", "failure"),
+    "publication-final-check-unavailable": ("publication", "incomplete"),
+    "candidate-not-accepted-revision": ("input", "failure"),
 }
 _SKIPS = {
     StageReason.INVALID_INPUT,
@@ -77,18 +93,27 @@ _EMPTY_SCOPES = {
 }
 
 
-def _report_envelope(raw: str, mode: ReportMode, revision: str) -> dict[str, object]:
+def _report_envelope(
+    raw: str, mode: ReportMode, revision: str, run: RunBinding | None
+) -> dict[str, object]:
     if not 0 < len(raw) <= MAX_REPORT_CHARS or not raw.isascii() or not SHA.fullmatch(revision):
         raise ValueError
     report = object_fields(json.loads(raw, object_pairs_hook=no_duplicate_keys))
+    fields = _REPORT_FIELDS | {"run"} if run is not None else _REPORT_FIELDS
     if (
-        set(report) != _REPORT_FIELDS
+        set(report) != fields
         or type(report["version"]) is not int
-        or report["version"] != 2
+        or report["version"] != REPORT_VERSION
         or report["mode"] != mode
         or report["revision"] != revision
     ):
         raise ValueError
+    if run is not None:
+        binding = object_fields(report["run"])
+        if set(binding) != {"id", "attempt"} or (
+            RunBinding(_count(binding["id"]), _count(binding["attempt"])) != run
+        ):
+            raise ValueError
     return report
 
 
@@ -207,9 +232,21 @@ def _ordinary_finding(finding: Finding, execution: Execution) -> bool:
         return stage not in {"bgp", "currency"} and (scope_mismatch or progress > 0)
     return (
         severity == "warning"
-        and stage not in {"rpki", "currency"}
+        and stage not in {"bgp", "rpki", "currency"}
         and (scope_mismatch or work.attempted > 0)
     )
+
+
+def _finding_code_fits(finding: Finding, mode: ReportMode) -> bool:
+    code = finding.code
+    if code in _UNREADABLE:
+        return (finding.stage, finding.severity, finding.prefix) == ("input", "incomplete", None)
+    if code == "candidate-not-accepted-revision" and (
+        mode != "publication" or finding.prefix is not None
+    ):
+        return False
+    expected = _RESERVED_FINDINGS.get(code)
+    return expected is None or (finding.stage, finding.severity) == expected
 
 
 def _check_finding(finding: Finding, mode: ReportMode, execution: Execution) -> None:
@@ -241,7 +278,7 @@ def _check_finding(finding: Finding, mode: ReportMode, execution: Execution) -> 
     elif code == FINDING_LIMIT:
         valid = severity == "incomplete" and prefix is None
     else:
-        valid = _ordinary_finding(finding, execution)
+        valid = _ordinary_finding(finding, execution) and _finding_code_fits(finding, mode)
     if not valid:
         raise ValueError
 
@@ -265,22 +302,9 @@ def _report_findings(
     return findings
 
 
-def _observation_prefixes(value: object) -> int | None:
+def _observations(value: object) -> ObservationEvidence | None:
     observations = object_fields(value)
-    if not observations:
-        return None
-    if set(observations) != _OBSERVATION_FIELDS or observations["scope"] != "ripe-ris-bgp-state":
-        raise ValueError
-    when = observations["timestamp"]
-    if not isinstance(when, str):
-        raise ValueError
-    timestamp(when)
-    collectors = _count(observations["collectors"])
-    paths = _count(observations["matching_paths"])
-    prefixes = _count(observations["prefixes"])
-    if paths < prefixes or bool(paths) != bool(prefixes) or (paths and not collectors):
-        raise ValueError
-    return prefixes
+    return ObservationEvidence.from_document(observations) if observations else None
 
 
 def _discovery_counts(value: object, authority: Execution) -> DiscoveryCounts | None:
@@ -321,22 +345,17 @@ def _check_route_work(
     rpki: Execution,
     findings: list[Finding],
     prefixes: int | None,
-    size_fallback: bool,
 ) -> None:
     empty = any(finding.code == EMPTY_BGP for finding in findings)
     truncated = any(finding.code == FINDING_LIMIT for finding in findings)
-    interrupted = (
-        bgp.reason == StageReason.WORK_UNFINISHED and not size_fallback and prefixes is None
-    )
+    interrupted = bgp.reason == StageReason.WORK_UNFINISHED and prefixes is None
     if interrupted:
         if empty or not _unstarted(rpki):
             raise ValueError
     elif _accounted(bgp):
-        if prefixes is None and not size_fallback:
+        if prefixes is None:
             raise ValueError
-        if prefixes == 0 or (
-            size_fallback and prefixes is None and _skip(rpki, StageReason.NO_OBSERVED_ROUTES)
-        ):
+        if prefixes == 0:
             if not (
                 ((empty or truncated) and _skip(rpki, StageReason.NO_OBSERVED_ROUTES))
                 or (rpki.reason == StageReason.WORK_SCOPE_MISMATCH and _unstarted(rpki))
@@ -346,7 +365,7 @@ def _check_route_work(
             empty
             or rpki.state == StageState.SKIPPED
             or rpki.work.expected in {None, 0}
-            or (prefixes is not None and rpki.work.expected != prefixes)
+            or rpki.work.expected != prefixes
         ):
             raise ValueError
     elif (
@@ -370,10 +389,9 @@ def _check_audit(
     findings: dict[ReportStage, list[Finding]],
     prefixes: int | None,
     counts: DiscoveryCounts | None,
-    size_fallback: bool,
 ) -> None:
     bgp, rpki, authority, feeds = (stages[key] for key in ("bgp", "rpki", "authority", "feeds"))
-    _check_route_work(bgp, rpki, findings["bgp"], prefixes, size_fallback)
+    _check_route_work(bgp, rpki, findings["bgp"], prefixes)
     if counts is None:
         valid = _unstarted(feeds) or (
             authority.state == StageState.INCOMPLETE and _skip(feeds, StageReason.AUTHORITY_BLOCKED)
@@ -460,14 +478,11 @@ def _check_dependencies(
     mode: ReportMode,
     stages: dict[ReportStage, Execution],
     findings: dict[ReportStage, list[Finding]],
-    observations: object,
+    observation: ObservationEvidence | None,
     counts: DiscoveryCounts | None,
 ) -> None:
-    prefixes = _observation_prefixes(observations)
-    size_fallback = any(
-        finding.code == SIZE_LIMIT for rows in findings.values() for finding in rows
-    )
-    if prefixes is not None and (mode != "audit" or size_fallback):
+    prefixes = observation.prefixes if observation is not None else None
+    if prefixes is not None and mode != "audit":
         raise ValueError
     candidate = stages["input"]
     input_findings = findings["input"]
@@ -500,7 +515,7 @@ def _check_dependencies(
         ):
             raise ValueError
         if mode == "audit":
-            _check_audit(stages, findings, prefixes, counts, size_fallback)
+            _check_audit(stages, findings, prefixes, counts)
         else:
             _check_publication(stages, findings, counts)
         return
@@ -508,18 +523,32 @@ def _check_dependencies(
         raise ValueError
 
 
-def _parse_report(
-    raw: str, mode: str, revision: str
-) -> tuple[ReportOutcome, dict[ReportStage, Execution], list[Finding]]:
+@dataclass(frozen=True, slots=True)
+class DecodedReport:
+    """One immutable, independently checked report at an untrusted boundary."""
+
+    mode: ReportMode
+    outcome: ReportOutcome
+    stages: Mapping[ReportStage, Execution]
+    findings: tuple[Finding, ...]
+    observations: ObservationEvidence | None
+    discovery: DiscoveryCounts | None
+
+
+def decode_report(
+    raw: str, mode: str, revision: str, *, run: RunBinding | None = None
+) -> DecodedReport:
+    """Parse once and verify schema, stage evidence and outcome independently."""
     try:
         if mode not in STAGES:
             raise ValueError
-        report = _report_envelope(raw, mode, revision)
+        report = _report_envelope(raw, mode, revision, run)
         stages = _report_stages(report["stages"], mode)
         findings = _report_findings(report["findings"], mode, stages)
         counts = _discovery_counts(report["discovery"], stages["authority"])
-        _check_dependencies(mode, stages, findings, report["observations"], counts)
-        rows = [finding for members in findings.values() for finding in members]
+        observation = _observations(report["observations"])
+        _check_dependencies(mode, stages, findings, observation, counts)
+        rows = tuple(finding for members in findings.values() for finding in members)
         outcomes: list[ReportOutcome] = ["pass"]
         for execution in stages.values():
             if execution.state == StageState.INCOMPLETE:
@@ -532,31 +561,40 @@ def _parse_report(
             raise ValueError
     except KeyError, ValueError, OverflowError, RecursionError:
         raise ValueError("missing or invalid report") from None
-    return outcome, stages, rows
+    return DecodedReport(mode, outcome, MappingProxyType(stages), rows, observation, counts)
 
 
-def validate_report(raw: str, mode: str, revision: str) -> ReportOutcome:
+def validate_report(
+    raw: str, mode: str, revision: str, *, run: RunBinding | None = None
+) -> ReportOutcome:
     """Return the independently verified outcome or reject inconsistent evidence."""
-    outcome, _, _ = _parse_report(raw, mode, revision)
-    return outcome
+    return decode_report(raw, mode, revision, run=run).outcome
 
 
-def issue_lines(raw: str, mode: str, revision: str) -> tuple[bool, list[str]]:
+def issue_lines(
+    raw: str, mode: str, revision: str, *, run: RunBinding | None = None
+) -> tuple[bool, list[str]]:
     """Return recovery status and safe issue text; false with no lines means superseded."""
     try:
-        outcome, stages, findings = _parse_report(raw, mode, revision)
+        report = decode_report(raw, mode, revision, run=run)
     except ValueError:
+        return render_issue_lines(None, mode)
+    return render_issue_lines(report, mode)
+
+
+def render_issue_lines(report: DecodedReport | None, mode: str) -> tuple[bool, list[str]]:
+    """Render already validated evidence, or a fixed safe message when unavailable."""
+    if report is None:
         if mode not in STAGES:
             return False, ["- **incomplete** (invalid report mode)"]
         return False, [f"- `{mode}`: **incomplete** (missing or invalid report)"]
-    if outcome == "superseded":
+    if report.outcome == "superseded":
         return False, []
-    return outcome == "pass", _render_lines(mode, outcome, stages, findings)
+    return report.outcome == "pass", _render_lines(report)
 
 
-def _render_lines(
-    mode: str, outcome: ReportOutcome, stages: dict[ReportStage, Execution], findings: list[Finding]
-) -> list[str]:
+def _render_lines(report: DecodedReport) -> list[str]:
+    mode, outcome, stages, findings = report.mode, report.outcome, report.stages, report.findings
     lines = []
     statuses: dict[ReportStage, ReportOutcome] = {}
     for stage, execution in stages.items():

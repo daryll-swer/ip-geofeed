@@ -72,7 +72,7 @@ class ReportTests(unittest.TestCase):
                         for index in range(MAX_FINDINGS):
                             report.add("feeds", "warning", f"feed-warning-{index}")
                     elif limit == "size":
-                        report.observations["timestamp"] = "x" * MAX_REPORT_CHARS
+                        report.observations["oversized"] = "x" * MAX_REPORT_CHARS
                     raw = report.serialise()
                     self.assertEqual(report.stages["rpki"].state, "incomplete")
                     self.assertEqual(EXIT[report.outcome], 2)

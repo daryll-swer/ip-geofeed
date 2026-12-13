@@ -5,6 +5,7 @@ Date: 2026-12-13
 Status: Accepted. Revises the publication authentication assumption in
 [ADR 0003](0003-issue-reconciliation.md). Issue permissions and the
 [v2 evidence contract](0009-execution-evidence.md) are unchanged.
+[ADR 0012](0012-evidence-integrity.md) subsequently replaced v2 with v3.
 
 ## Context
 
@@ -69,7 +70,7 @@ reports for recovery.
 
 Diagnose the failing job and operation first. Use status (or its absence),
 attempt, throttle class and bounded reason codes. Do not log headers, raw
-bodies or credentials. Inspect both v2 reports and the accepted revision.
+bodies or credentials. Inspect both current reports and the accepted revision.
 If reverting, revert the workflow, adapter, reader and contracts together
 through a reviewed PR. Never bypass a failed check with a fixed SHA.
 

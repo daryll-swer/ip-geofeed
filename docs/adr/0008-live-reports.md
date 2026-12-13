@@ -8,6 +8,7 @@ not the version 1 report format or the [comparison policy](0007-independent-comp
 [ADR 0009](0009-execution-evidence.md) supersedes the v1 stage model,
 missing-work markers and recovery validation below. The stdout handoff,
 budgets, limits, exit codes and prohibition on stale recovery still apply.
+[ADR 0012](0012-evidence-integrity.md) replaces the observation fields below.
 
 ## Decision
 

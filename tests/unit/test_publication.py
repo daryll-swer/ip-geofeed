@@ -11,13 +11,16 @@ from urllib.parse import parse_qs, urlsplit
 from ip_geofeed.authority.discovery import Discovery, Selection
 from ip_geofeed.authority.routing import Observation
 from ip_geofeed.domain.networks import Span, network
+from ip_geofeed.domain.observations import ObservationEvidence
 from ip_geofeed.domain.policy import Policy
 from ip_geofeed.domain.reports import (
     MAX_FINDINGS,
     MAX_REPORT_CHARS,
     Report,
+    ReportMode,
     ReportSeverity,
     ReportStage,
+    RunBinding,
     Work,
 )
 from ip_geofeed.geofeed.parser import parse_feed
@@ -31,7 +34,6 @@ from ip_geofeed.github.issues import (
     Issues,
     TrackingIssue,
     main,
-    update,
 )
 from ip_geofeed.github.reporting import issue_lines, validate_report
 from ip_geofeed.networking.deadlines import Clock, Deadline
@@ -41,11 +43,15 @@ from ip_geofeed.operations.publication import main as run_live_check
 from ip_geofeed.publication.verification import WINDOW, _Poll, verify_publication
 from ip_geofeed.runtime import ROOT, STRICT_FLAGS
 from tests.support import (
+    OBSERVATION_TIME,
     Timer,
+    bind_fixture,
     complete_discovery,
     complete_work,
+    reconcile_fixture,
     report_fixture,
     report_json,
+    report_window,
     response,
     stale_currency,
 )
@@ -451,8 +457,8 @@ class IssuesTests(unittest.TestCase):
             "GITHUB_RUN_ID": "10",
             "GITHUB_RUN_ATTEMPT": "1",
             "GH_ISSUE_TOKEN": token,
-            "AUDIT_REPORT": self.audit,
-            "PUBLICATION_REPORT": self.publication,
+            "AUDIT_REPORT": bind_fixture(self.audit, RunBinding(10, 1)),
+            "PUBLICATION_REPORT": bind_fixture(self.publication, RunBinding(10, 1)),
         }
 
     def test_entrypoint_accepts_legacy_and_long_stateless_tokens(self) -> None:
@@ -464,6 +470,7 @@ class IssuesTests(unittest.TestCase):
             "head_branch": "main",
             "head_sha": REVISION,
             "created_at": "2026-11-21T16:00:00Z",
+            "run_started_at": "2026-11-21T16:00:00Z",
             "head_repository": {"full_name": PUBLISHER_REPOSITORY},
         }
         for token in (
@@ -545,7 +552,8 @@ class IssuesTests(unittest.TestCase):
         ]
         issues = Issues(GitHubAPI(transport, "token", Timer().deadline), "owner/repo")
         self.assertEqual(
-            update(issues, lambda: True, self.audit, self.publication, REVISION), "closed"
+            reconcile_fixture(issues, report_window, self.audit, self.publication, REVISION),
+            "closed",
         )
         operation = transport.github_exchange.call_args
         self.assertEqual(operation.args[0], "/repos/owner/repo/issues/9")
@@ -558,16 +566,20 @@ class IssuesTests(unittest.TestCase):
         self.issues.find.return_value = TrackingIssue(
             123, TITLE, MARKER + "\nprevious", "open", None
         )
-        self.assertEqual(update(self.issues, lambda: True, self.audit, "", REVISION), "updated")
+        self.assertEqual(
+            reconcile_fixture(self.issues, report_window, self.audit, "", REVISION), "updated"
+        )
         self.assertNotEqual(self.issues.write.call_args.args[1].get("state"), "closed")
         self.issues.write.reset_mock()
-        current = Mock(side_effect=[True, False])
+        current = Mock(side_effect=[report_window(), None])
         self.assertEqual(
-            update(self.issues, current, self.audit, self.publication, REVISION), "superseded"
+            reconcile_fixture(self.issues, current, self.audit, self.publication, REVISION),
+            "superseded",
         )
         self.issues.write.assert_not_called()
         self.assertEqual(
-            update(self.issues, lambda: True, self.audit, self.publication, REVISION), "closed"
+            reconcile_fixture(self.issues, report_window, self.audit, self.publication, REVISION),
+            "closed",
         )
         self.assertEqual(self.issues.write.call_args.args[1]["state"], "closed")
 
@@ -588,7 +600,9 @@ class IssuesTests(unittest.TestCase):
                         else:
                             publication = json.dumps(altered)
                         self.assertEqual(
-                            update(self.issues, lambda: True, audit, publication, REVISION),
+                            reconcile_fixture(
+                                self.issues, report_window, audit, publication, REVISION
+                            ),
                             "updated",
                         )
                         self.assertEqual(self.issues.write.call_args.args[1]["state"], "open")
@@ -600,9 +614,9 @@ class IssuesTests(unittest.TestCase):
         report = Report("publication", REVISION)
         complete_work(report, "input")
         stale_currency(report)
-        current = Mock(return_value=True)
+        current = Mock(return_value=report_window())
         self.assertEqual(
-            update(self.issues, current, self.audit, report.serialise(), REVISION),
+            reconcile_fixture(self.issues, current, self.audit, report.serialise(), REVISION),
             "superseded",
         )
         current.assert_not_called()
@@ -622,7 +636,9 @@ class IssuesTests(unittest.TestCase):
         base = report_fixture("audit", REVISION)
         for key, invalid_values in (
             ("scope", ("another-source", None)),
-            ("timestamp", ("yesterday", "2026-02-30T10:00:00Z", "0001-01-01T00:00:00+23:00")),
+            ("snapshot_at", ("yesterday", "2026-02-30T10:00:00Z", "0001-01-01T00:00:00+23:00")),
+            ("evaluated_at", (None, "2026-11-21T16:00:00+00:00", "2026-11-21T16:00Z")),
+            ("snapshot_rows", (False, 2, 30001)),
             ("collectors", (False, -1, 0, "2")),
             ("matching_paths", (True, -1, 0, 1, 2.0)),
             ("prefixes", (False, -1, 0, 4)),
@@ -633,11 +649,19 @@ class IssuesTests(unittest.TestCase):
                     raw = json.dumps(dict(base.document(), observations=observations))
                     self.issues.write.reset_mock()
                     self.assertEqual(
-                        update(self.issues, lambda: True, raw, self.publication, REVISION),
+                        reconcile_fixture(
+                            self.issues, report_window, raw, self.publication, REVISION
+                        ),
                         "updated",
                     )
                     self.assertEqual(self.issues.write.call_args.args[1]["state"], "open")
                     self.assertIn("invalid report", self.issues.write.call_args.args[1]["body"])
+
+    def test_observation_age_at_evaluation_cannot_be_replayed_as_fresh(self) -> None:
+        document = json.loads(self.audit)
+        document["observations"]["snapshot_at"] = "2020-01-01T00:00:00Z"
+        with self.assertRaisesRegex(ValueError, "missing or invalid report"):
+            validate_report(json.dumps(document), "audit", REVISION)
 
     def test_positive_bgp_with_unevaluated_rpki_is_rejected_before_issue_recovery(self) -> None:
         self.issues.find.return_value = TrackingIssue(123, TITLE, MARKER + "\nold", "open", None)
@@ -652,7 +676,8 @@ class IssuesTests(unittest.TestCase):
                 document["stages"]["rpki"].update(state="incomplete", reason="work-unknown")
                 raw = json.dumps(document)
                 self.assertEqual(
-                    update(self.issues, lambda: True, raw, self.publication, REVISION), "updated"
+                    reconcile_fixture(self.issues, report_window, raw, self.publication, REVISION),
+                    "updated",
                 )
                 payload = self.issues.write.call_args.args[1]
                 self.assertEqual(payload["state"], "open")
@@ -725,6 +750,24 @@ class IssuesTests(unittest.TestCase):
             "invalid report", issue_lines(publication.serialise(), "publication", REVISION)[1][0]
         )
 
+    def test_reserved_finding_cannot_claim_another_stage_or_severity(self) -> None:
+        cases: tuple[tuple[ReportMode, str, str, str], ...] = (
+            ("audit", "authority", "warning", "rpki-invalid-length"),
+            ("audit", "authority", "warning", "local-file-unavailable"),
+            ("publication", "publication", "warning", "publication-byte-mismatch"),
+            ("publication", "authority", "warning", "publication-http-status"),
+        )
+        for mode, stage, severity, code in cases:
+            with self.subTest(mode=mode, stage=stage, code=code):
+                document = json.loads(report_json(mode, REVISION))
+                document["outcome"] = severity
+                finding = {"stage": stage, "severity": severity, "code": "synthetic-warning"}
+                document["findings"] = [finding]
+                self.assertEqual(validate_report(json.dumps(document), mode, REVISION), severity)
+                finding["code"] = code
+                with self.assertRaises(ValueError):
+                    validate_report(json.dumps(document), mode, REVISION)
+
     def test_valid_empty_observation_warns_without_rpki_and_cannot_close(self) -> None:
         self.issues.find.return_value = TrackingIssue(123, TITLE, MARKER + "\nold", "open", None)
         for collectors in (0, 2):
@@ -732,7 +775,10 @@ class IssuesTests(unittest.TestCase):
             complete_work(report, "input")
             evidence = Mock()
             evidence.observations.return_value = Observation(
-                (), "2026-11-21T16:00:00+00:00", collectors, 0
+                (),
+                ObservationEvidence(
+                    OBSERVATION_TIME, OBSERVATION_TIME, collectors, collectors, 0, 0
+                ),
             )
             evidence.transport.get.return_value = Response(200, EXPECTED, {}, URL)
             with patch(
@@ -752,7 +798,9 @@ class IssuesTests(unittest.TestCase):
             self.assertEqual(report.stages["rpki"].reason, "no-observed-routes")
             self.issues.write.reset_mock()
             self.assertEqual(
-                update(self.issues, lambda: True, report.serialise(), self.publication, REVISION),
+                reconcile_fixture(
+                    self.issues, report_window, report.serialise(), self.publication, REVISION
+                ),
                 "updated",
             )
             payload = self.issues.write.call_args.args[1]
@@ -850,7 +898,12 @@ class IssuesTests(unittest.TestCase):
                     report.observations["oversized"] = "x" * MAX_REPORT_CHARS
                     raw = report.serialise()
                     self.assertLessEqual(len(raw), MAX_REPORT_CHARS)
-                    self.assertEqual(json.loads(raw)["observations"], {})
+                    expected = (
+                        report_fixture("audit", REVISION).observations
+                        if mode == "audit" and evaluated
+                        else {}
+                    )
+                    self.assertEqual(json.loads(raw)["observations"], expected)
                     stage = ("bgp" if mode == "audit" else "publication") if evaluated else "input"
                     complete, lines = issue_lines(raw, mode, REVISION)
                     self.assertFalse(complete)
@@ -894,7 +947,7 @@ class IssuesTests(unittest.TestCase):
             ("{", "audit"),
             ("null", "audit"),
             ("[" * 2000 + "]" * 2000, "audit"),
-            (self.audit.replace('"version":2', '"version":2,"version":2'), "audit"),
+            (self.audit.replace('"version":3', '"version":3,"version":3'), "audit"),
             (self.audit, "wrong-mode"),
         ):
             with (
@@ -919,7 +972,8 @@ class IssuesTests(unittest.TestCase):
                     validate_report(raw, "publication", REVISION)
                 self.issues.write.reset_mock()
                 self.assertEqual(
-                    update(self.issues, lambda: True, self.audit, raw, REVISION), "updated"
+                    reconcile_fixture(self.issues, report_window, self.audit, raw, REVISION),
+                    "updated",
                 )
                 payload = self.issues.write.call_args.args[1]
                 self.assertEqual(payload["state"], "open")
@@ -944,6 +998,7 @@ class IssuesTests(unittest.TestCase):
             "head_branch": "main",
             "head_sha": REVISION,
             "created_at": "2026-11-21T16:00:00Z",
+            "run_started_at": "2026-11-21T16:00:00Z",
             "head_repository": {"full_name": repository},
         }
         earlier = [dict(run, id=100 + i, run_number=i) for i in range(1, 51)]

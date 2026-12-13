@@ -127,8 +127,9 @@ class NetworkProperties(unittest.TestCase):
             )
             result = evidence.observations(timer.deadline)
             self.assertCountEqual(result.prefixes, set(matching))
-            self.assertEqual(result.matching_paths, len(matching))
-            self.assertEqual(result.collectors, 2)
+            self.assertEqual(result.evidence.matching_paths, len(matching))
+            self.assertEqual(result.evidence.collectors, 2)
+            self.assertEqual(result.evidence.snapshot_rows, len(snapshot))
 
     def test_rpki_evaluates_each_route_at_its_own_length(self) -> None:
         timer = Timer()

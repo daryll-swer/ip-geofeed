@@ -3,8 +3,9 @@ import unittest
 from dataclasses import replace
 from itertools import permutations
 from unittest.mock import Mock
+from urllib.parse import parse_qs, urlsplit
 
-from ip_geofeed.domain.reports import ReportSeverity
+from ip_geofeed.domain.reports import ReportSeverity, RunBinding
 from ip_geofeed.github.client import ApiError, GitHubAPI, Operation
 from ip_geofeed.github.currency import MainRefReader, current_run, publisher_current
 from ip_geofeed.github.issues import (
@@ -19,7 +20,16 @@ from ip_geofeed.github.issues import (
 )
 from ip_geofeed.networking.deadlines import Deadline, FetchError
 from ip_geofeed.networking.transport import Response
-from tests.support import Timer, report_fixture, report_json, response
+from tests.support import (
+    TEST_RUN,
+    Timer,
+    bind_fixture,
+    reconcile_fixture,
+    report_fixture,
+    report_json,
+    report_window,
+    response,
+)
 
 REPOSITORY = PUBLISHER_REPOSITORY
 REVISION = "a" * 40
@@ -33,6 +43,7 @@ RUN: dict[str, object] = {
     "head_sha": REVISION,
     "head_repository": {"full_name": REPOSITORY},
     "created_at": "2026-11-21T16:00:00Z",
+    "run_started_at": "2026-11-21T16:00:00Z",
 }
 MAIN = {"ref": "refs/heads/main", "object": {"type": "commit", "sha": REVISION}}
 ISSUE: dict[str, object] = {
@@ -209,7 +220,8 @@ class PublisherTests(unittest.TestCase):
 
         self.exchange.side_effect = exchange
         self.assertEqual(
-            update(self.issues, lambda: True, audit, self.publication, REVISION), "updated"
+            reconcile_fixture(self.issues, report_window, audit, self.publication, REVISION),
+            "updated",
         )
         intended = self.exchange.call_args_list[1].kwargs["payload"]["body"]
         crlf = dict(ISSUE, body=intended.replace("\n", "\r\n", 1))
@@ -217,14 +229,15 @@ class PublisherTests(unittest.TestCase):
         self.exchange.reset_mock()
         self.exchange.side_effect = [response([crlf]), response([crlf]), http(201, body=crlf)]
         self.assertEqual(
-            update(self.issues, lambda: True, audit, self.publication, REVISION), "unchanged"
+            reconcile_fixture(self.issues, report_window, audit, self.publication, REVISION),
+            "unchanged",
         )
         self.exchange.assert_called_once()
 
         self.exchange.reset_mock()
         self.exchange.side_effect = [response([crlf, dict(ISSUE, number=98, state="closed")])]
         with self.assertRaisesRegex(ApiError, "multiple-tracking-issues"):
-            update(self.issues, lambda: True, audit, self.publication, REVISION)
+            reconcile_fixture(self.issues, report_window, audit, self.publication, REVISION)
         self.exchange.assert_called_once()
 
     def test_crlf_write_reply_and_ambiguous_readback_confirm_without_replay(self) -> None:
@@ -494,9 +507,9 @@ class PublisherTests(unittest.TestCase):
                 issue = {key: value for key, value in ISSUE.items() if key != "user"} | user
                 self.exchange.return_value = response([issue])
                 with self.assertRaisesRegex(ApiError, "issue-search-unavailable"):
-                    update(
+                    reconcile_fixture(
                         self.issues,
-                        lambda: True,
+                        report_window,
                         report_json("audit", REVISION, "warning"),
                         self.publication,
                         REVISION,
@@ -548,6 +561,93 @@ class PublisherTests(unittest.TestCase):
         self.exchange.side_effect = [response(dict(RUN, run_attempt=3))]
         self.assertFalse(current_run(self.api, REPOSITORY, REVISION, 10, 2))
 
+    def test_publication_delay_and_small_rerun_clock_inversion_still_allow_recovery(self) -> None:
+        run = dict(RUN, created_at="2026-11-21T16:00:01Z", run_started_at="2026-11-21T16:00:00Z")
+        clock = replace(self.timer.clock, wall=lambda: self.timer.clock.wall() + 7200)
+        api = GitHubAPI(self.wire, "synthetic", Deadline(clock, 120), self.log)
+        audit = json.loads(self.audit)
+        audit["observations"]["snapshot_at"] = "2026-11-21T04:00:00Z"  # Exactly 12 h at evaluation.
+        snapshot = [response(run), page([run]), response(MAIN)]
+        self.exchange.side_effect = [
+            *snapshot,
+            response([ISSUE]),
+            *snapshot,
+            response(dict(ISSUE, state="closed", state_reason="completed")),
+        ]
+
+        action = update(
+            Issues(api, REPOSITORY),
+            lambda: publisher_current(api, REPOSITORY, REVISION, TEST_RUN.id, TEST_RUN.attempt),
+            bind_fixture(json.dumps(audit)),
+            bind_fixture(self.publication),
+            REVISION,
+            run=TEST_RUN,
+        )
+
+        self.assertEqual(action, "closed")
+        listing = self.exchange.call_args_list[1].args[0]
+        self.assertEqual(
+            parse_qs(urlsplit(listing).query)["created"], [">=2026-11-21T16:00:00+00:00"]
+        )
+        self.assertEqual(
+            self.exchange.call_args.kwargs["payload"],
+            {
+                "state": "closed",
+                "state_reason": "completed",
+            },
+        )
+
+    def test_malformed_attempt_start_cannot_authorise_issue_mutation(self) -> None:
+        for invalid in (
+            {key: value for key, value in RUN.items() if key != "run_started_at"},
+            dict(RUN, run_started_at=None),
+            dict(RUN, run_started_at="2026-11-21T16:00:00"),
+            dict(RUN, run_started_at="2026-11-21T15:59:57.999999Z"),
+            dict(RUN, run_started_at="2026-11-21T16:00:01Z"),
+        ):
+            with self.subTest(invalid=invalid):
+                self.exchange.reset_mock()
+                self.exchange.side_effect = [response(invalid), page([invalid]), response(MAIN)]
+                with self.assertRaisesRegex(ApiError, "workflow-currency-unavailable"):
+                    update(
+                        self.issues,
+                        lambda: publisher_current(self.api, REPOSITORY, REVISION, 10, 2),
+                        bind_fixture(self.audit),
+                        bind_fixture(self.publication),
+                        REVISION,
+                        run=TEST_RUN,
+                    )
+                self.assertTrue(
+                    all(
+                        call.kwargs["method"] == "GET" and "/issues" not in call.args[0]
+                        for call in self.exchange.call_args_list
+                    )
+                )
+
+    def test_both_reports_must_match_attempt_even_when_revision_is_unchanged(self) -> None:
+        other = RunBinding(TEST_RUN.id, 1)
+        for audit_run, publication_run in (
+            (other, TEST_RUN),
+            (TEST_RUN, other),
+            (TEST_RUN, TEST_RUN),
+        ):
+            with self.subTest(audit_run=audit_run, publication_run=publication_run):
+                issues = Mock()
+                issues.find.return_value = TRACKING
+                action = update(
+                    issues,
+                    report_window,
+                    bind_fixture(self.audit, audit_run),
+                    bind_fixture(self.publication, publication_run),
+                    REVISION,
+                    run=TEST_RUN,
+                )
+                recovery = audit_run == publication_run == TEST_RUN
+                self.assertEqual(action, "closed" if recovery else "updated")
+                self.assertEqual(
+                    issues.write.call_args.args[1]["state"], "closed" if recovery else "open"
+                )
+
     def test_retry_during_final_guard_rechecks_full_currency_and_issue_selection(self) -> None:
         for newer_run in (False, True):
             with self.subTest(newer_run=newer_run):
@@ -568,7 +668,7 @@ class PublisherTests(unittest.TestCase):
                     *after_delay,
                     response([dict(ISSUE, body="marker removed during delay")]),
                 ]
-                outcome = update(
+                outcome = reconcile_fixture(
                     self.issues,
                     lambda: publisher_current(self.api, REPOSITORY, REVISION, 10, 2),
                     self.audit,
@@ -627,7 +727,8 @@ class PublisherTests(unittest.TestCase):
         for severity, action, state in cases:
             audit = report_json("audit", REVISION, severity)
             self.assertEqual(
-                update(self.issues, lambda: True, audit, self.publication, REVISION), action
+                reconcile_fixture(self.issues, report_window, audit, self.publication, REVISION),
+                action,
             )
             assert existing is not None
             self.assertEqual(existing["state"], state)
@@ -638,7 +739,7 @@ class PublisherTests(unittest.TestCase):
         warning = report_json("audit", REVISION, "warning")
         self.exchange.side_effect = [response([]), response([ISSUE]), http(403)]
         with self.assertRaisesRegex(ApiError, "operation=issue-patch"):
-            update(self.issues, lambda: True, warning, self.publication, REVISION)
+            reconcile_fixture(self.issues, report_window, warning, self.publication, REVISION)
         self.assertEqual(
             [call.kwargs["method"] for call in self.exchange.call_args_list],
             ["GET", "GET", "PATCH"],
@@ -649,9 +750,10 @@ class PublisherTests(unittest.TestCase):
     def test_confirmed_absence_still_requires_fresh_currency_before_post(self) -> None:
         warning = report_json("audit", REVISION, "warning")
         self.exchange.side_effect = [response([]), response([])]
-        current = Mock(side_effect=[True, False])
+        current = Mock(side_effect=[report_window(), None])
         self.assertEqual(
-            update(self.issues, current, warning, self.publication, REVISION), "superseded"
+            reconcile_fixture(self.issues, current, warning, self.publication, REVISION),
+            "superseded",
         )
         self.assertEqual(current.call_count, 2)
         self.assertEqual(
@@ -692,7 +794,7 @@ class PublisherTests(unittest.TestCase):
 
     def test_equivalent_findings_are_idempotent_across_order_and_duplicates(self) -> None:
         report = report_fixture("audit", REVISION)
-        report.add("bgp", "warning", "first-warning")
+        report.add("input", "warning", "first-warning")
         report.add("authority", "warning", "second-warning")
         report.add("authority", "info", "geofeed-signature-not-verified")
 
@@ -711,9 +813,11 @@ class PublisherTests(unittest.TestCase):
             return response(dict(ISSUE, **payload))
 
         self.exchange.side_effect = exchange
-        current = Mock(return_value=True)
+        current = Mock(return_value=report_window())
         raw = json.dumps(report.document())
-        self.assertEqual(update(self.issues, current, raw, self.publication, REVISION), "updated")
+        self.assertEqual(
+            reconcile_fixture(self.issues, current, raw, self.publication, REVISION), "updated"
+        )
         intended = self.exchange.call_args.kwargs["payload"]
         observed = response([dict(ISSUE, **intended)])
         for rows in permutations(report.findings):
@@ -723,7 +827,7 @@ class PublisherTests(unittest.TestCase):
                     self.exchange.reset_mock()
                     self.exchange.side_effect = [observed]
                     self.assertEqual(
-                        update(self.issues, current, audit, self.publication, REVISION),
+                        reconcile_fixture(self.issues, current, audit, self.publication, REVISION),
                         "unchanged",
                     )
                     self.exchange.assert_called_once()
@@ -749,7 +853,7 @@ class PublisherTests(unittest.TestCase):
                 self.exchange.reset_mock()
                 self.exchange.side_effect = [*snapshot, response([ISSUE]), *final]
                 with self.assertRaisesRegex(ApiError, code):
-                    update(
+                    reconcile_fixture(
                         self.issues,
                         lambda: publisher_current(self.api, REPOSITORY, REVISION, 10, 2),
                         self.audit,

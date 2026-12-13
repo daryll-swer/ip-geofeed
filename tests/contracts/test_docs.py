@@ -1,5 +1,6 @@
 """Check maintained documentation for local links and current CLI contracts."""
 
+import json
 import re
 import unittest
 from pathlib import Path
@@ -65,7 +66,7 @@ class DocumentationTests(unittest.TestCase):
         for name in sorted(ROOT_DOCS):
             with self.subTest(document=name):
                 self.assertTrue((ROOT / name).is_file())
-        for number in range(1, 12):
+        for number in range(1, 13):
             with self.subTest(adr=number):
                 self.assertEqual(len(read_adrs(number)), 1, "expected exactly one numbered ADR")
 
@@ -162,6 +163,22 @@ class DocumentationTests(unittest.TestCase):
         self.assertEqual((MAX_REPORT_CHARS, MAX_FINDINGS), (32768, 100))
         self.assertIn(f"{MAX_REPORT_CHARS:,} characters", decision)
         self.assertRegex(decision, rf"\b(?:{MAX_FINDINGS} findings|findings to {MAX_FINDINGS})\b")
+
+    def test_current_evidence_matrix_and_migration_example(self) -> None:
+        from ip_geofeed.domain.observations import OBSERVATION_FIELDS, ObservationEvidence
+        from ip_geofeed.domain.reports import REPORT_VERSION
+
+        contract = text(ROOT / "docs" / "evidence-contract.md")
+        self.assertEqual(REPORT_VERSION, 3)
+        self.assertIn(f"**version {REPORT_VERSION}**", text(ROOT / "README.md"))
+        for field in OBSERVATION_FIELDS:
+            self.assertIn(f"`{field}`", contract)
+        old, new = re.findall(r"```json\n([^\n]+)\n```", self._decision(12))
+        with self.assertRaises(ValueError):
+            ObservationEvidence.from_document(json.loads(old))
+        self.assertEqual(
+            ObservationEvidence.from_document(json.loads(new)).document(), json.loads(new)
+        )
 
     def test_heading_anchors_ignore_examples_and_disambiguate_repeated_titles(self) -> None:
         markdown = "# Local Validation\n## Main branch\n```md\n# Hidden\n```\n## Main branch\n"
