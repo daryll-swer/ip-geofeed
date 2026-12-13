@@ -10,6 +10,7 @@ from ip_geofeed.authority.registration import (
 from ip_geofeed.authority.routing import (
     Observation,
     Rpki,
+    RpkiState,
     fetch_irr_routes,
     fetch_observations,
     fetch_rpki,
@@ -78,6 +79,6 @@ class Evidence:
             self.rpki_cache[route] = fetch_rpki(route, self.asn, self.transport, deadline)
         return self.rpki_cache[route]
 
-    def rpki(self, route: Network, deadline: Deadline) -> str:
+    def rpki(self, route: Network, deadline: Deadline) -> RpkiState:
         """Return just the checked route's RPKI state."""
         return self.rpki_evidence(route, deadline).state

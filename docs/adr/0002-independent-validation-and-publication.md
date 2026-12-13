@@ -56,6 +56,30 @@ Validate actual observed AS149794 routes at their actual lengths. A well-formed 
 
 Results distinguish pass, warning, failure, incomplete and superseded, identifying checks not performed. Non-blocking does not mean suppressing failures. Warnings such as undiscoverable owned prefixes and LF-only independent publications remain visible. Deliberately accepted constraints such as unsigned operation are informational, not perpetual actionable warnings.
 
+#### Clarification: corroborating route evidence
+
+For each observed route, compare the [RIPEstat validation status](https://stat.ripe.net/docs/data-api/api-endpoints/rpki-validation.html) with the returned validated ROA payloads (VRPs). A payload must cover the whole route in the same address family. Parse the entire list before deciding: a valid match cannot excuse a malformed sibling. AS0 is allowed in a payload but never matches the queried non-zero origin. JSON booleans and floats are not integers, even when Python compares them equal.
+
+[RFC 6811 section 2](https://www.rfc-editor.org/rfc/rfc6811.html#section-2) defines three states. The audit policy and diagnostic split below are local decisions, not additional RFC states.
+
+| Covering evidence | Consistent API status | Live-route audit |
+| --- | --- | --- |
+| No payloads | `unknown` | NotFound: fail with `rpki-not-found` |
+| At least one payload matches both ASN and permitted length | `valid` | Pass, regardless of other well-formed payloads |
+| All payloads have a different origin | `invalid_asn` | Fail with `rpki-invalid-asn` |
+| All payloads have the right origin but prohibit this length | `invalid_length` | Fail with `rpki-invalid-length` |
+| Both kinds of mismatch and no match | Either invalid label | Fail with both findings, once each |
+
+For example, consider AS64496 announcing `192.0.2.0/25`. A covering `192.0.2.0/24` for AS64496 with maxLength 24 explains a length failure. A second payload for AS64497 with maxLength 25 explains an origin failure. The second payload cannot supply the permitted length for the first. Adding a covering AS64496 payload with maxLength 25 makes the route valid.
+
+Missing, contradictory or malformed evidence is incomplete, never NotFound. Do not use it to justify an IRR fallback or an issue closure. The report limits in [ADR 0008](0008-live-reports.md) apply even when multiple reasons are present.
+
+A leased geographic row can be longer than the permitted route. Use its lookup to identify candidate supporting blocks, then verify each eligible block at its own length. An invalid supporting block prevents an IRR-only fallback, even if a different IRR route returns NotFound. A separately validated route covering the row within the lease can still establish authorisation. None of these checks removes a finding against an actual observed route.
+
+Before accepting IRR alone, check for conflicting evidence within the row's lease checks. A payload for a /24 contradicts NotFound for that /24 or a contained /25, irrespective of origin or maxLength. A payload for the /25 alone does not contradict NotFound for the /24. Treat a disappearing supporting payload as incomplete, not permission to rely on IRR. Separate requests may observe different snapshots; this is not a claim that the registry is at fault.
+
+This checks internal consistency, not completeness: the status and payloads come from the same service. It is not independent cryptographic validation, a second validator or a check of the geofeed signature.
+
 ### Network and Workflow Boundaries
 
 Treat all registry attributes, URLs, bodies and report text as untrusted. Require HTTPS and certificate/hostname verification on every feed hop, dynamically permit public hosts, and default to port 443 with reviewed exceptions. Reject credentials in URLs and non-public IPv4/IPv6 destinations. Pin connections to validated addresses and repeat checks for redirects; do not re-resolve an unchecked hostname after validation.

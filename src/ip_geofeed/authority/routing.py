@@ -4,10 +4,10 @@ import ipaddress
 import re
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import Literal
 from urllib.parse import urlencode
 
-from ip_geofeed.authority.asn import as_number
+from ip_geofeed.authority.asn import as_number, roa_origin
 from ip_geofeed.authority.rpsl import apnic_source, rpsl_objects, scalar
 from ip_geofeed.domain.common import timestamp
 from ip_geofeed.domain.networks import Network, Span, net_key, network
@@ -17,6 +17,19 @@ from ip_geofeed.networking.transport import Transport, decode_json
 _RIPESTAT = "https://stat.ripe.net/data"
 _API_LIMIT = 8 * 1024 * 1024
 _BGP_MAX_AGE = 12 * 3600
+
+type RpkiState = Literal[
+    "valid", "not-found", "invalid-asn", "invalid-length", "invalid-asn-and-length"
+]
+
+# RIPEstat has one invalid label per response, even if its VRPs prove both causes.
+_RIPE_STATUS: dict[RpkiState, tuple[str, ...]] = {
+    "valid": ("valid",),
+    "not-found": ("unknown",),
+    "invalid-asn": ("invalid_asn",),
+    "invalid-length": ("invalid_length",),
+    "invalid-asn-and-length": ("invalid_asn", "invalid_length"),
+}
 
 
 @dataclass(frozen=True)
@@ -42,7 +55,7 @@ class Vrp:
 class Rpki:
     """A route's corroborated RPKI state and covering payloads."""
 
-    state: str
+    state: RpkiState
     vrps: tuple[Vrp, ...]
 
 
@@ -70,7 +83,7 @@ def fetch_irr_routes(
 
 def _ripe(
     endpoint: str, asn: int, transport: Transport, deadline: Deadline, **query: str
-) -> dict[str, Any]:
+) -> dict[str, object]:
     params = urlencode({"resource": f"AS{asn}", **query})
     response = transport.get(
         f"{_RIPESTAT}/{endpoint}/data.json?{params}", deadline, limit=_API_LIMIT, fixed=True
@@ -78,9 +91,11 @@ def _ripe(
     value = decode_json(response)
     try:
         data = value["data"]
+        status_code: object = value["status_code"]
         if (
             value["status"] != "ok"
-            or value["status_code"] != 200
+            or type(status_code) is not int
+            or status_code != 200
             or value["data_call_name"] != endpoint
             or not isinstance(data, dict)
             or as_number(data["resource"]) != asn
@@ -113,9 +128,21 @@ def _collector(source: object) -> int:
     return int(collector)
 
 
-def _snapshot(data: dict[str, Any]) -> tuple[datetime, list[Any]]:
-    times = [timestamp(data[key]) for key in ("timestamp", "query_time") if key in data]
-    if len(set(times)) != 1:
+def _prefix(value: object) -> Network:
+    if not isinstance(value, str):
+        raise ValueError
+    return network(value)
+
+
+def _snapshot(data: dict[str, object]) -> tuple[datetime, list[object]]:
+    times: set[datetime] = set()
+    for key in ("timestamp", "query_time"):
+        if key in data:
+            value = data[key]
+            if not isinstance(value, str):
+                raise ValueError
+            times.add(timestamp(value))
+    if len(times) != 1:
         raise ValueError
     routes = data["bgp_state"]
     if (
@@ -125,7 +152,7 @@ def _snapshot(data: dict[str, Any]) -> tuple[datetime, list[Any]]:
         or len(routes) > 30_000
     ):
         raise ValueError
-    return times[0], routes
+    return times.pop(), routes
 
 
 def fetch_observations(asn: int, transport: Transport, deadline: Deadline) -> Observation:
@@ -138,7 +165,9 @@ def fetch_observations(asn: int, transport: Transport, deadline: Deadline) -> Ob
         paths = 0
         for row in routes:
             deadline.remaining()
-            route = network(row["target_prefix"])
+            if not isinstance(row, dict):
+                raise ValueError
+            route = _prefix(row["target_prefix"])
             collectors.add(_collector(row["source_id"]))
             if _path_origin(row["path"]) == asn:
                 prefixes.add(route)
@@ -153,12 +182,12 @@ def fetch_observations(asn: int, transport: Transport, deadline: Deadline) -> Ob
     )
 
 
-def _vrp(roa: dict[str, Any], route: Network) -> Vrp:
-    block = network(roa["prefix"])
-    origin = roa["origin"]
-    # AS0 is a valid ROA origin used to deny routing, not a BGP origin.
-    origin = 0 if origin in (0, "0", "AS0") else as_number(origin)
-    maximum = roa["max_length"]
+def _vrp(roa: object, route: Network) -> Vrp:
+    if not isinstance(roa, dict):
+        raise ValueError
+    block = _prefix(roa["prefix"])
+    origin = roa_origin(roa["origin"])
+    maximum: object = roa["max_length"]
     if (
         not Span.of(block).covers(Span.of(route))
         or type(maximum) is not int
@@ -168,15 +197,31 @@ def _vrp(roa: dict[str, Any], route: Network) -> Vrp:
     return Vrp(block, origin, maximum)
 
 
+def _route_state(route: Network, asn: int, vrps: list[Vrp]) -> RpkiState:
+    if not vrps:
+        return "not-found"
+    wrong_origin = too_long = False
+    for vrp in vrps:
+        if vrp.origin != asn:
+            wrong_origin = True
+        elif route.prefixlen <= vrp.max_length:
+            return "valid"
+        else:
+            too_long = True
+    if wrong_origin:
+        return "invalid-asn-and-length" if too_long else "invalid-asn"
+    return "invalid-length"
+
+
 def fetch_rpki(route: Network, asn: int, transport: Transport, deadline: Deadline) -> Rpki:
     """Require RPKI status to agree with covering VRPs and actual route length."""
     data = _ripe("rpki-validation", asn, transport, deadline, prefix=str(route))
     try:
-        state = data["status"]
+        status = data["status"]
         roas = data["validating_roas"]
         if (
-            network(data["prefix"]) != route
-            or state not in {"valid", "invalid_asn", "invalid_length", "unknown"}
+            _prefix(data["prefix"]) != route
+            or not isinstance(status, str)
             or not isinstance(roas, list)
             or len(roas) > 1024
         ):
@@ -185,9 +230,10 @@ def fetch_rpki(route: Network, asn: int, transport: Transport, deadline: Deadlin
         for roa in roas:
             deadline.remaining()
             vrps.append(_vrp(roa, route))
-        valid = any(vrp.origin == asn and route.prefixlen <= vrp.max_length for vrp in vrps)
-        if (state == "valid") != valid or (state == "unknown") != (not roas):
+        # Validate every payload before deciding: a matching VRP cannot excuse a malformed peer.
+        state = _route_state(route, asn, vrps)
+        if status not in _RIPE_STATUS[state]:
             raise ValueError
     except KeyError, TypeError, ValueError:
         raise FetchError("malformed-rpki-evidence") from None
-    return Rpki("not-found" if state == "unknown" else state.replace("_", "-"), tuple(vrps))
+    return Rpki(state, tuple(vrps))
