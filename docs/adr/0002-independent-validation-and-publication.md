@@ -22,6 +22,10 @@ After a trusted main revision is accepted, publication verification compares eac
 
 Publication may take up to two hours to converge. Poll with bounded backoff and cache-aware requests; cache registry discovery during polling and refresh it before final mismatch findings. Never add cache-busting URL parameters or silently substitute a remembered URL. A run superseded by a newer main revision stops without overwriting newer findings or closing their issue. No automatic rollback, data editing or protection bypass is authorised by an audit failure.
 
+[ADR 0016](0016-publication-integrity.md) requires both accepted inputs,
+full response bodies without conditional requests, and a cutoff for early
+downloads. Freshness headers affect polling delays, not byte equality.
+
 Each polling iteration uses a single monotonic clock sample to decide whether and how long to sleep. Sampling again to calculate the duration could cross the wake time and request a negative sleep. Keep the intermediate revision checks and the final discovery reserve.
 
 ### Registry Authority and Delegation

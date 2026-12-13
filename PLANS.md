@@ -2,7 +2,37 @@
 
 Read [AGENTS.md](AGENTS.md), [architecture](ARCHITECTURE.md) and the applicable ADR before editing. Recheck the actual checkout, protection and current workflow results; recorded observations are not live health.
 
-## Authority scope and recovery
+## Publication integrity
+
+Release branch: `codex/publication-integrity`, based on `e975cdf`, 403 test IDs.
+Baseline reproductions: weak revalidation gave a false two-URL pass;
+slow polling consumed the rediscovery reserve; local publication accepted
+different policy bytes; the adapter loaded ISO data with a synthetic
+credential in scope; HTTP 520 failed to trigger ambiguous write read-back.
+
+1. [ADR 0016](docs/adr/0016-publication-integrity.md) implemented.
+   The two-URL counterexample now detects divergent bytes. Slow mock
+   downloads yielded to rediscovery at 6,600 of 7,200 seconds.
+   All nine CSV/policy input combinations preserved mismatch versus
+   missing evidence. The site-free parent isolated both test children.
+2. Independent offline checks covered 800 timed polling scenarios,
+   2,423 truncated framed responses and 216 write outcomes, including
+   all 5xx statuses for POST and PATCH. No live mutations were tested.
+3. Local gates passed: all 403 prior IDs retained, 411 tests, 89.5%
+   statement and 62.6% informational branch-arm coverage. Validation,
+   comparison, Ruff, strict mypy (84 files), actionlint and limited
+   pattern scan passed. Advisory expression counts: 24/9/920 in source,
+   tooling and tests. Independent architecture, correctness, security
+   and documentation reviews completed. Existing protections for 408
+   and 425 writes remain covered, independently of read retries.
+4. At commit time hosted verification is pending. Check the
+   [release PR](https://github.com/daryll-swer/ip-geofeed/pulls?q=is%3Apr+head%3Acodex%2Fpublication-integrity)
+   for subsequent results. Confirm the tested tree and both workflows,
+   published bytes and issue state on main. Use the post-merge review
+   there to identify any outstanding work. No data changes, live issue
+   experiments or protection bypass.
+
+## Authority scope and recovery (merged)
 
 Release branch: `codex/authority-scope-recovery`. Base: PR #19, `ad80352`,
 388 test IDs, 89.1% statements and 62.1% branch arms (informational).
@@ -28,12 +58,9 @@ Neither is evidence of a production incident.
    review identified loss of warnings on scope errors; the corrected
    adapter logs safe diagnostics without exporting a contradictory pass.
    A fresh document review distinguished routing rows from authority work.
-5. At commit time, hosted checks, deployment, verification and a fresh
-   whole-checkout audit remain pending. Check the [release PR](https://github.com/daryll-swer/ip-geofeed/pulls?q=is%3Apr+head%3Acodex%2Fauthority-scope-recovery)
-   for subsequent results. Before merge confirm the tested tree, required
-   validation, passing PR audit and skipped writer. After merge verify
-   both main runs, both published byte streams and issue reconciliation.
-   If all are verified, use the post-merge review there for the next action.
+5. [PR #20 verification and review](https://github.com/daryll-swer/ip-geofeed/pull/20#issuecomment-7672905353)
+   confirmed production, both endpoints, the two current v3 reports and
+   unchanged issue state. The findings inform the current task.
 
 Do not infer authority identities from counts. Preserve the geofeed,
 policy and workflow permissions. Stop on unsafe results; no direct
@@ -55,7 +82,7 @@ Baseline: `f1e6417`, 334 test IDs. Four protected PRs, in sequence:
 ### Recovery
 
 The fourth PR merged at `ad80352`. For the next release use the
-[current task](#authority-scope-and-recovery) and [offline gates](AGENTS.md#validation-entry-points).
+[current task](#publication-integrity) and [offline gates](AGENTS.md#validation-entry-points).
 Check the exact tested tree, required `validate`, read-only audit and
 skipped PR writer. Check both main workflows, current v3 report bindings,
 public bytes and issue reconciliation before declaring success.

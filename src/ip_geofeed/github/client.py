@@ -128,11 +128,14 @@ class _Exchange:
         )
 
     def write_error(self) -> ApiError:
-        # Partial or transient responses can follow a committed mutation. A
-        # confirmed rejection (including 429) is not an ambiguous write.
+        # A server error can follow a committed mutation, even when it would
+        # not justify a read retry. Preserve other previously ambiguous replies.
         status = self.receipt.status
         ambiguous = (
-            status is None or status in TRANSIENT - {429} or status == 409 or (100 <= status < 300)
+            status is None
+            or status in {408, 409, 425}
+            or 100 <= status < 300
+            or 500 <= status < 600
         )
         return self.receipt.error(self.reason, ambiguous=ambiguous)
 

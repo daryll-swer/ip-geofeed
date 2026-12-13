@@ -353,6 +353,7 @@ class PublisherTests(unittest.TestCase):
             OSError("must not become a public diagnostic"),
             http(102),
             http(503),
+            http(520),
             http(201, body={"number": 1}),
         ):
             for matches in (True, False):
@@ -371,6 +372,38 @@ class PublisherTests(unittest.TestCase):
                         [call.kwargs["method"] for call in self.exchange.call_args_list],
                         ["POST", "GET"],
                     )
+
+    def test_write_classifies_every_server_error_without_broadening_read_retries(self) -> None:
+        payload = {"title": TITLE, "body": MARKER + "\nfixture"}
+        for status in (*range(500, 600), 408, 409, 425, 400, 401, 403, 404, 422, 429):
+            with self.subTest(status=status):
+                self.exchange.reset_mock()
+                self.log.reset_mock()
+                self.exchange.side_effect = [http(status), response([dict(ISSUE, **payload)])]
+                if status >= 500 or status in {408, 409, 425}:
+                    self.issues.write(None, payload)
+                    self.log.assert_called_once_with(
+                        f"github-http-status operation=issue-create status={status} attempt=1 throttle=none"
+                    )
+                    expected = ["POST", "GET"]
+                else:
+                    with self.assertRaises(ApiError) as rejected:
+                        self.issues.write(None, payload)
+                    self.assertFalse(rejected.exception.ambiguous)
+                    expected = ["POST"]
+                self.assertEqual(
+                    [c.kwargs["method"] for c in self.exchange.call_args_list], expected
+                )
+
+        for status in (501, 520, 599):
+            with self.subTest(read_status=status):
+                self.exchange.reset_mock()
+                self.exchange.side_effect = [http(status)]
+                api = GitHubAPI(self.wire, "synthetic-credential", Timer(120).deadline, self.log)
+                with self.assertRaises(ApiError) as failure:
+                    api.get(Operation.ISSUES, PATH)
+                self.assertEqual(failure.exception.receipt.status, status)
+                self.exchange.assert_called_once()
 
     def test_ambiguous_patch_reads_exact_number_and_validates_intended_state(self) -> None:
         for number in (ISSUE["number"], 98):

@@ -634,6 +634,7 @@ class AuthorityCommandTests(unittest.TestCase):
     command = "ip_geofeed.operations.publication"
     revision = "a" * 40
     raw = b"8.8.8.0/24,US,,,\r\n"
+    policy_raw = b'{"version":1,"delegations":[],"https_ports":[]}'
 
     def test_positive_bgp_without_rpki_exits_incomplete_despite_unrelated_warning(self) -> None:
         def interrupted_audit(
@@ -697,16 +698,16 @@ class AuthorityCommandTests(unittest.TestCase):
             stale_currency(report)
 
         with (
-            patch(f"{self.command}.load_policy", return_value=NO_POLICY),
+            patch(f"{self.command}.read_policy", return_value=self.policy_raw),
             patch(f"{self.command}.read_bounded", return_value=self.raw),
-            patch(f"{self.command}.accepted_blob", return_value=self.raw) as accepted,
+            patch(f"{self.command}.require_accepted_inputs") as accepted,
             patch(f"{self.command}.Transport") as client,
             patch(f"{self.command}.current_main", return_value=False) as currency,
             patch(f"{self.command}.verify_publication", side_effect=verify),
             patch("builtins.print") as output,
         ):
             self.assertEqual(main("publication", ["--revision", self.revision]), 3)
-        accepted.assert_called_once_with(self.revision)
+        accepted.assert_called_once_with(self.revision, self.raw, self.policy_raw)
         self.assertEqual(
             currency.call_args.args[:3],
             (client.return_value, "daryll-swer/ip-geofeed", self.revision),
@@ -719,9 +720,9 @@ class AuthorityCommandTests(unittest.TestCase):
             with (
                 self.subTest(env=env),
                 patch.dict(os.environ, env, clear=True),
-                patch(f"{self.command}.load_policy", return_value=NO_POLICY),
+                patch(f"{self.command}.read_policy", return_value=self.policy_raw),
                 patch(f"{self.command}.read_bounded", return_value=self.raw),
-                patch(f"{self.command}.accepted_blob", return_value=self.raw),
+                patch(f"{self.command}.require_accepted_inputs"),
                 patch(f"{self.command}.Transport"),
                 patch(f"{self.command}.current_main") as anonymous,
                 patch(f"{self.command}._discover_publication") as discovery,
@@ -816,10 +817,10 @@ class AuthorityCommandTests(unittest.TestCase):
 
     def test_unavailable_accepted_blob_is_incomplete_before_transport(self) -> None:
         with (
-            patch(f"{self.command}.load_policy", return_value=NO_POLICY),
+            patch(f"{self.command}.read_policy", return_value=self.policy_raw),
             patch(f"{self.command}.read_bounded", return_value=self.raw),
             patch(
-                f"{self.command}.accepted_blob",
+                f"{self.command}.require_accepted_inputs",
                 side_effect=InputError("accepted-feed-unavailable", severity="incomplete"),
             ),
             patch(f"{self.command}.Transport") as client,
@@ -834,9 +835,12 @@ class AuthorityCommandTests(unittest.TestCase):
 
     def test_publication_byte_mismatch_fails_locally_before_transport(self) -> None:
         with (
-            patch(f"{self.command}.load_policy", return_value=NO_POLICY),
+            patch(f"{self.command}.read_policy", return_value=self.policy_raw),
             patch(f"{self.command}.read_bounded", return_value=self.raw),
-            patch(f"{self.command}.accepted_blob", return_value=b"different bytes"),
+            patch(
+                f"{self.command}.require_accepted_inputs",
+                side_effect=InputError("candidate-not-accepted-revision"),
+            ),
             patch(f"{self.command}.Transport") as client,
             patch("builtins.print") as output,
         ):

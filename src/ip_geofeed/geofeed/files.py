@@ -71,8 +71,13 @@ def _port_entry(item: object) -> tuple[str, int]:
 
 def load_policy(path: Path) -> Policy:
     """Load reviewed delegations and HTTPS port exceptions as a unit."""
+    return parse_policy(read_policy(path))
+
+
+def read_policy(path: Path) -> bytes:
+    """Read bounded policy bytes so validation and comparison can share the same input."""
     try:
-        return parse_policy(read_bounded(path, POLICY_LIMIT))
+        return read_bounded(path, POLICY_LIMIT)
     except OSError:
         raise InputError("policy-unavailable", severity="incomplete") from None
 
@@ -159,14 +164,39 @@ def read_revision(revision: str) -> bytes:
     return _revision_blob(revision, FEED_NAME, BODY_LIMIT, allow_empty=False)
 
 
-def accepted_blob(revision: str) -> bytes:
-    """Read the publication from an exact commit, reporting unavailable evidence."""
+def require_accepted_inputs(revision: str, feed: bytes, policy: bytes) -> None:
+    """Require both inputs at one exact commit; a proven mismatch outranks missing evidence."""
     try:
-        # A confirmed empty blob is still evidence for exact byte comparison.
         _require_commit(revision)
-        return _revision_blob(revision, FEED_NAME, BODY_LIMIT)
     except InputError:
         raise InputError("accepted-feed-unavailable", severity="incomplete") from None
+
+    unavailable = None
+    for name, limit, working, missing, different in (
+        (
+            FEED_NAME,
+            BODY_LIMIT,
+            feed,
+            "accepted-feed-unavailable",
+            "candidate-not-accepted-revision",
+        ),
+        (
+            POLICY_NAME,
+            POLICY_LIMIT,
+            policy,
+            "accepted-policy-unavailable",
+            "policy-not-accepted-revision",
+        ),
+    ):
+        try:
+            accepted = _revision_blob(revision, name, limit)
+        except InputError:
+            unavailable = unavailable or missing
+        else:
+            if working != accepted:
+                raise InputError(different)
+    if unavailable is not None:
+        raise InputError(unavailable, severity="incomplete")
 
 
 def read_revision_inputs(revision: str) -> tuple[bytes, bytes]:

@@ -67,7 +67,7 @@ class DocumentationTests(unittest.TestCase):
         for name in sorted(ROOT_DOCS):
             with self.subTest(document=name):
                 self.assertTrue((ROOT / name).is_file())
-        for number in range(1, 16):
+        for number in range(1, 17):
             with self.subTest(adr=number):
                 self.assertEqual(len(read_adrs(number)), 1, "expected exactly one numbered ADR")
 
@@ -157,15 +157,15 @@ class DocumentationTests(unittest.TestCase):
                 self.assertIs(policy.get(option), True)
 
     def test_documented_network_and_publisher_budgets_match_code(self) -> None:
+        from ip_geofeed.domain.reports import PUBLICATION_WINDOW
         from ip_geofeed.github.currency import REF_SECONDS
-        from ip_geofeed.publication.verification import WINDOW
 
         transport, publisher = (self._decision(number) for number in (2, 3))
         transport = " ".join(transport.split())
         publisher = " ".join(publisher.split())
         self.assertEqual(BODY_LIMIT, 20 * 1024 * 1024)
         self.assertEqual((ATTEMPT_SECONDS, ATTEMPTS, REDIRECTS), (120, 3, 5))
-        self.assertEqual(WINDOW, 2 * 60 * 60)
+        self.assertEqual(PUBLICATION_WINDOW, 2 * 60 * 60)
         self.assertEqual((PUBLISHER_SECONDS, READ_ATTEMPTS), (120, 3))
         for phrase in ("20 MiB", "120 seconds per attempt", "five redirect", "two hours"):
             self.assertIn(phrase, transport)

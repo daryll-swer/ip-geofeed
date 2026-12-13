@@ -227,6 +227,65 @@ class ProducerTests(unittest.TestCase):
 
 
 class CompletenessTests(unittest.TestCase):
+    def test_accepted_input_diagnostics_are_reserved_for_publication_input(self) -> None:
+        def input_only(mode: ReportMode, severity: str) -> dict[str, object]:
+            doc: dict[str, object] = json.loads(wire(mode))
+            stages: dict[ReportStage, object] = {
+                stage: {
+                    "state": "skipped",
+                    "reason": "invalid-input" if severity == "failure" else "unreadable-input",
+                    "work": work(None, 0, 0),
+                }
+                for stage in REQUIRED[mode]
+            }
+            stages["input"] = (
+                complete(1)
+                if severity == "failure"
+                else {
+                    "state": "incomplete",
+                    "reason": "work-incomplete",
+                    "work": work(1, 1, 0),
+                }
+            )
+            return doc | {
+                "stages": stages,
+                "observations": {},
+                "discovery": None,
+                "outcome": severity,
+            }
+
+        for code, severity in (
+            ("accepted-feed-unavailable", "incomplete"),
+            ("accepted-policy-unavailable", "incomplete"),
+            ("candidate-not-accepted-revision", "failure"),
+            ("policy-not-accepted-revision", "failure"),
+        ):
+            finding = {"stage": "input", "severity": severity, "code": code}
+            for mode in ("audit", "publication"):
+                doc = input_only(mode, severity) | {"findings": [finding]}
+                with self.subTest(code=code, mode=mode):
+                    if mode == "publication":
+                        self.assertEqual(validate_report(json.dumps(doc), mode, REVISION), severity)
+                    else:
+                        self.rejected(mode, json.dumps(doc))
+            other = "failure" if severity == "incomplete" else "incomplete"
+            wrong_stage = json.loads(wire("publication"))
+            wrong_stage.update(outcome=severity, findings=[finding | {"stage": "publication"}])
+            if severity == "incomplete":
+                wrong_stage["stages"]["publication"] = {
+                    "state": "incomplete",
+                    "reason": "work-incomplete",
+                    "work": work(2, 2, 1),
+                }
+            for invalid in (
+                input_only("publication", other) | {"findings": [finding | {"severity": other}]},
+                input_only("publication", severity)
+                | {"findings": [finding | {"prefix": "8.8.8.0/24"}]},
+                wrong_stage,
+            ):
+                with self.subTest(code=code, document=invalid):
+                    self.rejected("publication", json.dumps(invalid))
+
     def test_recovery_requires_two_current_valid_passes(self) -> None:
         def inputs(mode: ReportMode) -> dict[str, str]:
             return {

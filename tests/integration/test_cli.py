@@ -11,6 +11,8 @@ from itertools import permutations
 from pathlib import Path
 
 from ip_geofeed.domain.common import BODY_LIMIT
+from ip_geofeed.github.ref_channel import FD_ENV
+from ip_geofeed.github.reporting import validate_report
 
 CLI = Path(__file__).resolve().parents[2] / "geofeed"
 CANDIDATE = b"8.8.8.0/24,US,US-CA,Current,0007\r\n"
@@ -18,6 +20,7 @@ SUCCESS = "OK: validated 1 geofeed prefixes and policy\n"
 BYTE_ONLY = "NOTE: historical comparison found byte-only differences (no location changes)\n"
 REVISION = "a" * 40
 GIT_COMMAND = ["--no-lazy-fetch", "--no-replace-objects", "cat-file"]
+POLICY = b'{"version":1,"delegations":[],"https_ports":[]}'
 
 
 class CliTests(unittest.TestCase):
@@ -51,13 +54,28 @@ class CliTests(unittest.TestCase):
         object_type: str = "commit",
         feed_type: str = "blob",
         blob_status: int = 0,
+        policy: bytes | None = None,
     ) -> dict[str, str]:
         git = self.work / "git"
         fixture = self.work / "git-object"
         fixture.write_bytes(content)
+        policy_fixture = self.work / "git-policy"
+        if policy is None:
+            policy_fixture.unlink(missing_ok=True)
+        else:
+            policy_fixture.write_bytes(policy)
         git.write_text(
             "#!/bin/sh\n"
             f'printf "%s\\n" "$@" >> {shlex.quote(str(self.log))}\n'
+            'case "$5" in *:geofeed-policy.json)\n'
+            f"    test -f {shlex.quote(str(policy_fixture))} || exit 3\n"
+            '    case "$4" in\n'
+            f'        -s) printf "%s\\n" {len(policy) if policy is not None else 0} ;;\n'
+            "        -t) printf 'blob\\n' ;;\n"
+            f"        blob) /bin/cat {shlex.quote(str(policy_fixture))} ;;\n"
+            "        *) exit 91 ;;\n"
+            "    esac; exit ;;\n"
+            "esac\n"
             'case "$4" in\n'
             '    -t) case "$5" in\n'
             f'        *:geofeed.csv) printf "%s\\n" {shlex.quote(feed_type)} ;;\n'
@@ -128,7 +146,7 @@ class CliTests(unittest.TestCase):
                 if switch is not None:
                     env[switch] = "true"
                 stderr = "" if switch is None else "CI interpreter selected\n"
-                for command in ("reconcile-issue", "check-runtime"):
+                for command in ("reconcile-issue", "check-runtime", "ci-live"):
                     with self.subTest(command=command):
                         result = self.cli(command, "--help", env=env)
                         self.assertEqual((result.returncode, result.stderr), (0, stderr))
@@ -140,6 +158,31 @@ class CliTests(unittest.TestCase):
                 )
                 self.assertEqual(set(self.work.iterdir()), before)
                 self.assertEqual(self.candidate.read_bytes(), CANDIDATE)
+
+    def test_ci_live_launches_site_free_before_importing_adapter(self) -> None:
+        python = self.work / "python3"
+        python.write_text(
+            "#!/bin/sh\n"
+            'test "${10}" = -S || exit 93\n'
+            "printf 'site-free CI interpreter selected\\n' >&2\n"
+            'exec "$TEST_PINNED_PYTHON" "$@"\n',
+            encoding="ascii",
+        )
+        python.chmod(0o700)
+        result = self.cli(
+            "ci-live",
+            "--help",
+            env={
+                "PATH": f"{self.work}{os.pathsep}{os.defpath}",
+                "TEST_PINNED_PYTHON": sys.executable,
+                "GITHUB_ACTIONS": "true",
+                "GH_REF_TOKEN": "synthetic",
+            },
+        )
+        self.assertEqual(
+            (result.returncode, result.stderr), (0, "site-free CI interpreter selected\n")
+        )
+        self.assertTrue(result.stdout.startswith("usage: geofeed ci-live"))
 
     def test_launcher_ignores_injected_pythonpath_and_preserves_relative_paths(self) -> None:
         for name in ("ip_geofeed.py", "sitecustomize.py", "pycountry.py"):
@@ -363,6 +406,63 @@ class CliTests(unittest.TestCase):
             result, 1, "publication", "candidate-not-accepted-revision", REVISION
         )
 
+    def test_publication_rejects_policy_only_byte_drift_before_currency(self) -> None:
+        policy = self.work / "candidate-policy.json"
+        policy.write_bytes(POLICY + b"\n")
+        env = self.fake_git(len(CANDIDATE), CANDIDATE, policy=POLICY)
+        # A broken inherited reference channel guarantees the baseline also stays offline.
+        result = self.cli(
+            "verify-publication",
+            f"--revision={REVISION}",
+            "--policy",
+            policy,
+            env=env | {FD_ENV: "-1"},
+        )
+        self.assert_input_report(result, 1, "publication", "policy-not-accepted-revision", REVISION)
+
+    def test_publication_distinguishes_mismatched_and_unavailable_inputs(self) -> None:
+        path = self.work / "override-policy.json"
+        path.write_bytes(POLICY)
+        for remote_feed, feed_status, remote_policy, outcome, diagnostic in (
+            (CANDIDATE, 0, None, "incomplete", "accepted-policy-unavailable"),
+            (CANDIDATE, 1, POLICY, "incomplete", "accepted-feed-unavailable"),
+            (CANDIDATE, 1, POLICY + b"\n", "failure", "policy-not-accepted-revision"),
+            (b"", 0, None, "failure", "candidate-not-accepted-revision"),
+            (CANDIDATE, 0, POLICY, "incomplete", "main-reference-ipc-unavailable"),
+        ):
+            with self.subTest(feed_status=feed_status, policy=remote_policy, diagnostic=diagnostic):
+                env = self.fake_git(
+                    len(remote_feed),
+                    remote_feed,
+                    blob_status=feed_status,
+                    policy=remote_policy,
+                )
+                result = self.cli(
+                    "verify-publication",
+                    f"--revision={REVISION}",
+                    "--policy",
+                    path,
+                    env=env | {FD_ENV: "-1"},
+                )
+                self.assertEqual(result.stderr, "")
+                self.assertEqual(result.returncode, 1 if outcome == "failure" else 2)
+                self.assertEqual(validate_report(result.stdout, "publication", REVISION), outcome)
+                document = json.loads(result.stdout)
+                self.assertEqual(
+                    [finding["code"] for finding in document["findings"]], [diagnostic]
+                )
+                self.assertEqual(
+                    document["stages"]["currency"]["state"],
+                    "incomplete" if diagnostic == "main-reference-ipc-unavailable" else "skipped",
+                )
+        path.unlink()
+        self.log.unlink(missing_ok=True)
+        result = self.cli(
+            "verify-publication", f"--revision={REVISION}", "--policy", path, env={FD_ENV: "-1"}
+        )
+        self.assert_input_report(result, 2, "publication", "policy-unavailable", REVISION)
+        self.assertFalse(self.log.exists())
+
     def test_empty_accepted_blob_is_a_mismatch_only_after_successful_read(self) -> None:
         for git_status, exit_status, code in (
             (0, 1, "candidate-not-accepted-revision"),
@@ -378,7 +478,7 @@ class CliTests(unittest.TestCase):
                 self.assert_input_report(result, exit_status, "publication", code, REVISION)
                 self.assertEqual(
                     self.log.read_text(encoding="utf-8").splitlines()[3::5],
-                    ["-t", "-s", "-t", "blob"],
+                    ["-t", "-s", "-t", "blob"] + (["-s"] if git_status else []),
                 )
 
     def test_non_blob_at_accepted_path_is_not_read_as_a_feed(self) -> None:
@@ -394,5 +494,6 @@ class CliTests(unittest.TestCase):
                     result, 2, "publication", "accepted-feed-unavailable", REVISION
                 )
                 self.assertEqual(
-                    self.log.read_text(encoding="utf-8").splitlines()[3::5], ["-t", "-s", "-t"]
+                    self.log.read_text(encoding="utf-8").splitlines()[3::5],
+                    ["-t", "-s", "-t", "-s"],
                 )

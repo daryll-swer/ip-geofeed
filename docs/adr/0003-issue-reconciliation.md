@@ -5,6 +5,8 @@ Date: 2026-12-13
 Status: Accepted. Extends [ADR 0002](0002-independent-validation-and-publication.md).
 The publisher-only token assumption and anonymous CI publication reads
 below are superseded by [ADR 0011](0011-publication-currency.md).
+[ADR 0016](0016-publication-integrity.md) requires read-back for all
+5xx mutation responses, independently of the retry policy for reads.
 
 ## Context
 

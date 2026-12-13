@@ -39,7 +39,7 @@ LEGACY_ROOTS = {
 CANONICAL = {
     "domain.networks": "Network network net_key Span public_ip",
     "domain.policy": "Policy",
-    "domain.reports": "Report STAGES SEVERITY MAX_FINDINGS CODE SHA",
+    "domain.reports": "Report STAGES SEVERITY MAX_FINDINGS CODE SHA REPORT_EXIT PUBLICATION_WINDOW",
     "domain.common": "BODY_LIMIT InputError hostname no_duplicate_keys timestamp",
     "geofeed.parser": "Feed parse_feed",
     "geofeed.files": "read_bounded load_policy POLICY_PATH",
@@ -50,7 +50,7 @@ CANONICAL = {
     "authority.discovery": "Selection Discovery discover",
     "operations.audit": "audit",
     "github.currency": "current_main repository_name current_run publisher_current",
-    "publication.verification": "verify_publication WINDOW",
+    "publication.verification": "verify_publication",
     "runtime": "require_runtime",
 }
 
@@ -341,11 +341,18 @@ class ArchitectureTests(unittest.TestCase):
 
     def test_site_free_commands_only_reach_stdlib_and_checkout_package(self) -> None:
         deps = self.dependencies
-        for entry in ("ip_geofeed.github.issues", "ip_geofeed.operations.maintenance"):
+        for entry in (
+            "ip_geofeed.github.issues",
+            "ip_geofeed.operations.maintenance",
+            "tools.live_checks",
+        ):
             with self.subTest(module=entry):
                 self.assertIn(entry, deps)
                 roots = {name.partition(".")[0] for name in reachable_imports(entry, deps)}
-                self.assertEqual(roots - sys.stdlib_module_names - {"ip_geofeed"}, set())
+                allowed = (
+                    {"ip_geofeed", "tools"} if entry == "tools.live_checks" else {"ip_geofeed"}
+                )
+                self.assertEqual(roots - sys.stdlib_module_names - allowed, set())
 
     def test_offline_validation_and_comparison_do_not_reach_live_adapters(self) -> None:
         deps = self.dependencies

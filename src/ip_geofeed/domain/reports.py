@@ -15,6 +15,15 @@ type ReportStage = Literal["input", "bgp", "rpki", "authority", "feeds", "curren
 type ReportSeverity = Literal["info", "warning", "failure", "incomplete", "superseded"]
 type ReportOutcome = Literal["pass", "warning", "failure", "incomplete", "superseded"]
 
+REPORT_EXIT: dict[ReportOutcome, int] = {
+    "pass": 0,
+    "warning": 0,
+    "failure": 1,
+    "incomplete": 2,
+    "superseded": 3,
+}
+PUBLICATION_WINDOW = 2 * 60 * 60
+
 STAGES: dict[ReportMode, tuple[ReportStage, ...]] = {
     "audit": ("input", "bgp", "rpki", "authority", "feeds"),
     "publication": ("input", "currency", "authority", "publication"),

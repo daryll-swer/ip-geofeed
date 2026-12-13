@@ -99,19 +99,6 @@ def _response_body(
     return b""
 
 
-def _conditional_headers(
-    target: Target, cached: Response | None, *, fresh: bool
-) -> tuple[dict[str, str], bool]:
-    conditional = {"Cache-Control": "no-cache"} if fresh else {}
-    has_validator = False
-    if cached and cached.url == target.url:
-        for name, header in (("etag", "If-None-Match"), ("last-modified", "If-Modified-Since")):
-            if _safe_header(cached.headers.get(name, "")):
-                conditional[header] = cached.headers[name]
-                has_validator = True
-    return conditional, has_validator
-
-
 def _redirect_url(target: Target, result: Response, hop: int, *, fixed: bool) -> str:
     location = result.headers.get("location")
     if fixed or hop == REDIRECTS or not location:
@@ -198,11 +185,11 @@ class Transport:
         deadline: Deadline,
         *,
         limit: int = BODY_LIMIT,
-        cached: Response | None = None,
         fixed: bool = False,
         fresh: bool = False,
     ) -> Response:
-        """Fetch HTTPS with bounded retries, per-hop validation and URL-bound validators."""
+        """Fetch HTTPS with bounded retries, per-hop validation and no conditional reuse."""
+        request_headers = {"Cache-Control": "no-cache"} if fresh else {}
 
         def operation(attempt: Deadline) -> Response:
             current = url
@@ -212,14 +199,9 @@ class Transport:
                 if target.url in seen:
                     raise FetchError("redirect-cycle")
                 seen.add(target.url)
-                conditional, has_validator = _conditional_headers(target, cached, fresh=fresh)
-                result = self._exchange(target, attempt, limit, conditional)
+                result = self._exchange(target, attempt, limit, request_headers)
                 if result.status == 304:
-                    if not has_validator or cached is None:
-                        raise FetchError("unexpected-not-modified")
-                    return Response(
-                        200, cached.body, {**cached.headers, **result.headers}, result.url
-                    )
+                    raise FetchError("unexpected-not-modified")
                 if result.status not in REDIRECT:
                     return result
                 current = _redirect_url(target, result, hop, fixed=fixed)
