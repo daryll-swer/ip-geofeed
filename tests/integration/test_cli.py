@@ -13,6 +13,7 @@ from pathlib import Path
 from ip_geofeed.domain.common import BODY_LIMIT
 from ip_geofeed.github.ref_channel import FD_ENV
 from ip_geofeed.github.reporting import validate_report
+from tests.support import wire
 
 CLI = Path(__file__).resolve().parents[2] / "geofeed"
 CANDIDATE = b"8.8.8.0/24,US,US-CA,Current,0007\r\n"
@@ -103,6 +104,7 @@ class CliTests(unittest.TestCase):
             ("compare", "--help"),
             ("audit", "--help"),
             ("verify-publication", "--help"),
+            ("inspect-evidence", "--help"),
         ):
             with self.subTest(args=args):
                 result = self.cli(*args)
@@ -146,7 +148,7 @@ class CliTests(unittest.TestCase):
                 if switch is not None:
                     env[switch] = "true"
                 stderr = "" if switch is None else "CI interpreter selected\n"
-                for command in ("reconcile-issue", "check-runtime", "ci-live"):
+                for command in ("reconcile-issue", "check-runtime", "ci-live", "inspect-evidence"):
                     with self.subTest(command=command):
                         result = self.cli(command, "--help", env=env)
                         self.assertEqual((result.returncode, result.stderr), (0, stderr))
@@ -158,6 +160,36 @@ class CliTests(unittest.TestCase):
                 )
                 self.assertEqual(set(self.work.iterdir()), before)
                 self.assertEqual(self.candidate.read_bytes(), CANDIDATE)
+
+    def test_inspect_evidence_decodes_public_receipts_and_rejects_raw_legacy_input(self) -> None:
+        evidence = self.work / "public report.json"
+        document = wire.document(
+            "audit", observations=wire.OBSERVED, authority=1, selected=1, managed=1
+        )
+        evidence.write_text(wire.forwarded(document) + "\n", encoding="ascii")
+        env = {
+            "PATH": os.defpath,
+            "GH_REF_TOKEN": "synthetic-ref",
+            "GH_ISSUE_TOKEN": "synthetic-issue",
+        }
+        result = self.cli("inspect-evidence", evidence.name, env=env)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        display = json.loads(result.stdout)
+        self.assertEqual((display["mode"], display["outcome"]), ("audit", "pass"))
+        receipts = display["receipts"]
+        self.assertEqual(receipts["authority"], ["complete"])
+        self.assertEqual(receipts["selections"], [[0, 0, 0, False]])
+        self.assertEqual(receipts["groups"], ["complete"])
+        self.assertNotIn("synthetic-", result.stdout)
+        for invalid in (
+            json.dumps(document | {"version": 3}),
+            json.dumps(document),  # v4 without receipts: no fixture repacking.
+            " " * 32769,
+        ):
+            evidence.write_text(invalid, encoding="ascii")
+            result = self.cli("inspect-evidence", evidence.name, env=env)
+            self.assertEqual((result.returncode, result.stdout), (2, ""))
+            self.assertEqual(result.stderr, "ERROR: missing or invalid v4 evidence\n")
 
     def test_ci_live_launches_site_free_before_importing_adapter(self) -> None:
         python = self.work / "python3"
@@ -356,7 +388,7 @@ class CliTests(unittest.TestCase):
         severity = {1: "failure", 2: "incomplete"}[status]
         self.assertEqual(
             (document["version"], document["mode"], document["revision"], document["outcome"]),
-            (3, mode, revision, severity),
+            (4, mode, revision, severity),
         )
         self.assertEqual(
             document["stages"]["input"]["state"], "complete" if status == 1 else "incomplete"

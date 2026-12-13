@@ -23,6 +23,8 @@ These are descriptive links, not validator inputs or fallback URLs. Discover app
 - Under `src/ip_geofeed/`: `domain/` owns shared types, reports and policy; `geofeed/` owns ISO validation, parsing, file and Git inputs and comparison.
 - `networking/` owns DNS, pinned connections, HTTP, WHOIS and deadlines. `authority/` owns APNIC identity, coverage, selection, lease evidence and RIPEstat results.
 - `geofeed/records.py` owns shared CSV and prefix syntax. `geofeed/scope.py` owns input obligations and event scope; see [ADR 0015](docs/adr/0015-authority-scope.md).
+- `evidence/` owns receipt types, encoding and independent validation.
+  `operations/inspection.py` decodes local reports. Keep both site-free.
 - `operations/` coordinates audits, publication reports and release checks; `publication/` checks exact bytes and convergence. `github/` owns currency, authenticated API operations, safe issue rendering and reconciliation.
 - `tools/bootstrap.py` provisions tooling; `tools/verification.py` owns offline discovery and quality gates; `tools/statement_coverage.py` owns monitoring and statement thresholds. `pyproject.toml` owns lint and typing policy.
 - `./geofeed ci-live` dispatches to `tools/live_checks.py` in the read-only live job. It isolates the [trusted revision reader](docs/adr/0011-publication-currency.md) from the audit and publication commands. Do not use it as a local operator command.
@@ -38,7 +40,7 @@ These are descriptive links, not validator inputs or fallback URLs. Discover app
 - `.github/workflows/live-audit.yml` (Live geofeed checks): audit on PRs; publication and reporting only on trusted main events.
 - `.github/workflows/python-maintenance.yml` (Python maintenance): weekly or manual interpreter check, independent of geofeed results.
 - `docs/adr/0003-issue-reconciliation.md`: reporting decisions, failure handling and race limits.
-- [Evidence contract](docs/evidence-contract.md) and [ADR 0012](docs/adr/0012-evidence-integrity.md): current v3 fields and timing. [ADR 0009](docs/adr/0009-execution-evidence.md) retains the execution decision table. [ADR 0010](docs/adr/0010-workflow-contracts.md): offline workflow contracts.
+- [Evidence contract](docs/evidence-contract.md) and [ADR 0012](docs/adr/0012-evidence-integrity.md): timing and scope. [ADR 0021](docs/adr/0021-execution-receipts.md) defines v4 recovery. [ADR 0009](docs/adr/0009-execution-evidence.md) retains the execution decision table. [ADR 0010](docs/adr/0010-workflow-contracts.md): offline workflow contracts.
 - `docs/adr/0002-independent-validation-and-publication.md`: current design, trust boundaries and accepted limitations.
 - `PLANS.md`: current implementation state, verification and next action.
 
@@ -64,11 +66,21 @@ A live audit checks discovered authority, selected feeds and observed routes. Pu
 
 Missing evidence is not a pass. Report warnings, failures, incomplete checks and supersession distinctly. A valid empty BGP response warns and records RPKI not evaluated. Owned space lacking all applicable geofeed references warns as undiscoverable; do not invent a URL.
 
-Findings do not prove execution. Check the v3 stage state, reason and distinct expected, attempted and evaluated work. A warning cannot justify missing work. Corroborate RPKI against distinct observed prefixes, feeds against selected URLs and publication against managed URLs after rediscovery. Never count retries or paths as additional completed work. Verify skips against the [decision table](docs/adr/0009-execution-evidence.md#decision-table).
+Findings do not prove execution. Check the v4 stage state, reason and distinct expected, attempted and evaluated work. A warning cannot justify missing work. Corroborate RPKI against distinct observed prefixes, feeds against selected URLs and publication against managed URLs after rediscovery. Never count retries or paths as additional completed work. Verify skips against the [decision table](docs/adr/0009-execution-evidence.md#decision-table).
 
 Geographic truth remains operator-reviewed. Code membership and successful publication do not prove physical location. Signed-geofeed authentication and complete global BGP visibility are not provided.
 
 ## Troubleshooting and Scope
+
+For a captured JSON line run `./geofeed inspect-evidence PATH`.
+Inspect the recorded outcome even if decoding succeeds. Compare prefix
+indices with the canonical union from the event commit, not file order.
+Check partition boundaries, group membership, dispositions and origin
+commitments against the [receipt format](docs/evidence-contract.md#execution-receipts).
+Only compare group numbers within one report. The inspector does not
+authenticate a run, check the Git policy or establish recovery.
+Do not publish raw input or private URL identifiers when diagnosing
+a mismatch. Update both live commands and both receivers together.
 
 For [authority recovery](docs/adr/0015-authority-scope.md), check the
 event commit's CSV and policy, not a later main or an assumed row count.
@@ -81,6 +93,12 @@ Check [policy obligations](docs/adr/0018-policy-obligations.md) before
 trusting discovery counts. With no delegations, every selected URL must be managed.
 Test aggregate and child partitions separately. Neither receiver may
 use a count-only fallback, even if both reports agree.
+
+For [revision checkpoints](docs/adr/0021-execution-receipts.md#revision-checkpoints),
+compare the final sweep with the correct discovery generation. A
+successful earlier sweep cannot supply later guards or bodies. A
+confirmed obsolete revision must still stop issue handling if the
+child fails to return a valid report.
 
 For [publication](docs/adr/0016-publication-integrity.md), check both Git
 blobs. A policy-only change can block verification even with identical
@@ -114,7 +132,7 @@ is missing evidence, not proof of a byte mismatch. Do not relax URL policy.
 4. For third-party data, inspect the supporting authorised routing block and containment. A ROA length restriction on a hypothetical geographic more-specific is not itself a failed real route.
 5. Check RIPEstat timestamps, terminal origins and each actual route against the [routing evidence table](docs/adr/0002-independent-validation-and-publication.md#clarification-corroborating-route-evidence). Never combine the ASN of one payload with the maximum length of another. Inspect both findings for a mixed case. Contradictory evidence is incomplete, not NotFound. Do not change ROAs or routing to make checks pass.
 6. For publication, inspect the currency stage first. For `operation=main-ref` in the live step check the event, ref, status, attempt and throttle class. Check token placement and read permission without printing the environment. Unavailable currency is not a byte mismatch. For a current revision, inspect cache evidence and respect the convergence deadline. Do not rewrite URLs, auto-publish a candidate or roll back.
-7. Inspect both v3 reports. Check mode, revision, work counts, skip reasons, findings and exit status together. For routing, compare snapshot time to evaluation time, then compare evaluation time to this run attempt. Check path counts against RIPEstat snapshot rows and RPKI work against distinct observed origins. Check authority against the event's feed and delegation union, not routing or CSV row counts. Both forwarded reports must match the publisher's run ID and attempt. If a partial rerun reuses old outputs, rerun the full workflow with approval. Only two current passes permit recovery. Never copy raw contact records, credentials, private addresses or unchecked remote text into public diagnostics.
+7. Inspect both v4 reports. Reject missing receipts, v3 and mixed versions for recovery. Check mode, revision, work counts, skip reasons, findings and exit status together. For routing, compare snapshot time to evaluation time, then compare evaluation time to this run attempt. Check path counts against RIPEstat snapshot rows and RPKI work against distinct observed origins. Check authority against the event's feed and delegation union, not routing or CSV row counts. Both forwarded reports must match the publisher's run ID and attempt. If a partial rerun reuses old outputs, rerun the full workflow with approval. Only two current passes permit recovery. Never copy raw contact records, credentials, private addresses or unchecked remote text into public diagnostics.
 8. If `publish-issue` fails, check the separate `live` result. Use the operation, status, attempt and throttle classification to distinguish permissions, throttling and missing evidence. Inspect open and closed bot issues for the exact first-line marker. LF and CRLF are equivalent in issue text only. Follow [ADR 0003](docs/adr/0003-issue-reconciliation.md#consequences); never replay a write blindly.
 
 Report the failing stage, safe evidence, checks not reached and next action in PLANS.md. Do not weaken security limits, enable ambient credentials/proxies, bypass protections or reinterpret an unavailable lookup as NotFound.
@@ -151,7 +169,7 @@ Publication requires both local CSV and policy bytes to match the same accepted 
 
 For structured reports, exit codes are 0 for pass/warning, 1 for failure, 2 for incomplete and 3 for superseded. Inspect stages and findings too. `audit` and `verify-publication` each produce one JSON line on stdout; diagnostics belong on stderr. Argument and runtime errors can occur before a report exists. Never reuse a previous report or redirect output over input files. Migrate or roll back producer, workflow adapter and publisher together.
 
-Unavailable accepted Git data and unreadable policy are incomplete. A proven byte mismatch or malformed policy is a failure. Neither condition changes advisory comparison behaviour. See [ADR 0008](docs/adr/0008-live-reports.md) for evidence and issue-closure rules.
+Unavailable accepted Git data and unreadable policy are incomplete. A proven byte mismatch or malformed policy is a failure finding. Missing mandatory evidence still makes the overall report incomplete (exit 2); retain the failure. Neither condition changes advisory comparison behaviour. See [ADR 0008](docs/adr/0008-live-reports.md) for evidence and issue-closure rules.
 
 ## Engineering checks
 

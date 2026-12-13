@@ -11,15 +11,17 @@ from ip_geofeed.domain.reports import (
     Report,
     ReportMode,
     ReportSeverity,
+    ReportSnapshot,
     ReportStage,
     RunBinding,
     StageReason,
 )
+from ip_geofeed.evidence.encoding import serialise_report
 from ip_geofeed.github.issues import Current, IssueAction, Issues, update
 from ip_geofeed.github.reporting import decode_report, render_issue_lines
 from ip_geofeed.networking.deadlines import Clock, Deadline
 from ip_geofeed.networking.transport import Response
-from tests.support.wire import MANAGED_OBLIGATIONS
+from tests.support.wire import MANAGED_OBLIGATIONS, encode
 
 OBSERVATION_TIME = datetime(2026, 11, 21, 16, tzinfo=UTC)
 TEST_RUN = RunBinding(10, 2)
@@ -103,7 +105,33 @@ def report_fixture(
 
 
 def report_json(mode: ReportMode, revision: str, severity: ReportSeverity | None = None) -> str:
-    return report_fixture(mode, revision, severity).serialise()
+    return serialise_fixture(report_fixture(mode, revision, severity))
+
+
+def serialise_fixture(report: Report | ReportSnapshot) -> str:
+    """Use the producer only for real proofs; otherwise encode a synthetic wire example."""
+    snapshot = report.snapshot() if isinstance(report, Report) else report
+    if snapshot.source.scope is not None or snapshot.source.observed is not None:
+        return serialise_report(snapshot)[0]
+    document = snapshot.document()
+    if (
+        snapshot.outcome != "superseded"
+        and snapshot.discovery is None
+        and dict(snapshot.stages)["authority"].work.evaluated
+    ):
+        document.update(
+            receipts=None,
+            outcome="incomplete",
+            findings=[
+                *[row.document() for row in snapshot.findings],
+                {
+                    "stage": "authority",
+                    "severity": "incomplete",
+                    "code": "receipt-evidence-unavailable",
+                },
+            ],
+        )
+    return encode(document)
 
 
 def bind_fixture(raw: str, run: RunBinding = TEST_RUN) -> str:

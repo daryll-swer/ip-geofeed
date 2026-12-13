@@ -4,6 +4,7 @@ from ip_geofeed.authority.discovery import Discovery, Selection, discover
 from ip_geofeed.authority.evidence import Evidence
 from ip_geofeed.authority.routing import RpkiState
 from ip_geofeed.domain.common import InputError
+from ip_geofeed.domain.execution import Disposition
 from ip_geofeed.domain.networks import Network, Span
 from ip_geofeed.domain.policy import Policy
 from ip_geofeed.domain.reports import Report, StageReason, StageState
@@ -32,20 +33,21 @@ def _has_in_scope_data(choice: Selection, feed: Feed, deadline: Deadline) -> boo
 
 def _audit_feed(
     choices: list[Selection], transport: Transport, deadline: Deadline, report: Report
-) -> None:
+) -> Disposition:
     try:
         response = transport.get(choices[0].url, deadline)
     except OSError:
         raise FetchError("network-io-unavailable") from None
     if response.status != 200:
         report.add("feeds", "failure", "feed-http-status", choices[0].prefix)
-        return
+        return Disposition.FAILURE
     parsed = parse_feed(
         response.body,
         own=any(not choice.delegated for choice in choices),
         check_budget=deadline.remaining,
     )
     deadline.remaining()
+    result = Disposition.WARNING if parsed.warnings else Disposition.COMPLETE
     for code in sorted({code for code, _ in parsed.warnings}):
         report.add("feeds", "warning", code, choices[0].prefix)
     for choice in choices:
@@ -53,12 +55,33 @@ def _audit_feed(
         # Ignore out-of-registration rows; never require candidate membership.
         if choice.delegated and not _has_in_scope_data(choice, parsed, deadline):
             report.add("feeds", "warning", "delegated-feed-has-no-in-scope-data", choice.prefix)
+            result = Disposition.WARNING
+    return result
+
+
+def _evaluate_feed(
+    url: str, choices: list[Selection], transport: Transport, deadline: Deadline, report: Report
+) -> None:
+    report.attempt("feeds", url)
+    try:
+        result = _audit_feed(choices, transport, deadline, report)
+    except InputError as exc:
+        report.add("feeds", exc.severity, "fetched-" + exc.code, choices[0].prefix)
+        if exc.severity == "failure":
+            report.evaluate("feeds", url, Disposition.FAILURE)
+    except FetchError as exc:
+        report.add("feeds", "incomplete", exc.code, choices[0].prefix)
+    else:
+        report.evaluate("feeds", url, result)
 
 
 def audit_feeds(
     discovery: Discovery, transport: Transport, deadline: Deadline, report: Report
 ) -> None:
     """Validate selected remote feeds independently of proposed rows."""
+    if not report.matches_selection(choice.witness() for choice in discovery.selected):
+        report.add("feeds", "incomplete", "authority-selection-mismatch")
+        return
     if not discovery.selected:
         reason = (
             StageReason.NO_SELECTED_URLS
@@ -74,19 +97,7 @@ def audit_feeds(
     for url, choices in grouped.items():
         if deadline.clock.now() >= deadline.end:
             break
-        report.attempt("feeds", url)
-        try:
-            _audit_feed(choices, transport, deadline, report)
-        except InputError as exc:
-            report.add("feeds", exc.severity, "fetched-" + exc.code, choices[0].prefix)
-            if exc.severity == "failure":
-                report.evaluate("feeds", url)
-        except FetchError as exc:
-            report.add("feeds", "incomplete", exc.code, choices[0].prefix)
-            if deadline.clock.now() >= deadline.end:
-                break
-        else:
-            report.evaluate("feeds", url)
+        _evaluate_feed(url, choices, transport, deadline, report)
     report.finish("feeds")
 
 
@@ -108,6 +119,7 @@ def _audit_observations(
         report.skip("rpki", StageReason.BGP_UNAVAILABLE)
         return None
     origins = tuple(dict.fromkeys(observed.prefixes))
+    report.record_origins(origins)
     report.observations = observed.evidence.document()
     report.evaluate("bgp", "snapshot")
     report.finish("bgp")
@@ -136,7 +148,11 @@ def _audit_rpki(
         else:
             for code in _RPKI_FAILURE_CODES[state]:
                 report.add("rpki", "failure", code, route)
-            report.evaluate("rpki", route)
+            report.evaluate(
+                "rpki",
+                route,
+                Disposition.FAILURE if _RPKI_FAILURE_CODES[state] else Disposition.COMPLETE,
+            )
     report.finish("rpki")
 
 

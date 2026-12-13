@@ -13,7 +13,7 @@ from ip_geofeed.domain.observations import ObservationEvidence
 from ip_geofeed.domain.policy import Policy
 from ip_geofeed.domain.reports import Report, ReportMode
 from ip_geofeed.geofeed.parser import Feed
-from ip_geofeed.github.ref_channel import END_ENV, FD_ENV, inherited_main_ref
+from ip_geofeed.github.ref_channel import END_ENV, FD_ENV, MainRefChecks, inherited_main_ref
 from ip_geofeed.github.reporting import validate_report
 from ip_geofeed.networking.deadlines import Deadline, FetchError
 from ip_geofeed.operations.publication import main
@@ -53,7 +53,7 @@ class AuthorityCommandTests(unittest.TestCase):
         self.assertEqual(status, 2)
         raw = output.call_args.args[0]
         document = json.loads(raw)
-        self.assertEqual(document["version"], 3)
+        self.assertEqual(document["version"], 4)
         self.assertEqual(document["stages"]["rpki"]["state"], "incomplete")
         self.assertIn(
             {"stage": "input", "severity": "warning", "code": "input-warning"}, document["findings"]
@@ -72,7 +72,7 @@ class AuthorityCommandTests(unittest.TestCase):
         self.assertEqual(audit_call.call_args.args[2].asn, 149794)
         document = json.loads(output.call_args.args[0])
         self.assertEqual(
-            (document["version"], document["mode"], document["outcome"]), (3, "audit", "incomplete")
+            (document["version"], document["mode"], document["outcome"]), (4, "audit", "incomplete")
         )
         self.assertEqual(document["stages"]["input"]["state"], "complete")
 
@@ -86,11 +86,13 @@ class AuthorityCommandTests(unittest.TestCase):
             report: Report,
             *,
             final_currency: Callable[[Deadline], bool] | None,
+            checkpoints: MainRefChecks | None,
         ) -> None:
             self.assertEqual(raw, self.raw)
             self.assertIs(transport, client.return_value)
             self.assertFalse(current(deadline))
             self.assertIsNone(final_currency)
+            self.assertIsNone(checkpoints)
             stale_currency(report)
 
         with (

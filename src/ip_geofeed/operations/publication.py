@@ -21,6 +21,7 @@ from ip_geofeed.domain.reports import (
     ReportMode,
     StageReason,
 )
+from ip_geofeed.evidence.encoding import serialise_report
 from ip_geofeed.geofeed.files import (
     POLICY_PATH,
     load_policy,
@@ -196,6 +197,7 @@ def _run_checks(
         deadline,
         report,
         final_currency=reference.final if reference is not None else None,
+        checkpoints=reference,
     )
 
 
@@ -217,6 +219,6 @@ def main(mode: ReportMode, argv: list[str]) -> int:
         candidate = _local_input(mode, args, budget, report)
         if candidate is not None:
             _run_checks(mode, args, candidate, budget, report, current)
-    snapshot = report.snapshot()
-    print(snapshot.serialise())
-    return REPORT_EXIT[snapshot.outcome]
+    raw, outcome = serialise_report(report.snapshot())
+    print(raw)
+    return REPORT_EXIT[outcome]

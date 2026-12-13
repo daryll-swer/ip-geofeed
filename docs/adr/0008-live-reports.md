@@ -9,6 +9,7 @@ not the version 1 report format or the [comparison policy](0007-independent-comp
 missing-work markers and recovery validation below. The stdout handoff,
 budgets, limits, exit codes and prohibition on stale recovery still apply.
 [ADR 0012](0012-evidence-integrity.md) replaces the observation fields below.
+[ADR 0021](0021-execution-receipts.md) requires v4 receipts within the same limits.
 
 ## Decision
 

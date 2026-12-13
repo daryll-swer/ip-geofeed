@@ -1,4 +1,4 @@
-"""Independent decisions compared with both real v3 evidence receivers."""
+"""Independent decisions compared with both real v4 evidence receivers."""
 
 import unittest
 from itertools import product
@@ -130,7 +130,7 @@ class ModelRecoveryTests(unittest.TestCase):
                 changed = report(mode)
                 object_fields(changed["stages"])["authority"] = wire.complete(2)
                 short[mode] = changed
-                # The raw v3 execution is internally consistent; the event inputs disprove it.
+                # The raw execution is internally consistent; the event inputs disprove it.
                 self.assertEqual(
                     reporting.validate_report(wire.encode(changed), mode, wire.REVISION), "pass"
                 )

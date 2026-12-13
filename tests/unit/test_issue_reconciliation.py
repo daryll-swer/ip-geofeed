@@ -48,10 +48,11 @@ from tests.support.fixtures import (
     report_json,
     report_window,
     response,
+    serialise_fixture,
     stale_currency,
 )
 from tests.support.publication import EXPECTED, URL, discover_url
-from tests.support.wire import MANAGED_OBLIGATIONS
+from tests.support.wire import MANAGED_OBLIGATIONS, encode
 
 REVISION = "a" * 40
 
@@ -320,7 +321,9 @@ class IssuesTests(unittest.TestCase):
         stale_currency(report)
         current = Mock(return_value=report_window())
         self.assertEqual(
-            reconcile_fixture(self.issues, current, self.audit, report.serialise(), REVISION),
+            reconcile_fixture(
+                self.issues, current, self.audit, serialise_fixture(report), REVISION
+            ),
             "superseded",
         )
         current.assert_not_called()
@@ -373,7 +376,7 @@ class IssuesTests(unittest.TestCase):
             with self.subTest(severity=severity):
                 base = report_fixture("audit", REVISION)
                 base.add("authority", severity, "test-authority")
-                document = json.loads(base.serialise())
+                document = json.loads(serialise_fixture(base))
                 document["stages"]["rpki"]["work"]["expected"] = None
                 document["stages"]["rpki"]["work"]["attempted"] = 0
                 document["stages"]["rpki"]["work"]["evaluated"] = 0
@@ -432,7 +435,7 @@ class IssuesTests(unittest.TestCase):
             ),
             dict(
                 audit_document,
-                stages=json.loads(base.serialise())["stages"] | {"bgp": "warning"},
+                stages=json.loads(serialise_fixture(base))["stages"] | {"bgp": "warning"},
                 outcome="warning",
             ),
             dict(audit_document, findings=[{"stage": "rpki", "severity": "failure", "code": "x"}]),
@@ -451,7 +454,8 @@ class IssuesTests(unittest.TestCase):
         publication = report_fixture("publication", REVISION)
         publication.observations = base.observations
         self.assertIn(
-            "invalid report", issue_lines(publication.serialise(), "publication", REVISION)[1][0]
+            "invalid report",
+            issue_lines(serialise_fixture(publication), "publication", REVISION)[1][0],
         )
 
     def test_reserved_finding_cannot_claim_another_stage_or_severity(self) -> None:
@@ -503,7 +507,11 @@ class IssuesTests(unittest.TestCase):
             self.issues.write.reset_mock()
             self.assertEqual(
                 reconcile_fixture(
-                    self.issues, report_window, report.serialise(), self.publication, REVISION
+                    self.issues,
+                    report_window,
+                    serialise_fixture(report),
+                    self.publication,
+                    REVISION,
                 ),
                 "updated",
             )
@@ -515,7 +523,7 @@ class IssuesTests(unittest.TestCase):
                 dict(report.document(), findings=[]),
                 dict(
                     report.document(),
-                    stages=json.loads(report.serialise())["stages"]
+                    stages=json.loads(serialise_fixture(report))["stages"]
                     | {
                         "rpki": {
                             "state": "complete",
@@ -547,7 +555,7 @@ class IssuesTests(unittest.TestCase):
             dict(document, observations={"scope": "ripe-ris-bgp-state"}),
             dict(
                 document,
-                stages=json.loads(report.serialise())["stages"]
+                stages=json.loads(serialise_fixture(report))["stages"]
                 | {
                     "input": {
                         "state": "incomplete",
@@ -589,7 +597,7 @@ class IssuesTests(unittest.TestCase):
         report = report_fixture("audit", REVISION)
         for i in range(MAX_FINDINGS + 1):
             report.add("authority", "warning", f"fixture-warning-{i}")
-        complete, lines = issue_lines(report.serialise(), "audit", REVISION)
+        complete, lines = issue_lines(serialise_fixture(report), "audit", REVISION)
         self.assertFalse(complete)
         self.assertIn("- `audit/authority`: `finding-limit` (incomplete)", lines)
         self.assertIn("- `audit/authority`: **incomplete**", lines)
@@ -600,7 +608,7 @@ class IssuesTests(unittest.TestCase):
                 with self.subTest(mode=mode, evaluated=evaluated):
                     report = report_fixture(mode, REVISION) if evaluated else Report(mode, REVISION)
                     report.observations["oversized"] = "x" * MAX_REPORT_CHARS
-                    raw = report.serialise()
+                    raw = serialise_fixture(report)
                     self.assertLessEqual(len(raw), MAX_REPORT_CHARS)
                     expected = (
                         report_fixture("audit", REVISION).observations
@@ -619,7 +627,7 @@ class IssuesTests(unittest.TestCase):
             report.add("authority", "warning", f"fixture-incomplete-{i}")
         report.observations["oversized"] = "x" * MAX_REPORT_CHARS
         self.assertEqual(len(report.findings), MAX_FINDINGS)
-        complete, lines = issue_lines(report.serialise(), "audit", REVISION)
+        complete, lines = issue_lines(serialise_fixture(report), "audit", REVISION)
         self.assertFalse(complete)
         self.assertIn("- `audit/bgp`: `report-size-limit` (incomplete)", lines)
         self.assertIn("- `audit/authority`: `finding-limit` (incomplete)", lines)
@@ -632,7 +640,7 @@ class IssuesTests(unittest.TestCase):
             outcome="incomplete",
             findings=[{"stage": "input", "severity": "incomplete", "code": "report-size-limit"}],
         )
-        complete, lines = issue_lines(json.dumps(document), "publication", REVISION)
+        complete, lines = issue_lines(encode(document), "publication", REVISION)
         self.assertFalse(complete)
         self.assertIn("- `publication/input`: `report-size-limit` (incomplete)", lines)
         document["findings"] = [{"stage": "input", "severity": "incomplete", "code": "other"}]
@@ -651,7 +659,7 @@ class IssuesTests(unittest.TestCase):
             ("{", "audit"),
             ("null", "audit"),
             ("[" * 2000 + "]" * 2000, "audit"),
-            (self.audit.replace('"version":3', '"version":3,"version":3'), "audit"),
+            (self.audit.replace('"version":4', '"version":4,"version":4'), "audit"),
             (self.audit, "wrong-mode"),
         ):
             with (
@@ -671,7 +679,7 @@ class IssuesTests(unittest.TestCase):
             with self.subTest(stage=stage, code=code):
                 report = report_fixture("publication", REVISION)
                 report.add(stage, "info", code)
-                raw = report.serialise()
+                raw = serialise_fixture(report)
                 with self.assertRaisesRegex(ValueError, "^missing or invalid report$"):
                     validate_report(raw, "publication", REVISION)
                 self.issues.write.reset_mock()
@@ -688,7 +696,7 @@ class IssuesTests(unittest.TestCase):
         report.add("authority", "info", "geofeed-signature-not-verified")
         for code in ("plaintext-whois-url-binding", "lease-supported-by-apnic-irr"):
             report.add("authority", "info", code, network("8.8.8.0/24"))
-        raw = report.serialise()
+        raw = serialise_fixture(report)
         self.assertEqual(validate_report(raw, "audit", REVISION), "pass")
         self.assertEqual(issue_lines(raw, "audit", REVISION), (True, []))
 

@@ -28,6 +28,7 @@ from tests.support.fixtures import (
     complete_discovery,
     complete_work,
     issue_lines,
+    serialise_fixture,
 )
 from tests.support.publication import DELEGATED_URL, EXPECTED, URL, discover_url
 
@@ -92,7 +93,9 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(checks, [0, initial, refresh, refresh])
         self.assertEqual([call.args[0] for call in transport.get.call_args_list], [URL, NEW_URL])
         final.assert_called_once_with(timer.deadline)
-        self.assertEqual(validate_report(report.serialise(), "publication", REVISION), "pass")
+        self.assertEqual(
+            validate_report(serialise_fixture(report), "publication", REVISION), "pass"
+        )
 
     def test_slow_regular_guard_still_leaves_the_full_final_guard_budget(self) -> None:
         cases: tuple[tuple[int, str], ...] = ((1, "failure"), (2, "incomplete"))
@@ -134,7 +137,7 @@ class PublicationTests(unittest.TestCase):
             report,
             final_currency=final,
         )
-        snapshot = decode_report(report.serialise(), "publication", REVISION)
+        snapshot = decode_report(serialise_fixture(report), "publication", REVISION)
         self.assertEqual(snapshot.outcome, outcome)
         self.assertIn("publication-byte-mismatch", {item.code for item in snapshot.findings})
         self.assertEqual(last_starts, [7095])
@@ -162,7 +165,7 @@ class PublicationTests(unittest.TestCase):
             self.report,
             final_currency=final,
         )
-        verdict = decode_report(self.report.serialise(), "publication", REVISION)
+        verdict = decode_report(serialise_fixture(self.report), "publication", REVISION)
         self.assertEqual(verdict.outcome, "failure")
         self.assertIn("publication-byte-mismatch", {finding.code for finding in verdict.findings})
         final.assert_called_once_with(timer.deadline)
@@ -193,7 +196,7 @@ class PublicationTests(unittest.TestCase):
         )
         self.assertEqual(timer.tick, cutoff)
         final.assert_called_once_with(timer.deadline)
-        checked = decode_report(self.report.serialise(), "publication", REVISION)
+        checked = decode_report(serialise_fixture(self.report), "publication", REVISION)
         self.assertEqual(checked.outcome, "incomplete")
         self.assertEqual(checked.stages["publication"].work, Work(1, 1, 0))
         self.assertEqual({finding.code for finding in checked.findings}, {"deadline-exceeded"})
@@ -238,7 +241,7 @@ class PublicationTests(unittest.TestCase):
                 self.assertEqual(checks[-2:], [90, 90])
                 self.assertEqual(transport.get.call_count, 2)
                 final.assert_called_once_with(timer.deadline)
-                outcome = validate_report(report.serialise(), "publication", REVISION)
+                outcome = validate_report(serialise_fixture(report), "publication", REVISION)
                 self.assertEqual(outcome, "failure" if still_current else "superseded")
 
     def test_sleep_past_optional_guard_cutoff_does_not_start_a_new_sweep(self) -> None:
@@ -269,7 +272,7 @@ class PublicationTests(unittest.TestCase):
         self.assertTrue(all(tick < 7110 for tick in checks))
         final.assert_called_once_with(deadline)
         self.assertEqual(
-            validate_report(self.report.serialise(), "publication", REVISION), "failure"
+            validate_report(serialise_fixture(self.report), "publication", REVISION), "failure"
         )
 
     def test_weak_revalidation_cannot_combine_old_bytes_with_a_caught_up_url(self) -> None:
@@ -297,7 +300,7 @@ class PublicationTests(unittest.TestCase):
                 EXPECTED, two_managed, lambda _: True, transport, timer.deadline, self.report
             )
         self.assertEqual(
-            validate_report(self.report.serialise(), "publication", REVISION), "failure"
+            validate_report(serialise_fixture(self.report), "publication", REVISION), "failure"
         )
         self.assertIn("publication-byte-mismatch", {row["code"] for row in self.report.findings})
         self.assertTrue(seen)
@@ -333,7 +336,9 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(
             downloads, [(URL, 160, 180), (NEW_URL, 174, 180), (DELEGATED_URL, 180, 220)]
         )
-        self.assertEqual(validate_report(self.report.serialise(), "publication", REVISION), "pass")
+        self.assertEqual(
+            validate_report(serialise_fixture(self.report), "publication", REVISION), "pass"
+        )
 
     def test_currency_guard_crossing_cutoff_never_fetches_the_obsolete_next_url(self) -> None:
         for after_cutoff in ("current", "unavailable", "superseded"):
@@ -366,7 +371,7 @@ class PublicationTests(unittest.TestCase):
         transport = Mock()
         transport.get.return_value = Response(200, EXPECTED, {}, URL)
         verify_publication(EXPECTED, discover, current, transport, timer.deadline, report)
-        checked = validate_report(report.serialise(), "publication", REVISION)
+        checked = validate_report(serialise_fixture(report), "publication", REVISION)
         self.assertEqual(checks[:4], [0, 170, 170, 182])
         if after_cutoff == "current":
             self.assertEqual(discoveries, [0, 182])
@@ -449,7 +454,7 @@ class PublicationTests(unittest.TestCase):
                     report,
                     final_currency=unavailable,
                 )
-                decoded = decode_report(report.serialise(), "publication", REVISION)
+                decoded = decode_report(serialise_fixture(report), "publication", REVISION)
                 self.assertEqual(decoded.outcome, "incomplete")
                 self.assertEqual(decoded.stages["currency"].work, Work(1, 1, 0))
                 self.assertEqual(decoded.stages["publication"].work.attempted, int(initial_ok))
@@ -477,7 +482,7 @@ class PublicationTests(unittest.TestCase):
         verify_publication(
             EXPECTED, discover, lambda _: True, self.transport, self.timer.deadline, self.report
         )
-        decoded = decode_report(self.report.serialise(), "publication", REVISION)
+        decoded = decode_report(serialise_fixture(self.report), "publication", REVISION)
         self.assertEqual(decoded.outcome, "incomplete")
         self.assertEqual(decoded.stages["publication"].work, Work(2, 2, 1))
         self.assertEqual(
@@ -538,8 +543,12 @@ class PublicationTests(unittest.TestCase):
             final_currency=final,
         )
         self.assertEqual(self.report.outcome, "pass")
-        self.assertEqual(issue_lines(self.report.serialise(), "publication", REVISION), (True, []))
-        self.assertEqual(validate_report(self.report.serialise(), "publication", REVISION), "pass")
+        self.assertEqual(
+            issue_lines(serialise_fixture(self.report), "publication", REVISION), (True, [])
+        )
+        self.assertEqual(
+            validate_report(serialise_fixture(self.report), "publication", REVISION), "pass"
+        )
         self.assertEqual(self.transport.get.call_count, 2)
         self.assertEqual(self.report.stages["publication"].work, Work(1, 1, 1))
         self.assertTrue(
@@ -656,9 +665,11 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(self.report.outcome, "superseded")
         self.assertEqual(self.report.stages["publication"].state, "superseded")
         self.assertEqual(self.report.stages["publication"].work, Work(1, 1, 0))
-        self.assertEqual(issue_lines(self.report.serialise(), "publication", REVISION), (False, []))
         self.assertEqual(
-            validate_report(self.report.serialise(), "publication", REVISION), "superseded"
+            issue_lines(serialise_fixture(self.report), "publication", REVISION), (False, [])
+        )
+        self.assertEqual(
+            validate_report(serialise_fixture(self.report), "publication", REVISION), "superseded"
         )
         self.assertEqual(self.transport.get.call_count, 1)
 
@@ -685,9 +696,9 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(self.report.stages["publication"].work, Work(1, 1, 0))
         self.assertEqual(self.report.stages["currency"].work, Work(1, 1, 0))
         self.assertEqual(
-            validate_report(self.report.serialise(), "publication", REVISION), "incomplete"
+            validate_report(serialise_fixture(self.report), "publication", REVISION), "incomplete"
         )
-        document = json.loads(self.report.serialise())
+        document = json.loads(serialise_fixture(self.report))
         document["stages"]["currency"].update(
             reason="work-unknown", work={"expected": None, "attempted": 0, "evaluated": 0}
         )
@@ -719,7 +730,7 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(self.report.stages["currency"].work, Work(1, 1, 1))
         self.assertEqual(self.report.stages["publication"].work, Work(1, 1, 0))
         self.assertEqual(
-            validate_report(self.report.serialise(), "publication", REVISION), "superseded"
+            validate_report(serialise_fixture(self.report), "publication", REVISION), "superseded"
         )
 
     def test_discovery_at_deadline_cannot_claim_no_managed_warning(self) -> None:
@@ -738,7 +749,7 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(self.report.stages["publication"].state, "incomplete")
         self.assertNotIn("no-managed-publications", {row["code"] for row in self.report.findings})
         self.assertEqual(
-            validate_report(self.report.serialise(), "publication", REVISION), "incomplete"
+            validate_report(serialise_fixture(self.report), "publication", REVISION), "incomplete"
         )
 
     def test_no_managed_warning_still_uses_distinct_final_guard(self) -> None:
@@ -762,5 +773,5 @@ class PublicationTests(unittest.TestCase):
         final.assert_called_once_with(self.timer.deadline)
         self.transport.get.assert_not_called()
         self.assertEqual(
-            validate_report(self.report.serialise(), "publication", REVISION), "warning"
+            validate_report(serialise_fixture(self.report), "publication", REVISION), "warning"
         )

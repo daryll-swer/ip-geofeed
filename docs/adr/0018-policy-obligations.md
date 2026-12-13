@@ -4,6 +4,8 @@ Date: 2026-12-13
 
 Status: Accepted. Supersedes the count-only receiver check in
 [ADR 0015](0015-authority-scope.md). Retains its Git and identity rules.
+[ADR 0021](0021-execution-receipts.md) supersedes the v3 aggregate
+decision procedure below. Trusted inputs and policy boundaries remain.
 
 ## Decision
 

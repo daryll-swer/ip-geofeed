@@ -1,4 +1,4 @@
-"""Independent input, adapter and publisher controls for v3 authority scope."""
+"""Independent input, adapter and publisher controls for authority scope."""
 
 import unittest
 from unittest.mock import patch

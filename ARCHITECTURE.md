@@ -12,6 +12,7 @@ The POSIX [launcher](geofeed) selects the interpreter and executes [src](src/__m
 | `audit` | `operations/publication.py` and `operations/audit.py` | Check authority, selected publications and observed route origins |
 | `verify-publication` | `operations/publication.py`, `publication/verification.py`, `publication/cache.py` | Check accepted main bytes and poll managed publications |
 | `reconcile-issue` | `github/issues.py`, `reporting.py`, `currency.py`, `client.py` | Check reports, run identity and issue state before an authorised mutation |
+| `inspect-evidence` | `operations/inspection.py` | Decode a bounded local v4 report without credentials, site packages or network access |
 | `check-runtime` | `operations/maintenance.py` | Query Python.org for stable releases; no geofeed report or pin change |
 | `ci-live` | Repository `tools/live_checks.py`, `github/currency.py` | Run isolated checks, answer trusted revision requests and export validated job outputs in CI only |
 | `bootstrap`, `test`, `check` | Repository `tools/` | Provision pinned tools or exercise offline gates |
@@ -22,7 +23,7 @@ The POSIX [launcher](geofeed) selects the interpreter and executes [src](src/__m
 
 [ADR 0017](docs/adr/0017-final-evidence-and-http.md) covers equal-range
 WHOIS precedence, bounded interim HTTP responses, public retry delays
-and the final revision check. These decisions do not change the v3
+and the final revision check. These decisions do not specify the
 report format or the authenticated publisher's retry policy.
 
 [ADR 0019](docs/adr/0019-http-retry-semantics.md) separates protocol
@@ -46,6 +47,16 @@ candidate and delegation scopes. Sharing a lookup does not authorise a row.
 
 ## Report handoff
 
+[ADR 0021](docs/adr/0021-execution-receipts.md) separates private
+execution from public evidence. `domain/obligations.py` owns policy
+partitions and registration coverage. `domain/execution.py` records
+logical work, `domain/findings.py` defines diagnostic vocabulary and
+`domain/reports.py` freezes a snapshot. `evidence/receipts.py` defines
+public records. `evidence/encoding.py` projects identities into
+bounded records; `evidence/validation.py` checks untrusted claims
+and derives the outcome without calling the producer's outcome logic.
+Keep authenticated operations out of these modules.
+
 [ADR 0016](docs/adr/0016-publication-integrity.md) binds both local
 publication inputs to the event commit. Managed comparisons use full
 responses, not cached bodies. The first polling phase yields to
@@ -55,11 +66,11 @@ only the credential-free live children need the ISO data.
 
 PRs run only the audit. On trusted main events the [workflow adapter](tools/live_checks.py) receives a read-only token. It checks the fixed main ref against the event SHA on demand. The audit and publication processes receive neither the credential nor the job output file path. Only publication can request a fresh verdict over an inherited socket. Local verification uses public reads. See [ADR 0011](docs/adr/0011-publication-currency.md) for budgets and failure handling.
 
-The two live operations emit [version 3 JSON](docs/evidence-contract.md) on stdout. The adapter checks the current invocation and exit status before passing each trusted result as a separate job output. It never reads a persisted report. The adapter and the privileged publisher each apply the [report validator](src/ip_geofeed/github/reporting.py) to untrusted JSON. Only the publisher receives issue credentials. A process exit of zero alone cannot establish recovery.
+The two live operations emit [version 4 JSON](docs/evidence-contract.md) on stdout. The adapter checks the current invocation and exit status before passing each trusted result as a separate job output. It never reads a persisted report. The adapter and the privileged publisher each apply the [report validator](src/ip_geofeed/evidence/validation.py) to untrusted JSON. Only the publisher receives issue credentials. A process exit of zero alone cannot establish recovery.
 
-[Report](src/ip_geofeed/domain/reports.py) tracks planned identities, attempts and conclusive evaluations separately from bounded findings. Its immutable snapshot exposes aggregate counts, not URL work sets. Rediscovery replaces authority and dependent publication evidence. Dropped actionable evidence makes the result incomplete. [ADR 0008](docs/adr/0008-live-reports.md) defines handoff limits; [ADR 0009](docs/adr/0009-execution-evidence.md) defines current stage obligations.
+[Report](src/ip_geofeed/domain/reports.py) tracks planned identities, attempts and conclusive evaluations separately from bounded findings. Its immutable snapshot exposes bounded receipts and counts, never the private URL work sets. Rediscovery replaces authority and dependent publication evidence. Dropped actionable evidence makes the result incomplete. [ADR 0008](docs/adr/0008-live-reports.md) defines handoff limits; [ADR 0009](docs/adr/0009-execution-evidence.md) defines current stage obligations.
 
-Observed prefix counts constrain RPKI work. [ADR 0012](docs/adr/0012-evidence-integrity.md) separates observation freshness at evaluation from later publication latency. Discovery distinguishes all selected URLs (audit) from managed URLs (publication). The consumer checks cross-stage evidence and derives the verdict again because JSON crosses a privilege boundary. Internal consistency cannot attest to external truth. [Independent tests](tests/properties/test_completeness.py) construct wire examples without the producer.
+RPKI work requires matching origin counts and separate observed and evaluated set commitments. [ADR 0012](docs/adr/0012-evidence-integrity.md) separates observation freshness at evaluation from later publication latency. Discovery distinguishes all selected URLs (audit) from managed URLs (publication). The consumer checks cross-stage evidence and derives the verdict again because JSON crosses a privilege boundary. Internal consistency cannot attest to external truth. [Independent tests](tests/properties/test_completeness.py) construct wire examples without the producer.
 
 For [authority scope](docs/adr/0015-authority-scope.md), the input defines
 the required identities independently of discovery. Both CI receivers

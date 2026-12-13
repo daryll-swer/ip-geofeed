@@ -1,4 +1,4 @@
-"""Finite and generated comparisons between a set-based oracle and v3."""
+"""Finite and generated comparisons between a set-based oracle and v4."""
 
 import os
 import unittest
@@ -87,6 +87,7 @@ class GeneratedEvidenceTests(unittest.TestCase):
     def compare_partitions(self, model: obligations.Scope) -> None:
         actual = production_scope(model)
         self.assertEqual(frozenset(map(str, actual.required_prefixes)), model.required)
+        self.assertEqual(tuple(str(part.prefix) for part in actual.partitions), model.ordered)
         self.assertEqual(frozenset(map(str, actual.explicit_delegation_conflicts)), model.conflicts)
         for part in actual.partitions:
             self.check_partition(model, str(part.prefix))
@@ -329,7 +330,7 @@ class GeneratedEvidenceTests(unittest.TestCase):
 
 
 class ExecutionMachine(RuleBasedStateMachine):
-    """Compare ordered receipts to v3 production work across discovery generations."""
+    """Compare ordered receipts to production work across discovery generations."""
 
     def __init__(self) -> None:
         super().__init__()

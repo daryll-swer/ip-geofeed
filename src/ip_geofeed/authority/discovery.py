@@ -8,7 +8,9 @@ from typing import Final
 from ip_geofeed.authority.authorisation import supporting_route
 from ip_geofeed.authority.evidence import Evidence
 from ip_geofeed.authority.registration import Registration, merge_reference
+from ip_geofeed.domain.execution import Disposition
 from ip_geofeed.domain.networks import Network, Span, net_key
+from ip_geofeed.domain.obligations import CellWitness, PrefixPartition, cover, partition_scope
 from ip_geofeed.domain.policy import Policy
 from ip_geofeed.domain.reports import MAX_SELECTIONS, Report
 from ip_geofeed.geofeed.parser import Feed
@@ -26,8 +28,12 @@ class Selection:
     prefix: Network
     cell: Span
     registration: Span
-    url: str
+    url: str = field(repr=False)
     delegated: bool
+
+    def witness(self) -> tuple[Network, CellWitness]:
+        """Retain the exact cell used for downstream delegated checks."""
+        return self.prefix, CellWitness(self.cell, self.delegated, self.url, self.registration)
 
 
 @dataclass(frozen=True)
@@ -76,6 +82,8 @@ class _PrefixDiscovery:
     observations: _Observations
     references: dict[Span, tuple[Registration, str | None]] = field(default_factory=dict)
     leases: dict[Span, str] = field(default_factory=dict)
+    cells: list[CellWitness] = field(default_factory=list)
+    disposition: Disposition = Disposition.COMPLETE
 
     def _reference(
         self, span: Span, primary: Registration, records: list[Registration]
@@ -95,6 +103,7 @@ class _PrefixDiscovery:
         span = reg.span
         if not span.covers(Span.of(self.prefix)):
             self.report.add(_STAGE, "failure", "lease-does-not-cover-row", self.prefix)
+            self.disposition = Disposition.FAILURE
             return False
         if span not in self.leases:
             self.leases[span] = supporting_route(
@@ -103,6 +112,7 @@ class _PrefixDiscovery:
         lease = self.leases[span]
         if lease not in {"valid", "irr"}:
             self.report.add(_STAGE, "failure", "lease-" + lease, self.prefix)
+            self.disposition = Disposition.FAILURE
             return False
         if lease == "irr":
             self.report.add(_STAGE, "info", "lease-supported-by-apnic-irr", self.prefix)
@@ -111,10 +121,14 @@ class _PrefixDiscovery:
     def _missing_reference(self, delegated: Span | None) -> None:
         if delegated:
             self.report.add(_STAGE, "failure", "delegated-reference-missing", self.prefix)
+            self.disposition = Disposition.FAILURE
         elif self.leases:
             self.report.add(_STAGE, "failure", "leased-reference-missing", self.prefix)
+            self.disposition = Disposition.FAILURE
         else:
             self.report.add(_STAGE, "warning", "owned-reference-undiscoverable", self.prefix)
+            if self.disposition == Disposition.COMPLETE:
+                self.disposition = Disposition.WARNING
 
     def _selection(
         self, cell: Span, delegated: Span | None, reg: Registration, ref: str
@@ -123,9 +137,12 @@ class _PrefixDiscovery:
             self.report.add(
                 _STAGE, "failure", "delegation-inherits-external-reference", self.prefix
             )
+            self.disposition = Disposition.FAILURE
             return None
         if reg.missing_media:
             self.report.add(_STAGE, "warning", "rdap-geofeed-media-type-missing", self.prefix)
+            if self.disposition == Disposition.COMPLETE:
+                self.disposition = Disposition.WARNING
         if not reg.urls:
             self.report.add(_STAGE, "info", "plaintext-whois-url-binding", self.prefix)
         return Selection(self.prefix, cell, reg.span, ref, delegated is not None)
@@ -154,6 +171,7 @@ class _PrefixDiscovery:
             self.report.add(
                 _STAGE, "failure", "explicit-row-in-independent-delegation", self.prefix
             )
+            self.disposition = Disposition.FAILURE
         records, primary = self.evidence.ranges(self.prefix, self.deadline)
         by_span: dict[Span, list[Registration]] = {}
         for record in records:
@@ -162,6 +180,11 @@ class _PrefixDiscovery:
             self.deadline.remaining()
             delegated = next((span for span in delegated_spans if span.covers(cell)), None)
             selected = self._cell(cell, delegated, primary, by_span)
+            self.cells.append(
+                selected.witness()[1]
+                if selected is not None
+                else CellWitness(cell, delegated is not None, None)
+            )
             if selected is not None:
                 yield selected
 
@@ -181,6 +204,21 @@ def _candidate_prefixes(required: frozenset[Network]) -> tuple[Network, ...]:
     return tuple(sorted(required, key=net_key))
 
 
+def _commit(
+    row: _PrefixDiscovery,
+    partition: PrefixPartition,
+    choices: set[Selection],
+    selected: set[Selection],
+) -> None:
+    try:
+        witness = cover(partition, row.cells)
+        row.report.record_prefix(witness, row.disposition)
+    except ValueError:
+        row.report.add(_STAGE, "incomplete", "registry-cell-coverage-mismatch", row.prefix)
+    else:
+        selected.update(choices)
+
+
 def discover(
     feed: Feed,
     policy: Policy,
@@ -197,7 +235,8 @@ def discover(
         report.add(_STAGE, "incomplete", "registry-query-count-limit")
         return Discovery(())
     prefixes = _candidate_prefixes(required)
-    if not report.plan_authority(required, prefixes):
+    scope = partition_scope(frozenset(feed.rows), frozenset(policy.delegations))
+    if not report.plan_authority(required, prefixes, scope=scope):
         report.add(_STAGE, "incomplete", "authority-plan-scope-mismatch")
         return Discovery(())
     try:
@@ -207,6 +246,7 @@ def discover(
         report.add(_STAGE, "incomplete", code)
         return Discovery(())
     selected: set[Selection] = set()
+    partitions = {part.prefix: part for part in scope.partitions}
     delegated_spans = [Span.of(prefix) for prefix in policy.delegations]
     for prefix in prefixes:
         if deadline.clock.now() >= deadline.end:
@@ -226,8 +266,7 @@ def discover(
             if code == "registry-selection-limit" or deadline.clock.now() >= deadline.end:
                 break
         else:
-            selected.update(choices)
-            report.evaluate(_STAGE, prefix)
+            _commit(row, partitions[prefix], choices, selected)
     result = Discovery(
         tuple(sorted(selected, key=lambda x: (net_key(x.prefix), x.cell.first, x.url)))
     )

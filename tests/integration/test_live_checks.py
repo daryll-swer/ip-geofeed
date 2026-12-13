@@ -14,7 +14,7 @@ from ip_geofeed.domain.reports import (
     StageReason,
 )
 from ip_geofeed.runtime import STRICT_FLAGS
-from tests.support.fixtures import complete_discovery, complete_work
+from tests.support.fixtures import complete_discovery, complete_work, serialise_fixture
 from tests.support.live import (
     _CURRENT_RECEIPT,
     _STALE_RECEIPT,
@@ -33,7 +33,7 @@ from tests.support.live import (
 
 class LiveChecksTests(LiveChecksFixture):
     def test_pull_request_only_runs_audit_forwards_warning_and_keeps_stderr_separate(self) -> None:
-        audit = (make_report(outcome="warning").serialise() + "\n").encode("ascii")
+        audit = (serialise_fixture(make_report(outcome="warning")) + "\n").encode("ascii")
         self.reply("audit", audit, stderr=b"audit diagnostic\n")
         self.reply("verify-publication", line(report_fields("publication")))
         result = self.adapter()

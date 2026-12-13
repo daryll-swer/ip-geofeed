@@ -17,7 +17,9 @@ from ip_geofeed.domain.reports import (
     RunBinding,
 )
 from ip_geofeed.runtime import STRICT_FLAGS
+from tests.reference.obligations import Scope
 from tests.support.fixtures import report_fixture
+from tests.support.wire import encode
 
 ROOT = Path(__file__).resolve().parents[2]
 REVISION = "a" * 40
@@ -85,16 +87,17 @@ mode = Path("reference.mode").read_text(encoding="ascii")
 with socket.socket(fileno=int(os.environ["GEOFEED_CI_REF_FD"])) as wire:
     wire.settimeout(5)
     plan = {
-        "normal": {0: b"??F", 3: b"?"}.get(status, b""),
-        "two-managed": b"???F",
+        "normal": {0: b"DSBF", 3: b"D"}.get(status, b""),
+        "two-managed": b"DSBPF",
+        "no-managed": b"DF",
         "none": b"",
-        "no-final": b"????",
-        "too-few": b"?F",
+        "no-final": b"DSBPP",
+        "too-few": b"DF",
         "invalid": b"X",
-        "invalid-after-final": b"??FX",
-        "unavailable": b"?",
-        "blocked": b"?",
-        "wait": b"?",
+        "invalid-after-final": b"DSBFX",
+        "unavailable": b"D",
+        "blocked": b"D",
+        "wait": b"D",
     }[mode]
     Path("reference.pid").write_text(str(os.getpid()), encoding="ascii")
     for operation in plan:
@@ -168,8 +171,8 @@ def report_fields(mode: ReportMode = "audit", outcome: ReportOutcome = "pass") -
     return make_report(mode, outcome).document()
 
 
-def line(data: dict[str, object]) -> bytes:
-    return (json.dumps(data, ensure_ascii=True, separators=(",", ":")) + "\n").encode("ascii")
+def line(data: dict[str, object], *, scope: Scope | None = None) -> bytes:
+    return (encode(data, scope=scope) + "\n").encode("ascii")
 
 
 def forwarded(raw: bytes, run: RunBinding = RUN) -> bytes:
