@@ -74,7 +74,7 @@ def _test_files(selected: Sequence[str]) -> list[Path]:
         _require_test_package(TESTS / name)
     sources = set(python_sources(TESTS, label="test", relative_to=ROOT))
     tracked = {
-        ROOT / path for path in _git_paths("--cached", "--", "tests") if path.suffix == ".py"
+        ROOT / path for path in _git_paths("--cached", "--", "tests") if path.name.endswith(".py")
     }
     if not tracked:
         raise ValueError("Git inventory contains no tracked test sources")

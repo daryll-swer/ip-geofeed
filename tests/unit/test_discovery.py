@@ -49,6 +49,12 @@ class InventoryTests(unittest.TestCase):
         fixture = self.tests / "fixtures"
         fixture.mkdir()
         (fixture / "data.py").touch()
+        dot_source = fixture / ".py"
+        dot_source.touch()
+        self.tracked.return_value = {
+            self.case.relative_to(self.root),
+            dot_source.relative_to(self.root),
+        }
         self.assertEqual(verification._test_files(("unit",)), [self.case, later])
         self.tracked.assert_called_once_with("--cached", "--", "tests")
 
@@ -59,7 +65,12 @@ class InventoryTests(unittest.TestCase):
         self.assert_rejected_before_import("requires the checkout root")
 
     def test_missing_tracked_test_or_initialiser_in_unselected_suite_cannot_pass(self) -> None:
-        for relative in ("tests/properties/test_missing.py", "tests/contracts/__init__.py"):
+        for relative in (
+            "tests/properties/test_missing.py",
+            "tests/contracts/__init__.py",
+            "tests/properties/.py",
+            "tests/contracts/...py",
+        ):
             with self.subTest(path=relative):
                 self.tracked.return_value = {self.case.relative_to(self.root), Path(relative)}
                 self.assert_rejected_before_import(f"missing tracked test source: {relative}")

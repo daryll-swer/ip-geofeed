@@ -45,6 +45,13 @@ Observed prefix counts constrain RPKI work. [ADR 0012](docs/adr/0012-evidence-in
 
 ## Offline verification
 
+[ADR 0014](docs/adr/0014-verification-strategy.md) records the shared
+inventory, independent controls and trade-offs of the current tools.
+Architecture checks use the same strict traversal for source, tooling
+and tests. Their static import graph is not runtime access control.
+The architecture suite builds one syntax tree per module for its own
+read-only checks. Temporary inventory fixtures always traverse afresh.
+
 [Workflow contracts](docs/adr/0010-workflow-contracts.md) parse the three reviewed workflows only in offline tests. They check execution and permission invariants alongside actionlint, without importing the YAML parser into any live command.
 
 [Verification](tools/verification.py) checks the Git and working-tree test inventories before importing the selected suites. It loads modules by qualified name inside the offline guard, then runs the standard library test runner. The [coverage collector](tools/statement_coverage.py) owns monitoring and critical statement thresholds. Both use the [source walker](tools/inventory.py) to reject symlinks and surface directory read failures. The quality commands and limited secret scan remain separate from the test result.

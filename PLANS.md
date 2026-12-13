@@ -2,25 +2,67 @@
 
 Read [AGENTS.md](AGENTS.md), [architecture](ARCHITECTURE.md) and the applicable ADR before editing. Recheck the actual checkout, protection and current workflow results; recorded observations are not live health.
 
-## Active: evidence integrity and Python hardening
+## Evidence integrity and Python hardening
 
 Baseline: `f1e6417`, 334 test IDs. Four protected PRs, in sequence:
 
-1. **Verified (phases 1-2):** [v3 evidence](docs/evidence-contract.md)
+1. **Verified (phases 1-2, [#16](https://github.com/daryll-swer/ip-geofeed/pull/16)):** [v3 evidence](docs/evidence-contract.md)
    for both producers, the adapter and the publisher. Independent reviews
    found and rechecked fixes for clock contradictions and mixed attempts.
-2. **Verified (phases 3-4):** [input and transport failures](docs/adr/0013-error-boundaries.md)
+2. **Verified (phases 3-4, [#17](https://github.com/daryll-swer/ip-geofeed/pull/17)):** [input and transport failures](docs/adr/0013-error-boundaries.md)
    and the discovery cap on distinct work.
-3. **Implemented (phase 5):** [structured diagnostics and typing](docs/adr/0013-error-boundaries.md#structured-diagnostics-and-typing).
-4. **Pending (phases 6-8):** invariant and mutation tests, one inventory,
-   infrastructure review, agent recovery and documentation.
+3. **Verified (phase 5, [#18](https://github.com/daryll-swer/ip-geofeed/pull/18)):** [structured diagnostics and typing](docs/adr/0013-error-boundaries.md#structured-diagnostics-and-typing).
+4. **Implemented (phases 6-8, fourth PR):** independent guard tests, shared inventory,
+   [verification review](docs/adr/0014-verification-strategy.md) and recovery.
 
-For these four changes only, the operator pre-approved protected merges
-after tests. Verify each exact candidate, independent reviews, required
-validation, successful read-only audit and skipped writer before merging.
-Verify the accepted tree, both main workflows, external bytes and issue
-state on each PR before proceeding. Stop on discrepancies. No protection
-changes, history edits, experimental issues or changes to network data.
+### Recovery
+
+For the fourth PR, retain all 373 prior test IDs. Run the [offline gates](AGENTS.md#validation-entry-points),
+including comparison against the pre-change revision, plus `git diff --check`.
+Confirm guard removal fails the intended tests, valid controls still pass,
+the import path stays isolated and the CSV matches the [baseline](#baseline-and-rollout).
+Obtain independent correctness, security and documentation reviews.
+
+The [fourth PR, head `codex/verification-and-recovery`](https://github.com/daryll-swer/ip-geofeed/pulls?q=is%3Apr+head%3Acodex%2Fverification-and-recovery)
+is the record for hosted results that cannot be known at commit time.
+If that record shows successful deployment, no rollout action remains.
+Otherwise verify the exact tested tree, required `validate`, read-only
+audit and skipped PR writer. Check both main workflows, current v3 report
+bindings, public bytes and issue reconciliation before declaring success.
+Stop on discrepancies. Do not infer write approval from this file.
+
+External data and service availability can change. Aggregates cannot
+prove real-world truth. The revision channel assumes trusted peers and
+the final GitHub currency check is not atomic with a write. Old or
+partial reruns are not recovery evidence. Use a new protected PR for a
+revert; keep the v3 producer, adapter, publisher and fixtures together.
+
+### Verification evidence
+
+Isolated guard removals demonstrated why raw row counts, observation
+constraints, RPKI scope, clock windows, run binding and explicit final
+confirmation matter. The controls check simulated issue payloads, not
+live issue writes. On the merged phase 5 runtime, an independent grid
+accepted 330 and rejected 3,030 observation combinations as expected.
+Review found that skipping whole bytecode directories could hide source.
+The walker now checks caches alongside symlinks, unreadable paths and
+FIFOs. Replacing it in memory with the old traversal produced 36 failed
+assertions; restoring it passed all seven inventory tests. A 3,903-name
+grid agreed with `*.py` after correcting dot-only stems in the walker and
+Git membership check.
+
+Offline: 388 tests passed, retaining all 373 prior IDs, including the 334
+baseline IDs. Standard discovery found the same cases but changed the
+import path. Validation, comparison, whitespace, Ruff, strict mypy (80
+files), actionlint, statement gates (89.1%) and limited pattern scan
+passed. Branch arms (62.1%) are informational. The advisory expression
+probe on this expanded inventory reported 24/9/848 diagnostics. Both
+the network data and workflows are unchanged. A documentation-only
+review recovered the v3 contract, scope, approval gates and next checks.
+Architecture and security reviewers cleared the corrected inventory.
+For hosted results and the next safe action, see [Recovery](#recovery).
+
+### Phase 5 measurements
 
 The three new mypy options rejected deliberate counterexamples. Removing
 the tools target in memory failed the command contract. The advisory
@@ -29,9 +71,15 @@ diagnostics in source/tooling/tests respectively. These include library
 types, reflection and mocks; they are not a count of bugs or a required gate.
 All 373 tests and strict checks passed. Independent review compared
 eight v3 serialisations byte-for-byte with the previous implementation.
-Next: verify the protected PR and production before phases 6-8.
+The read-only `./geofeed check-runtime` on the merged runtime confirmed
+the pinned release against the stable listing. This was not a scheduled run.
 
 ## Rollout evidence
+
+[PR #18](https://github.com/daryll-swer/ip-geofeed/pull/18) at `824fa78`: 373 tests;
+[production](https://github.com/daryll-swer/ip-geofeed/actions/runs/49103403506)
+passed both v3 reports, 9 authority prefixes, 7 observed routes and
+1 managed publication. Both endpoints matched 425 bytes; `issue-unchanged`.
 
 [PR #17](https://github.com/daryll-swer/ip-geofeed/pull/17) at `e802510`: 371 tests;
 [production](https://github.com/daryll-swer/ip-geofeed/actions/runs/49102510833)
@@ -42,6 +90,11 @@ passed both v3 reports, 9 authority prefixes, 7 observed routes and
 [production](https://github.com/daryll-swer/ip-geofeed/actions/runs/49101441980)
 passed both v3 reports, 9 authority prefixes, 7 observed routes and
 1 managed publication. Both endpoints matched 425 bytes; `issue-unchanged`.
+
+## Historical releases
+
+The following release notes describe earlier versions, not current
+instructions. Only [v3](docs/evidence-contract.md) is accepted now.
 
 ## PR #15: reliable publication revision checks
 
@@ -105,7 +158,7 @@ could conceal missing authority, feeds or publication without closing
 an issue. All three counterexamples reproduced before migration.
 
 - [Evidence v2](docs/adr/0009-execution-evidence.md): both operations,
-  adapter and publisher now use v2 only. Independent tests cover omitted
+  adapter and publisher used v2 only at this revision. Independent tests cover omitted
   finalisation, partial work, justified skips and mixed-version recovery.
   Architecture and security follow-up confirmed the finalisation, deadline,
   supersession, unknown scope, mismatch, currency and symlink corrections.
