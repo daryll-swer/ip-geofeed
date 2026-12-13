@@ -9,8 +9,14 @@ from unittest.mock import Mock, patch
 from ip_geofeed.authority.discovery import Discovery, Selection
 from ip_geofeed.domain.common import InputError
 from ip_geofeed.domain.networks import Span, network
-from ip_geofeed.domain.reports import MAX_FINDINGS, MAX_REPORT_CHARS, Report
-from ip_geofeed.github.reporting import issue_lines
+from ip_geofeed.domain.reports import (
+    MAX_FINDINGS,
+    MAX_REPORT_CHARS,
+    Report,
+    ReportMode,
+    ReportStage,
+)
+from ip_geofeed.github.reporting import issue_lines, validate_report
 from ip_geofeed.networking.deadlines import Deadline, FetchError
 from ip_geofeed.networking.transport import Response
 from ip_geofeed.operations.publication import EXIT
@@ -23,7 +29,7 @@ EXPECTED = b"8.8.8.0/24,US,,,0001\r\n"
 STALE = b"8.8.8.0/24,US,,,0002\r\n"
 
 
-def complete_report(mode: str = "publication") -> Report:
+def complete_report(mode: ReportMode = "publication") -> Report:
     report = Report(mode, REVISION)
     for stage in report.stages:
         report.done(stage)
@@ -44,6 +50,67 @@ def selection(url: str) -> Discovery:
 
 
 class ReportTests(unittest.TestCase):
+    def test_completing_rpki_removes_snapshot_only_missing_evidence(self) -> None:
+        report = Report("audit", REVISION)
+        report.observations = complete_report("audit").observations
+        for stage in ("input", "bgp", "authority", "feeds"):
+            report.done(stage)
+        missing = {"stage": "rpki", "severity": "incomplete", "code": "rpki-evidence-missing"}
+        self.assertIn(missing, report.findings)
+        self.assertEqual(report.outcome, "incomplete")
+        report.done("rpki")
+        self.assertNotIn(missing, report.findings)
+        self.assertEqual(report.stages["rpki"], "pass")
+        self.assertEqual(validate_report(report.serialise(), "audit", REVISION), "pass")
+
+    def test_missing_required_rpki_round_trips_with_other_findings_and_truncation(self) -> None:
+        for severity in ("warning", "failure", "incomplete"):
+            for limit in (None, "findings", "size"):
+                with self.subTest(severity=severity, limit=limit):
+                    report = Report("audit", REVISION)
+                    report.done("input")
+                    report.done("bgp")
+                    report.observations = complete_report("audit").observations
+                    report.add("authority", severity, "other-finding")
+                    if limit == "findings":
+                        for index in range(MAX_FINDINGS):
+                            report.add("feeds", "warning", f"feed-warning-{index}")
+                    elif limit == "size":
+                        report.observations["timestamp"] = "x" * MAX_REPORT_CHARS
+                    raw = report.serialise()
+                    self.assertEqual(report.stages["rpki"], "incomplete")
+                    self.assertEqual(EXIT[report.outcome], 2)
+                    self.assertEqual(validate_report(raw, "audit", REVISION), "incomplete")
+                    self.assertIn(
+                        {"stage": "authority", "severity": severity, "code": "other-finding"},
+                        report.findings,
+                    )
+
+    def test_equal_severity_overflow_retains_missing_rpki_and_proven_failures(self) -> None:
+        report = Report("audit", REVISION)
+        report.done("input")
+        report.done("bgp")
+        report.observations = complete_report("audit").observations
+        other_stages: tuple[ReportStage, ...] = ("authority", "feeds")
+        for stage in other_stages:
+            report.add(stage, "failure", f"proved-{stage}")
+        for index in range(MAX_FINDINGS):
+            stage = other_stages[index % len(other_stages)]
+            report.add(stage, "incomplete", f"unavailable-{index}")
+
+        raw = report.serialise()
+        self.assertEqual(len(report.findings), MAX_FINDINGS)
+        self.assertIn(
+            {"stage": "rpki", "severity": "incomplete", "code": "rpki-evidence-missing"},
+            report.findings,
+        )
+        for stage in other_stages:
+            self.assertIn(
+                {"stage": stage, "severity": "failure", "code": f"proved-{stage}"},
+                report.findings,
+            )
+        self.assertEqual(validate_report(raw, "audit", REVISION), "incomplete")
+
     def test_count_boundaries_and_round_trip(self) -> None:
         for count in (0, 1, 99, 100, 101, 5000):
             with self.subTest(count=count):
@@ -102,7 +169,7 @@ class ReportTests(unittest.TestCase):
 
     def test_overflow_preserves_a_proven_failure_per_stage(self) -> None:
         report = complete_report()
-        stages = ("authority", "publication")
+        stages: tuple[ReportStage, ...] = ("authority", "publication")
         for stage in stages:
             report.add(stage, "failure", f"proved-{stage}", PREFIX)
         for index in range(MAX_FINDINGS * 2):
@@ -173,7 +240,11 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(report.stages["publication"], "incomplete")
 
     def test_oversized_metadata_round_trips_without_wiping_other_evidence(self) -> None:
-        for mode, stage in (("audit", "bgp"), ("publication", "publication")):
+        cases: tuple[tuple[ReportMode, ReportStage], ...] = (
+            ("audit", "bgp"),
+            ("publication", "publication"),
+        )
+        for mode, stage in cases:
             with self.subTest(mode=mode):
                 report = complete_report(mode)
                 report.add("authority", "warning", "keep-authority", PREFIX)

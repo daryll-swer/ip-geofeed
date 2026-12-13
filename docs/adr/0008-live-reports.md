@@ -61,6 +61,18 @@ a valid `timestamp` and integer counts satisfying `collectors > 0` and
 snapshot with zero matching paths and prefixes warns and leaves RPKI
 unevaluated. Publication does not supply audit observations.
 
+With observed routes, missing RPKI evaluation is incomplete (exit 2), even
+alongside a formatting warning. Reserve `rpki-evidence-missing` for this
+unprefixed audit finding. Retain it at the finding cap without displacing
+the last proven failure from a stage. Derive it from the current snapshot
+so a later completed evaluation does not inherit it. Reject incoming reports
+with observed routes but unevaluated RPKI or an RPKI warning. The missing
+evaluation marker cannot coexist with per-route RPKI findings. In contrast,
+one invalid route and a lookup failure for another can legitimately coexist.
+Neither an incomplete nor a rejected report can establish issue recovery.
+This is a consistency check on aggregate evidence, not an independent
+revalidation of each route by the privileged job.
+
 Only two current, complete passes allow issue closure. A retained failure
 still blocks closure when overflow makes the outcome incomplete. Contradictory,
 missing or malformed evidence cannot establish recovery. Supersession

@@ -132,23 +132,24 @@ def _load_test_suite(name: str, file: Path, loader: unittest.TestLoader) -> unit
     return suite
 
 
-def _discover(files: Sequence[Path]) -> unittest.TestSuite:
+def _discover(files: Sequence[Path]) -> dict[str, list[unittest.TestCase]]:
     loader = unittest.TestLoader()
-    result = unittest.TestSuite()
+    suites: dict[str, list[unittest.TestCase]] = {}
     known: set[str] = set()
     for file in files:
         name = _test_module_name(file)
-        suite = _load_test_suite(name, file, loader)
-        ids = [test.id() for test in _cases(suite)]
+        cases = list(_cases(_load_test_suite(name, file, loader)))
+        ids = [test.id() for test in cases]
         if not ids:
             raise ValueError(f"zero tests in module: {name}")
         if len(set(ids)) != len(ids) or known.intersection(ids):
             raise ValueError(f"duplicate tests in module: {name}")
         known.update(ids)
-        result.addTests(suite)
-    if not result.countTestCases():
+        # The inventory file owns the cases even if it imports a TestCase class.
+        suites.setdefault(file.relative_to(TESTS).parts[0], []).extend(cases)
+    if not suites:
         raise ValueError("zero discovered tests")
-    return result
+    return suites
 
 
 class _Offline:
@@ -205,18 +206,22 @@ class _Offline:
 OFFLINE = _Offline()
 
 
-def _run_suite(suite: unittest.TestSuite) -> bool:
-    cases = tuple(_cases(suite))
+def _run_suite(suites: dict[str, list[unittest.TestCase]]) -> bool:
+    # One runner keeps the requested order and unittest's shared fixture lifecycle.
+    suite = unittest.TestSuite(case for cases in suites.values() for case in cases)
+    expected = suite.countTestCases()
     result = unittest.TextTestRunner(verbosity=1, warnings="error").run(suite)
-    if result.testsRun != len(cases):
-        print(f"offline tests: ran {result.testsRun} of {len(cases)} cases", file=sys.stderr)
+    if result.testsRun != expected:
+        print(f"offline tests: ran {result.testsRun} of {expected} cases", file=sys.stderr)
         return False
     # A subtest skip does not mean its containing test method did not run.
     skipped = {id(case) for case, _ in result.skipped}
-    if not any(id(case) not in skipped for case in cases):
-        print("offline tests: no test cases executed", file=sys.stderr)
-        return False
-    return result.wasSuccessful()
+    no_execution = [
+        name for name, cases in suites.items() if all(id(case) in skipped for case in cases)
+    ]
+    for name in no_execution:
+        print(f"offline tests: no test cases executed in suite: {name}", file=sys.stderr)
+    return result.wasSuccessful() and not no_execution
 
 
 def _run_tests(selected: Sequence[str]) -> bool:

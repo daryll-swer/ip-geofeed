@@ -11,7 +11,7 @@ from ip_geofeed.authority.evidence import Evidence
 from ip_geofeed.domain.common import InputError
 from ip_geofeed.domain.networks import Network
 from ip_geofeed.domain.policy import Policy
-from ip_geofeed.domain.reports import SHA, Report
+from ip_geofeed.domain.reports import SHA, Report, ReportMode
 from ip_geofeed.geofeed.files import POLICY_PATH, accepted_blob, load_policy, read_bounded
 from ip_geofeed.geofeed.parser import Feed, parse_feed
 from ip_geofeed.github.currency import current_main, repository_name
@@ -35,7 +35,7 @@ class _Arguments:
     revision: str | None
 
 
-def _arguments(mode: str, argv: list[str]) -> _Arguments:
+def _arguments(mode: ReportMode, argv: list[str]) -> _Arguments:
     command = "audit" if mode == "audit" else "verify-publication"
     parser = argparse.ArgumentParser(prog=f"geofeed {command}", description=__doc__)
     if mode not in {"audit", "publication"}:
@@ -80,7 +80,7 @@ def _discover_publication(
 
 
 def _local_input(
-    mode: str, args: _Arguments, deadline: Deadline, report: Report
+    mode: ReportMode, args: _Arguments, deadline: Deadline, report: Report
 ) -> tuple[Policy, bytes, Feed] | None:
     try:
         policy = load_policy(args.policy)
@@ -103,7 +103,7 @@ def _local_input(
 
 
 def _run_checks(
-    mode: str,
+    mode: ReportMode,
     args: _Arguments,
     candidate: tuple[Policy, bytes, Feed],
     deadline: Deadline,
@@ -135,7 +135,7 @@ def _run_checks(
         report.add("authority", "incomplete", exc.code)
 
 
-def main(mode: str, argv: list[str]) -> int:
+def main(mode: ReportMode, argv: list[str]) -> int:
     """Run audit or publication mode and emit the versioned report and status."""
     runtime.require_runtime()
     args = _arguments(mode, argv)

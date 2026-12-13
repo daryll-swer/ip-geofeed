@@ -4,6 +4,7 @@ from dataclasses import replace
 from itertools import permutations
 from unittest.mock import Mock
 
+from ip_geofeed.domain.reports import ReportSeverity
 from ip_geofeed.github.client import ApiError, GitHubAPI, Operation
 from ip_geofeed.github.currency import current_run, publisher_current
 from ip_geofeed.github.issues import (
@@ -13,6 +14,7 @@ from ip_geofeed.github.issues import (
     TITLE,
     Issues,
     TrackingIssue,
+    tracking_issue,
     update,
 )
 from ip_geofeed.networking.deadlines import Deadline, FetchError
@@ -61,6 +63,84 @@ class PublisherTests(unittest.TestCase):
         self.issues = Issues(self.api, REPOSITORY)
         self.audit = report_json("audit", REVISION)
         self.publication = report_json("publication", REVISION)
+
+    def test_issue_body_normalises_crlf_only_and_keeps_exact_bot_marker(self) -> None:
+        body = MARKER + "\r\n\n old \r\ntail\rwith-CR\r\n"
+        row = dict(ISSUE, body=body)
+        self.assertEqual(
+            tracking_issue(row, 97),
+            replace(TRACKING, body=MARKER + "\n\n old \ntail\rwith-CR\n"),
+        )
+        for unmarked in (
+            dict(row, body=None),
+            dict(row, body=MARKER + "\rold"),
+            dict(row, body=MARKER + " \r\nold"),
+            dict(row, body=" " + body),
+            dict(row, body="other\r\n" + body),
+            dict(row, user={"login": "human"}),
+            dict(row, pull_request={}),
+        ):
+            with self.subTest(unmarked=unmarked):
+                self.assertIsNone(tracking_issue(unmarked, 97))
+        self.assertEqual(tracking_issue(dict(row, body=MARKER), 97), replace(TRACKING, body=MARKER))
+        for malformed in (dict(row, body=[]), dict(row, pull_request=False)):
+            with self.subTest(malformed=malformed), self.assertRaises(ValueError):
+                tracking_issue(malformed, 97)
+
+    def test_crlf_issue_is_idempotent_and_competing_trackers_block_writes(self) -> None:
+        audit = report_json("audit", REVISION, "warning")
+
+        def exchange(
+            _path: str,
+            _budget: Deadline,
+            _token: str,
+            *,
+            method: str,
+            payload: dict[str, str] | None,
+        ) -> Response:
+            if method == "GET":
+                return response([ISSUE])
+            self.assertEqual(method, "PATCH")
+            assert payload is not None
+            return response(dict(ISSUE, **payload))
+
+        self.exchange.side_effect = exchange
+        self.assertEqual(
+            update(self.issues, lambda: True, audit, self.publication, REVISION), "updated"
+        )
+        intended = self.exchange.call_args_list[1].kwargs["payload"]["body"]
+        crlf = dict(ISSUE, body=intended.replace("\n", "\r\n", 1))
+
+        self.exchange.reset_mock()
+        self.exchange.side_effect = [response([crlf]), response([crlf]), http(201, body=crlf)]
+        self.assertEqual(
+            update(self.issues, lambda: True, audit, self.publication, REVISION), "unchanged"
+        )
+        self.exchange.assert_called_once()
+
+        self.exchange.reset_mock()
+        self.exchange.side_effect = [response([crlf, dict(ISSUE, number=98, state="closed")])]
+        with self.assertRaisesRegex(ApiError, "multiple-tracking-issues"):
+            update(self.issues, lambda: True, audit, self.publication, REVISION)
+        self.exchange.assert_called_once()
+
+    def test_crlf_write_reply_and_ambiguous_readback_confirm_without_replay(self) -> None:
+        payload = {"title": TITLE, "body": MARKER + "\nnew\n"}
+        expected = dict(ISSUE, **payload)
+        observed = dict(expected, body=payload["body"].replace("\n", "\r\n"))
+        old = dict(ISSUE, body=MARKER + "\r\nold")
+        for issue, replies, methods in (
+            (None, [http(201, body=observed)], ["POST"]),
+            (None, [http(503), response([observed])], ["POST", "GET"]),
+            (TRACKING, [http(504), response(old), response(observed)], ["PATCH", "GET", "GET"]),
+        ):
+            with self.subTest(methods=methods):
+                self.exchange.reset_mock()
+                self.exchange.side_effect = replies
+                self.issues.write(issue, payload)
+                self.assertEqual(
+                    [call.kwargs["method"] for call in self.exchange.call_args_list], methods
+                )
 
     def test_read_retry_honours_later_of_retry_after_and_primary_reset(self) -> None:
         self.exchange.side_effect = [
@@ -433,14 +513,15 @@ class PublisherTests(unittest.TestCase):
             return response(existing)
 
         self.exchange.side_effect = exchange
-        for severity, action, state in (
+        cases: tuple[tuple[ReportSeverity | None, str, str], ...] = (
             ("warning", "opened", "open"),
             ("warning", "unchanged", "open"),
             ("failure", "updated", "open"),
             (None, "closed", "closed"),
             ("failure", "updated", "open"),
             (None, "closed", "closed"),
-        ):
+        )
+        for severity, action, state in cases:
             audit = report_json("audit", REVISION, severity)
             self.assertEqual(
                 update(self.issues, lambda: True, audit, self.publication, REVISION), action

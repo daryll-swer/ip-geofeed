@@ -22,11 +22,15 @@ After a trusted main revision is accepted, publication verification compares eac
 
 Publication may take up to two hours to converge. Poll with bounded backoff and cache-aware requests; cache registry discovery during polling and refresh it before final mismatch findings. Never add cache-busting URL parameters or silently substitute a remembered URL. A run superseded by a newer main revision stops without overwriting newer findings or closing their issue. No automatic rollback, data editing or protection bypass is authorised by an audit failure.
 
+Each polling iteration uses a single monotonic clock sample to decide whether and how long to sleep. Sampling again to calculate the duration could cross the wake time and request a negative sleep. Keep the intermediate revision checks and the final discovery reserve.
+
 ### Registry Authority and Delegation
 
 Check the full address range, including relevant child-assignment boundaries. Select the most-specific applicable reference rather than taking the first matching object or accepting whichever feed passes. Support the RFC-defined `geofeed:` attribute and legacy remarks form with their specified precedence. A missing child reference does not suppress an applicable covering reference. An overridden parent's failed feed must not invalidate a selected child publication.
 
 Use RFC 9877 RDAP geofeed links when available, with WHOIS fallback and HTTPS RDAP corroboration when absent. Conflicting registry references or identity evidence are findings, not permission to choose the convenient answer. URLs remain registry-discovered; a hostname security exception is not a substitute geofeed URL.
+
+[RFC 9083 section 4.2](https://www.rfc-editor.org/rfc/rfc9083.html#section-4.2) requires `value`, `rel` and `href` on links. Check their structure before filtering by relation. Compare registered relations [case-insensitively](https://www.rfc-editor.org/rfc/rfc8288.html#section-2.1.1). Our policy treats malformed link evidence as incomplete, not as an absent reference. A well-formed unrelated link is not a geofeed.
 
 Resources with the same APNIC registrant as AS149794 count as owned. They may be unannounced or leased to another ASN without an AS149794 ROA. Unknown or contradictory identity cannot be assumed owned. Owned resources without any applicable geofeed reference remain eligible, with an undiscoverable warning rather than an invented publication endpoint.
 

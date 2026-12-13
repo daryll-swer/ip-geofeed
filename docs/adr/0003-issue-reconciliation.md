@@ -31,6 +31,11 @@ The evidence does not establish which endpoint failed or why.
   one and two seconds if the new issue is absent or the old state persists.
   Stop on conflicting identity, unavailable evidence or budget exhaustion.
   Close only after complete, current recovery.
+- Treat CRLF and LF as equivalent in GitHub issue bodies during discovery,
+  comparison and write confirmation. A different line ending must not turn
+  an existing tracker into a new one. Require the exact marker on the first
+  line, the bot author and a non-PR issue. Do not trim whitespace, fold lone
+  carriage returns or apply this rule to publication bytes.
 
 ## Consequences
 

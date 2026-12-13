@@ -10,7 +10,13 @@ import unittest
 from pathlib import Path
 
 from ip_geofeed.cli import COMMANDS
-from ip_geofeed.domain.reports import MAX_FINDINGS, MAX_REPORT_CHARS, Report
+from ip_geofeed.domain.reports import (
+    MAX_FINDINGS,
+    MAX_REPORT_CHARS,
+    Report,
+    ReportMode,
+    ReportOutcome,
+)
 from ip_geofeed.operations.publication import AUDIT_SECONDS, EXIT
 from ip_geofeed.publication.verification import WINDOW
 from ip_geofeed.runtime import STRICT_FLAGS
@@ -31,7 +37,9 @@ PUBLICATION_ARGV = [
 ]
 
 
-def make_report(mode: str = "audit", outcome: str = "pass") -> Report:
+def make_report(
+    mode: ReportMode = "audit", outcome: ReportOutcome = "pass", *, skip_rpki: bool = False
+) -> Report:
     report = Report(mode, REVISION)
     if outcome in {"failure", "incomplete"}:
         report.add("input", outcome, "test-finding")
@@ -41,7 +49,8 @@ def make_report(mode: str = "audit", outcome: str = "pass") -> Report:
         report.add("currency", "superseded", "main-revision-superseded")
         return report
     for stage in report.stages:
-        report.done(stage)
+        if stage != "rpki" or not skip_rpki:
+            report.done(stage)
     if mode == "audit":
         report.observations = {
             "scope": "ripe-ris-bgp-state",
@@ -55,7 +64,7 @@ def make_report(mode: str = "audit", outcome: str = "pass") -> Report:
     return report
 
 
-def report_fields(mode: str = "audit", outcome: str = "pass") -> dict[str, object]:
+def report_fields(mode: ReportMode = "audit", outcome: ReportOutcome = "pass") -> dict[str, object]:
     return make_report(mode, outcome).document()
 
 
@@ -162,11 +171,12 @@ class LiveChecksTests(unittest.TestCase):
         self.assert_invocations(AUDIT_ARGV)
 
     def test_trusted_events_keep_both_reports_and_any_nonzero_status(self) -> None:
-        for event, audit_outcome, publication_outcome in (
+        cases: tuple[tuple[str, ReportOutcome, ReportOutcome], ...] = (
             ("push", "failure", "pass"),
             ("schedule", "pass", "incomplete"),
             ("workflow_dispatch", "failure", "superseded"),
-        ):
+        )
+        for event, audit_outcome, publication_outcome in cases:
             with self.subTest(event=event):
                 self.output.unlink(missing_ok=True)
                 self.invocations.unlink(missing_ok=True)
@@ -188,6 +198,57 @@ class LiveChecksTests(unittest.TestCase):
 
     def test_invalid_audit_does_not_block_valid_publication_or_forward_raw_bytes(self) -> None:
         self.reply("audit", b"untrusted raw bytes\n", status=1)
+        publication = line(report_fields("publication"))
+        self.reply("verify-publication", publication)
+
+        result = self.adapter({"GITHUB_EVENT_NAME": "push"})
+
+        self.assertEqual((result.returncode, result.stdout), (2, publication))
+        self.assertEqual(result.stderr, b"ERROR: audit returned no valid report\n")
+        self.assertEqual(self.output.read_bytes(), b"publication=" + publication)
+        self.assert_invocations(AUDIT_ARGV, PUBLICATION_ARGV)
+
+    def test_adapter_rejects_warning_exit_with_positive_bgp_and_unevaluated_rpki(self) -> None:
+        report = make_report(outcome="warning")
+        audit = line(dict(report.document(), stages=report.stages | {"rpki": "unevaluated"}))
+        self.reply("audit", audit, status=0)
+        publication = line(report_fields("publication"))
+        self.reply("verify-publication", publication)
+
+        result = self.adapter({"GITHUB_EVENT_NAME": "push"})
+
+        self.assertEqual((result.returncode, result.stdout), (2, publication))
+        self.assertEqual(result.stderr, b"ERROR: audit returned no valid report\n")
+        self.assertEqual(self.output.read_bytes(), b"publication=" + publication)
+        self.assert_invocations(AUDIT_ARGV, PUBLICATION_ARGV)
+
+    def test_adapter_forwards_incomplete_report_with_missing_required_rpki(self) -> None:
+        report = make_report(outcome="warning", skip_rpki=True)
+        audit = line(report.document())
+        self.reply("audit", audit, status=2)
+        publication = line(report_fields("publication"))
+        self.reply("verify-publication", publication)
+
+        result = self.adapter({"GITHUB_EVENT_NAME": "push"})
+
+        self.assertEqual(
+            (result.returncode, result.stdout, result.stderr), (2, audit + publication, b"")
+        )
+        self.assertEqual(
+            self.output.read_bytes(), b"audit=" + audit + b"publication=" + publication
+        )
+        self.assert_invocations(AUDIT_ARGV, PUBLICATION_ARGV)
+
+    def test_adapter_rejects_missing_rpki_marker_with_proven_rpki_failure(self) -> None:
+        report = make_report(outcome="warning", skip_rpki=True)
+        failure = {
+            "stage": "rpki",
+            "severity": "failure",
+            "code": "rpki-invalid-asn",
+            "prefix": "8.8.8.0/24",
+        }
+        audit = line(dict(report.document(), findings=[*report.findings, failure]))
+        self.reply("audit", audit, status=2)
         publication = line(report_fields("publication"))
         self.reply("verify-publication", publication)
 

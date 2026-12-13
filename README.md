@@ -46,7 +46,7 @@ This separate check contacts external services. Run it only with approval for ne
 
 The audit and publication commands emit one JSON line on stdout. The former `--json-report` file option has been removed. Automation should capture stdout and the exit status separately. Treat missing output as incomplete, never as a pass.
 
-No observed BGP routes is a warning, not proof of an outage or successful RPKI validation. The audit checks RIPEstat's status against its returned route authorisations. A conflicting response is incomplete; a confirmed invalid route can have both an origin and a length finding. See [routing outcomes](docs/adr/0002-independent-validation-and-publication.md#clarification-corroborating-route-evidence) and the [report contract](docs/adr/0008-live-reports.md).
+A valid BGP snapshot with no observed routes produces a warning. It does not prove an outage or successful RPKI validation. When routes are observed, missing RPKI results make the audit incomplete, even if another check only warned. A confirmed invalid route can have both an origin and a length finding. See [routing outcomes](docs/adr/0002-independent-validation-and-publication.md#clarification-corroborating-route-evidence) and the [report contract](docs/adr/0008-live-reports.md).
 
 ## Publication and Limitations
 
@@ -54,7 +54,7 @@ This repository publishes CRLF line endings. Independent feeds using LF remain r
 
 Live audits run on changes, on request and weekly (Saturday, 12:00 IST). Scheduling is best effort. Trusted runs maintain one tracking issue for warnings, failures and incomplete results. [Issue reporting](docs/adr/0003-issue-reconciliation.md) can fail independently of the audit. The separate Python maintenance workflow is configured to report release drift weekly in its job summary. It cannot upgrade the runtime or raise a geofeed incident.
 
-The geofeed remains unsigned. Plaintext WHOIS URL discovery, collector visibility and operator-supplied geographic truth remain explicit limitations. See [the current design and trust boundaries](docs/adr/0002-independent-validation-and-publication.md) for details.
+The geofeed remains unsigned. Missing RDAP geofeed links can permit WHOIS discovery; malformed link evidence cannot. Plaintext WHOIS, limited collector visibility and operator-supplied locations remain limitations. See [the current design and trust boundaries](docs/adr/0002-independent-validation-and-publication.md).
 
 ## For AI Agents
 

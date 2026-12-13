@@ -8,7 +8,6 @@ import ssl
 import urllib.parse
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
 
 from ip_geofeed.domain.common import BODY_LIMIT, no_duplicate_keys
 from ip_geofeed.networking.addresses import Target, dial, url_target
@@ -260,12 +259,12 @@ class Transport:
         )
 
 
-def decode_json(response: Response) -> dict[str, Any]:
+def decode_json(response: Response) -> dict[str, object]:
     """Require a successful JSON object with no duplicate keys; callers validate its schema."""
     if response.status != 200:
         raise FetchError("api-http-status")
     try:
-        value = json.loads(response.body, object_pairs_hook=no_duplicate_keys)
+        value: object = json.loads(response.body, object_pairs_hook=no_duplicate_keys)
         if not isinstance(value, dict):
             raise ValueError
     except ValueError, RecursionError:
