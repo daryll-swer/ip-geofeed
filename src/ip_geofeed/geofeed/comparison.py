@@ -33,8 +33,6 @@ def _arguments(command: str, argv: list[str]) -> _Arguments:
 
 def _read_base(args: _Arguments) -> bytes:
     if args.base is not None:
-        if not args.base.is_file():
-            raise InputError("base-file-unavailable")
         return read_bounded(args.base)
     return read_revision(args.base_revision or "")
 

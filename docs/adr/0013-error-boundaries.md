@@ -1,0 +1,45 @@
+# ADR 0013: Error and resource boundaries
+
+Date: 2026-12-13
+
+Status: Accepted. Clarifies [ADR 0002](0002-independent-validation-and-publication.md)
+and the [evidence contract](../evidence-contract.md).
+
+## Context
+
+A malformed IPv6 redirect raised a URL parser exception before the audit
+could return a report. Conversely, resolving `https:///moved` against a
+base URL silently reused that host and could yield an incorrect pass.
+A byte limit alone did not bound a blocking open of
+a FIFO. Adding the sizes of the candidate and delegated lists counted the
+same prefix twice before checking the discovery limit.
+
+## Decision
+
+Translate expected failures at the boundary that understands them. Do
+not catch arbitrary programming errors. Do not put remote values, file
+paths or exception text in a public report. An invalid redirect cannot
+establish that a publication is wrong. Return incomplete evidence, retain
+conclusive findings and continue independent checks within the deadline.
+Reject an explicit scheme or network-path reference missing its authority
+before joining it to the base URL. Keep ordinary relative redirects.
+Revalidate each allowed hop; never send a credential to a feed.
+
+Check the opened descriptor for candidate, comparison and policy input.
+Require regular files, reject final-component symlinks and avoid blocking
+on a FIFO. Preserve the byte limits and the distinction between unavailable
+input and a conclusively invalid file. A comparison baseline remains
+advisory. This does not provide a filesystem sandbox, protect ancestor
+directories or guarantee a deadline for a stalled filesystem.
+
+Count the distinct union of parsed row prefixes and explicit delegation
+prefixes. Reject more than 1,024 distinct prefixes before registry I/O.
+A nested prefix remains distinct. Shared work does not relax the rule
+against explicit rows in an independent delegation.
+
+## Consequences
+
+Test permitted, malformed and blocked redirects, including a subsequent
+independent URL. Test regular files, FIFO, symlink and size boundaries.
+Test 1,023, 1,024 and 1,025 distinct prefixes, both families and overlap.
+Keep the original network, geography, publication and delegation policies.

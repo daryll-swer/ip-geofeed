@@ -66,6 +66,11 @@ Geographic truth remains operator-reviewed. Code membership and successful publi
 
 ## Troubleshooting and Scope
 
+For input or resource errors, see [ADR 0013](docs/adr/0013-error-boundaries.md).
+Check file type before content. For discovery, count distinct candidate and
+delegation prefixes before diagnosing the scope limit. A malformed redirect
+is missing evidence, not proof of a byte mismatch. Do not relax URL policy.
+
 1. Validate the local file and policy, then run offline tests. Separate mandatory format errors from interoperability warnings. Preserve data while correcting confirmed errors.
 2. Inspect full APNIC range coverage, registration identity and applicable ancestor/child references. Distinguish missing RDAP links from malformed evidence (`malformed-rdap-network`); never use WHOIS to bypass the latter. Missing or contradictory identity is inconclusive. Do not infer ownership from BGP origin or a maintainer name alone.
 3. Inspect the selected publication outcome. An overridden parent must not substitute for a failed child feed. Report absent, unsafe, conflicting or unavailable references without bypassing them.

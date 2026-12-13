@@ -123,7 +123,15 @@ def _redirect_url(target: Target, result: Response, hop: int, *, fixed: bool) ->
         or any(char.isspace() for char in location)
     ):
         raise FetchError("unsafe-https-url")
-    return urllib.parse.urljoin(target.url, location)
+    try:
+        reference = urllib.parse.urlsplit(location)
+        # An explicit authority must not inherit the current host during joining.
+        if (reference.scheme or location.startswith("//")) and not reference.netloc:
+            raise FetchError("unsafe-https-url")
+        return urllib.parse.urljoin(target.url, location)
+    except ValueError:
+        # Malformed authorities can fail before per-hop validation.
+        raise FetchError("unsafe-https-url") from None
 
 
 class Transport:

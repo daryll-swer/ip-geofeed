@@ -177,6 +177,18 @@ def _prefix_selections(
     return choices
 
 
+def _candidate_prefixes(feed: Feed, policy: Policy) -> set[Network] | None:
+    remaining = MAX_CANDIDATES - len(feed.rows)
+    if remaining < 0:
+        return None
+    # Only exact identity reduces work. Nested prefixes and different families
+    # are still distinct; the explicit-row policy check runs during discovery.
+    additional = {prefix for prefix in policy.delegations if prefix not in feed.rows}
+    if len(additional) > remaining:
+        return None
+    return feed.rows.keys() | additional
+
+
 def discover(
     feed: Feed,
     policy: Policy,
@@ -187,17 +199,17 @@ def discover(
 ) -> Discovery:
     """Select references and report authority, consulting routes only for third-party leases."""
     report.add(_STAGE, "info", "geofeed-signature-not-verified")
-    selected: set[Selection] = set()
-    if len(feed.rows) + len(policy.delegations) > MAX_CANDIDATES:
+    prefixes = _candidate_prefixes(feed, policy)
+    if prefixes is None:
         report.add(_STAGE, "incomplete", "registry-query-count-limit")
         return Discovery(())
-    prefixes = feed.rows.keys() | set(policy.delegations)
     report.start(_STAGE, prefixes)
     try:
         own_registrant = evidence.as_registrant(deadline)
     except FetchError as exc:
         report.add(_STAGE, "incomplete", exc.code)
         return Discovery(())
+    selected: set[Selection] = set()
     delegated_spans = [Span.of(prefix) for prefix in policy.delegations]
     for prefix in sorted(prefixes, key=net_key):
         if deadline.clock.now() >= deadline.end:

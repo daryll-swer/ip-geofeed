@@ -6,11 +6,11 @@ Read [AGENTS.md](AGENTS.md), [architecture](ARCHITECTURE.md) and the applicable 
 
 Baseline: `f1e6417`, 334 test IDs. Four protected PRs, in sequence:
 
-1. **Implemented (phases 1-2):** [v3 evidence](docs/evidence-contract.md)
+1. **Verified (phases 1-2):** [v3 evidence](docs/evidence-contract.md)
    for both producers, the adapter and the publisher. Independent reviews
    found and rechecked fixes for clock contradictions and mixed attempts.
-2. **Pending (phases 3-4):** classify input and transport failures; enforce
-   the discovery cap on distinct work.
+2. **Implemented (phases 3-4):** [input and transport failures](docs/adr/0013-error-boundaries.md)
+   and the discovery cap on distinct work.
 3. **Pending (phase 5):** typed interfaces, structured diagnostics and
    stricter mypy gates.
 4. **Pending (phases 6-8):** invariant and mutation tests, one inventory,
@@ -22,11 +22,20 @@ validation, successful read-only audit and skipped writer before merging.
 Verify the accepted tree, both main workflows, external bytes and issue
 state on each PR before proceeding. Stop on discrepancies. No protection
 changes, history edits, experimental issues or changes to network data.
-Offline: 356 tests passed, retaining the 334 baseline identities. Mock
-recovery rejected impossible counts, stale clocks and cross-attempt
-handoffs; a valid two-hour delay remained eligible. Validation and
-comparison passed, as did all strict gates. Next: verify the protected
-PR and production before starting phases 3-4.
+Offline: the launcher rejected a FIFO without a writer. Malformed redirects
+returned incomplete and did not suppress independent requests. All six
+scope cases around the distinct limit passed. Review also caught URL
+resolution silently repairing a missing authority; three valid and seven
+invalid controls now classify correctly. All 371 tests and strict gates
+passed with the prior test identities retained. Next: verify the protected PR
+and accepted publication before starting phase 5.
+
+## Rollout evidence
+
+[PR #16](https://github.com/daryll-swer/ip-geofeed/pull/16) at `5450721`: 356 tests;
+[production](https://github.com/daryll-swer/ip-geofeed/actions/runs/49101441980)
+passed both v3 reports, 9 authority prefixes, 7 observed routes and
+1 managed publication. Both endpoints matched 425 bytes; `issue-unchanged`.
 
 ## PR #15: reliable publication revision checks
 
