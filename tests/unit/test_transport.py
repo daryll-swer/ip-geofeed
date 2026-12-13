@@ -5,7 +5,7 @@ import socket
 import ssl
 import threading
 import unittest
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from email.utils import formatdate
 from unittest.mock import MagicMock, Mock, patch
@@ -17,7 +17,8 @@ from ip_geofeed.github.client import ApiError, GitHubAPI, Operation
 from ip_geofeed.github.reporting import validate_report
 from ip_geofeed.networking.addresses import dial, resolve, url_target
 from ip_geofeed.networking.deadlines import Clock, Deadline, FetchError
-from ip_geofeed.networking.http import Reader, headers, read_body, retry_after_seconds
+from ip_geofeed.networking.http import Reader, headers, read_body
+from ip_geofeed.networking.protocol import parse_retry_after
 from ip_geofeed.networking.transport import GITHUB_TOKEN_LIMIT, GitHubWireError, Response, Transport
 from ip_geofeed.operations.audit import audit_feeds
 from ip_geofeed.publication.verification import verify_publication
@@ -38,9 +39,12 @@ def _http_wire(raw: bytes) -> MagicMock:
     return wire
 
 
-def _redirect_wire(location: str) -> MagicMock:
+def _redirect_wire(
+    location: str, status: int = 302, retry_after: tuple[str, ...] = ()
+) -> MagicMock:
+    delays = "".join(f"Retry-After: {delay}\r\n" for delay in retry_after)
     return _http_wire(
-        f"HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n".encode("ascii")
+        f"HTTP/1.1 {status} Redirect\r\nLocation: {location}\r\n{delays}\r\n".encode("ascii")
     )
 
 
@@ -154,6 +158,48 @@ class TransportTests(unittest.TestCase):
                 connect.assert_called_once()
                 sock.sendall.assert_called_once()
 
+    def test_public_redirect_delays_each_supported_status_without_replaying_source(self) -> None:
+        for status in (301, 302, 303, 307, 308):
+            for kind, delay in (
+                ("absent", 0),
+                ("seconds", 7),
+                ("imf", 11),
+                ("rfc850", 13),
+                ("asctime", 17),
+                ("invalid", 0),
+                ("duplicate-seconds", 0),
+                ("duplicate-date", 0),
+            ):
+                with self.subTest(status=status, kind=kind):
+                    timer = Timer()
+                    imf = formatdate(timer.clock.wall() + delay, usegmt=True)
+                    values = {
+                        "absent": (),
+                        "seconds": (str(delay),),
+                        "imf": (imf,),
+                        "rfc850": ("Saturday, 21-Nov-26 16:00:13 GMT",),
+                        "asctime": ("Sat Nov 21 16:00:17 2026",),
+                        "invalid": ("not-a-delay",),
+                        "duplicate-seconds": ("2", "3"),
+                        "duplicate-date": (imf, imf),
+                    }
+                    visits: list[tuple[str, float]] = []
+                    source = _redirect_wire(B_FEED, status, values[kind])
+
+                    def connect(
+                        host: str,
+                        *_args: object,
+                        clock: Timer = timer,
+                        seen: list[tuple[str, float]] = visits,
+                        redirect: MagicMock = source,
+                    ) -> MagicMock:
+                        seen.append((host, clock.tick))
+                        return redirect if host == "first.example" else _feed_wire()
+
+                    with patch("ip_geofeed.networking.transport.dial", side_effect=connect):
+                        self.assertEqual(Transport().get(A_FEED, timer.deadline).body, FEED)
+                    self.assertEqual(visits, [("first.example", 0), ("second.example", delay)])
+
     def test_public_transient_response_honours_retry_after_seconds(self) -> None:
         for status in (429, 503):
             with self.subTest(status=status):
@@ -179,6 +225,309 @@ class TransportTests(unittest.TestCase):
                 with patch("ip_geofeed.networking.transport.dial", side_effect=connect):
                     self.assertEqual(Transport().get(A_FEED, timer.deadline).body, FEED)
                 self.assertEqual(times, [0, 120])
+
+    def test_redirect_cooldown_covers_selected_and_source_but_not_independent_destination(
+        self,
+    ) -> None:
+        timer = Timer(7200)
+        wall_offset = 0.0
+        clock = Clock(timer.clock.now, timer.sleep, lambda: timer.clock.wall() + wall_offset)
+        visits: list[tuple[str, str, float]] = []
+        destination = "https://signed.example/old"
+        unrelated = "https://signed.example/other"
+        date = formatdate(clock.wall() + 10, usegmt=True)
+        rotated = False
+
+        def connect(host: str, *_args: object) -> MagicMock:
+            sock = _http_wire(b"")
+
+            def send(request: bytes) -> None:
+                path = request.split(b" ", 2)[1].decode("ascii")
+                visits.append((host, path, timer.tick))
+                if not rotated and host == "first.example":
+                    reply = _redirect_wire(B_FEED)
+                elif not rotated and host == "second.example":
+                    reply = _redirect_wire(destination, retry_after=(date,))
+                elif host == "first.example":
+                    reply = _redirect_wire("https://signed.example/new")
+                elif host == "alias.example":
+                    reply = _redirect_wire(destination)
+                else:
+                    reply = _feed_wire()
+                sock.recv.return_value = reply.recv.return_value
+
+            sock.sendall.side_effect = send
+            return sock
+
+        client = Transport()
+        with patch("ip_geofeed.networking.transport.dial", side_effect=connect):
+            for url in (A_FEED, A_FEED, B_FEED):
+                with self.subTest(url=url):
+                    with self.assertRaisesRegex(FetchError, "http-retry-after-budget-exceeded"):
+                        client.get(url, Deadline(clock, 10))
+                    rotated = True
+                    wall_offset = 86400
+            self.assertEqual(
+                visits,
+                [
+                    ("first.example", "/feed", 0),
+                    ("second.example", "/feed", 0),
+                ],
+            )
+            self.assertEqual(client.get(destination, Deadline(clock, 10), fixed=True).body, FEED)
+            self.assertEqual(
+                client.get("https://alias.example/feed", Deadline(clock, 10)).body, FEED
+            )
+            self.assertEqual(client.get(unrelated, Deadline(clock, 10)).body, FEED)
+            timer.sleep(10)
+            self.assertEqual(client.get(A_FEED, Deadline(clock, 20)).body, FEED)
+            self.assertEqual(
+                visits[-3:],
+                [
+                    ("signed.example", "/other", 0),
+                    ("first.example", "/feed", 10),
+                    ("signed.example", "/new", 10),
+                ],
+            )
+
+    def test_redirect_does_not_overwrite_a_destinations_own_longer_cooldown(self) -> None:
+        timer = Timer(7200)
+        client = Transport()
+        with patch(
+            "ip_geofeed.networking.transport.dial",
+            side_effect=[
+                _http_wire(b"HTTP/1.1 503 Busy\r\nRetry-After: 300\r\n\r\n"),
+                _redirect_wire(B_FEED, retry_after=("10",)),
+                _redirect_wire("https://signed.example/new"),
+                _feed_wire(),
+                _feed_wire(),
+            ],
+        ) as connect:
+            for url, budget in (
+                (B_FEED, timer.deadline),
+                (A_FEED, Deadline(timer.clock, 10)),
+                (B_FEED, timer.deadline),
+            ):
+                with (
+                    self.subTest(url=url),
+                    self.assertRaisesRegex(FetchError, "http-retry-after-budget-exceeded"),
+                ):
+                    client.get(url, budget)
+            self.assertEqual((connect.call_count, timer.tick), (2, 0))
+            timer.sleep(10)
+            with self.assertRaisesRegex(FetchError, "http-retry-after-budget-exceeded"):
+                client.get(B_FEED, timer.deadline)
+            self.assertEqual(client.get(A_FEED, timer.deadline).url, "https://signed.example/new")
+            timer.sleep(290)
+            self.assertEqual(client.get(B_FEED, timer.deadline).body, FEED)
+
+    def test_redirect_wait_preserves_attempt_and_operation_deadlines(self) -> None:
+        for outer, latency, values, succeeds in (
+            (12, 2, ("9",), True),
+            (12, 2, ("10",), False),
+            (900, 110, ("9",), True),
+            (900, 110, ("10",), True),
+            (600, 1, ("120",), True),
+            (7200, 0, ("7000",), False),
+            (7200, 0, ("9" * 5000,), False),
+        ):
+            with self.subTest(outer=outer, latency=latency, delay=values[0][:16]):
+                timer = Timer(outer)
+                source = _redirect_wire(B_FEED, retry_after=values)
+                raw: bytes = source.recv.return_value
+                source.recv.side_effect = Wire(raw, timer, delay=latency).recv
+                with patch(
+                    "ip_geofeed.networking.transport.dial", side_effect=[source, _feed_wire()]
+                ) as connect:
+                    client = Transport()
+                    if succeeds:
+                        self.assertEqual(client.get(A_FEED, timer.deadline).body, FEED)
+                        self.assertEqual(
+                            (connect.call_count, timer.tick), (2, latency + int(values[0]))
+                        )
+                    else:
+                        with self.assertRaisesRegex(FetchError, "http-retry-after-budget-exceeded"):
+                            client.get(A_FEED, timer.deadline)
+                        self.assertEqual((connect.call_count, timer.tick), (1, latency))
+
+    def test_redirect_wait_renewals_share_the_attempt_limit_without_replay(self) -> None:
+        for final, expected in (
+            ("/four", "http-retry-after-budget-exceeded"),
+            (A_FEED, "redirect-cycle"),
+        ):
+            with self.subTest(final=final):
+                timer = Timer(600)
+                replies = [
+                    _redirect_wire(location, retry_after=("120",))
+                    for location in ("/two", "/three", final)
+                ]
+                visits: list[tuple[float, float]] = []
+
+                def connect(
+                    _host: str,
+                    _port: int,
+                    attempt: Deadline,
+                    _context: ssl.SSLContext,
+                    clock: Timer = timer,
+                    sockets: list[MagicMock] = replies,
+                    seen: list[tuple[float, float]] = visits,
+                ) -> MagicMock:
+                    seen.append((clock.tick, attempt.end))
+                    response = sockets[len(seen) - 1]
+                    raw: bytes = response.recv.return_value
+                    response.recv.side_effect = Wire(raw, clock, delay=1).recv
+                    return response
+
+                with (
+                    patch("ip_geofeed.networking.transport.dial", side_effect=connect),
+                    self.assertRaisesRegex(FetchError, expected),
+                ):
+                    Transport().get(A_FEED, timer.deadline)
+                self.assertEqual(visits, [(0, 120), (121, 241), (242, 362)])
+                self.assertEqual(timer.tick, 243)
+
+    def test_redirect_delay_can_expire_while_recording_cooldowns(self) -> None:
+        timer = Timer()
+        ticks: Iterator[float] = iter(())
+        sleep = Mock(side_effect=timer.sleep)
+
+        def wall() -> float:
+            nonlocal ticks
+            ticks = iter((0.0, 0.0005, 0.002))
+            return 1795276800.999
+
+        def now() -> float:
+            timer.tick = next(ticks, timer.tick)
+            return timer.tick
+
+        clock = Clock(now, sleep, wall)
+        with patch(
+            "ip_geofeed.networking.transport.dial",
+            side_effect=[
+                _redirect_wire(B_FEED, retry_after=("Sat, 21 Nov 2026 16:00:01 GMT",)),
+                _feed_wire(),
+            ],
+        ) as connect:
+            self.assertEqual(Transport().get(A_FEED, Deadline(clock, 30)).body, FEED)
+        self.assertEqual((connect.call_count, timer.tick), (2, 0.002))
+        sleep.assert_not_called()
+
+    def test_clients_share_wire_retry_after_parsing_but_not_malformed_policy(self) -> None:
+        for fields, public_tick, github_tick in (
+            (b"Retry-After: 7\r\n", 7, 7),
+            (b"Retry-After: Sat, 21 Nov 2026 16:00:07 GMT\r\n", 7, 7),
+            (b"Retry-After: Saturday, 21-Nov-26 16:00:07 GMT\r\n", 7, 7),
+            (b"Retry-After: Sat Nov 21 16:00:07 2026\r\n", 7, 7),
+            (b"Retry-After: 2\r\nRetry-After: 3\r\n", 1, None),
+            (b"Retry-After: \r\n", 1, None),
+            (b"", 1, 60),
+        ):
+            with self.subTest(fields=fields):
+                raw = b"HTTP/1.1 429 Busy\r\n" + fields + b"\r\n"
+                timer = Timer(120)
+                public = _http_wire(raw)
+                feed = _feed_wire()
+                with patch("ip_geofeed.networking.transport.dial", side_effect=[public, feed]):
+                    self.assertEqual(Transport().get(A_FEED, timer.deadline).body, FEED)
+                self.assertEqual(timer.tick, public_tick)
+                self.assertNotIn(b"Authorization:", public.sendall.call_args.args[0])
+
+                timer = Timer(120)
+                auth = _http_wire(raw)
+                api = GitHubAPI(Transport(), "synthetic", timer.deadline, Mock())
+                with patch(
+                    "ip_geofeed.networking.transport.dial", side_effect=[auth, _feed_wire()]
+                ) as connect:
+                    if github_tick is None:
+                        with self.assertRaisesRegex(ApiError, "github-backoff-budget-exceeded"):
+                            api.get(Operation.RUN, "/repos/a/b/actions/runs/1")
+                        self.assertEqual((connect.call_count, timer.tick), (1, 0))
+                    else:
+                        reply = api.get(Operation.RUN, "/repos/a/b/actions/runs/1")
+                        self.assertEqual((reply.receipt.attempt, timer.tick), (2, github_tick))
+                self.assertEqual(
+                    {call.args[0] for call in connect.call_args_list}, {"api.github.com"}
+                )
+                self.assertIn(
+                    b"Authorization: Bearer synthetic\r\n", auth.sendall.call_args.args[0]
+                )
+
+    def test_public_cooldown_does_not_affect_github_or_replay_a_write(self) -> None:
+        timer = Timer(120)
+        client = Transport()
+        path = "/repos/a/b/issues"
+        auth = GitHubAPI(client, "synthetic", timer.deadline, Mock())
+        public = _redirect_wire("https://external.example/", retry_after=("600",))
+        redirect = _redirect_wire("https://external.example/", retry_after=("600",))
+        write = _http_wire(b"HTTP/1.1 503 Busy\r\nRetry-After: 600\r\n\r\n")
+        independent = _feed_wire()
+        with patch(
+            "ip_geofeed.networking.transport.dial",
+            side_effect=[public, redirect, write, independent],
+        ) as connect:
+            with self.assertRaisesRegex(FetchError, "http-retry-after-budget-exceeded"):
+                client.get("https://api.github.com" + path, timer.deadline)
+            with self.assertRaisesRegex(ApiError, "status=302 attempt=1 throttle=none"):
+                auth.get(Operation.ISSUES, path)
+            with self.assertRaisesRegex(
+                ApiError, "status=503 attempt=1 throttle=retry-after"
+            ) as err:
+                auth.write(Operation.CREATE, path, {"title": "fixture"})
+            self.assertTrue(err.exception.ambiguous)
+            self.assertEqual(
+                client.get("https://api.github.com/elsewhere", timer.deadline).body, FEED
+            )
+        self.assertEqual(timer.tick, 0)
+        self.assertEqual([call.args[0] for call in connect.call_args_list], ["api.github.com"] * 4)
+        write.sendall.assert_called_once()
+        self.assertIn(b"Authorization: Bearer synthetic\r\n", write.sendall.call_args.args[0])
+        for sock in (public, independent):
+            self.assertNotIn(b"Authorization:", sock.sendall.call_args.args[0])
+
+    def test_retry_after_parser_distinguishes_invalid_missing_and_unaffordable(self) -> None:
+        wall = Timer().clock.wall()
+        controls: tuple[tuple[str | None, float | str], ...] = (
+            (None, "absent"),
+            ("", "malformed"),
+            ("+4", "malformed"),
+            ("4.0", "malformed"),
+            ("2, 3", "malformed"),
+            ("Sun, 29 Feb 2026 16:00:00 GMT", "malformed"),
+            ("xxx, 21 Nov 2026 16:00:00 GMT", "malformed"),
+            ("Sat, 21 Nov 2026 16:00:02 +0000", "malformed"),
+            ("Sat Nov  6 08:49:37 1994", 0.0),
+            ("00" + "7", 7.0),
+            ("0" * 5000 + "1", 1.0),
+            ("9007199254740993", 9007199254740994.0),
+            ("9" * 5000, float("inf")),
+        )
+        for value, expected in controls:
+            with self.subTest(value=value[:40] if value is not None else value):
+                self.assertEqual(parse_retry_after(value, wall), expected)
+        self.assertEqual(
+            parse_retry_after("Saturday, 21-Nov-26 16:00:13 GMT", float("inf")), float("inf")
+        )
+        end = datetime(9999, 1, 1, tzinfo=UTC).timestamp()
+        self.assertEqual(
+            parse_retry_after("Thursday, 01-Jan-20 00:00:00 GMT", end),
+            (datetime(9620, 1, 1, tzinfo=UTC) - datetime(9599, 1, 1, tzinfo=UTC)).total_seconds(),
+        )
+
+    def test_retry_after_rfc850_uses_the_full_rolling_boundary(self) -> None:
+        wall = Timer().clock.wall()
+        threshold = datetime(2076, 11, 21, 16, tzinfo=UTC).timestamp()
+        for value, wait in (
+            ("Saturday, 21-Nov-76 15:59:59 GMT", threshold - wall - 1),
+            ("Saturday, 21-Nov-76 16:00:00 GMT", threshold - wall),
+            ("Saturday, 21-Nov-76 16:00:01 GMT", 0),
+            ("Sunday, 22-Nov-76 00:00:00 GMT", 0),
+            ("Sunday, 29-Feb-04 00:00:00 GMT", 0),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(parse_retry_after(value, wall), wait)
+        exact = "Saturday, 21-Nov-76 16:00:00 GMT"
+        self.assertEqual(parse_retry_after(exact, wall - 0.5), 0)
+        self.assertEqual(parse_retry_after(exact, wall + 0.5), threshold - wall - 0.5)
 
     def test_retry_after_http_date_persists_at_redirect_target_without_long_sleeps(self) -> None:
         timer = Timer(7200)
@@ -225,11 +574,11 @@ class TransportTests(unittest.TestCase):
         now = datetime(2026, 1, 1, tzinfo=UTC).timestamp()
         future = datetime(2069, 11, 6, 8, 49, 37, tzinfo=UTC)
         self.assertEqual(
-            retry_after_seconds("Wednesday, 06-Nov-69 08:49:37 GMT", now),
+            parse_retry_after("Wednesday, 06-Nov-69 08:49:37 GMT", now),
             future.timestamp() - now,
         )
-        self.assertEqual(retry_after_seconds("Tuesday, 06-Nov-94 08:49:37 GMT", now), 0)
-        self.assertIsNone(retry_after_seconds("Wed, 06 Nov 2069 08:49:37 GMT, 0", now))
+        self.assertEqual(parse_retry_after("Tuesday, 06-Nov-94 08:49:37 GMT", now), 0)
+        self.assertEqual(parse_retry_after("Wed, 06 Nov 2069 08:49:37 GMT, 0", now), "malformed")
 
     def test_rejects_credentials_special_ranges_and_ports_before_dial(self) -> None:
         for url in (
@@ -354,26 +703,61 @@ class TransportTests(unittest.TestCase):
                 request.assert_called_once()
 
     def test_invalid_ipv6_location_is_permanent_but_fixed_redirect_has_priority(self) -> None:
-        client = Transport()
         for location, fixed, code in (
             (MALFORMED_LOCATION, False, "unsafe-https-url"),
             ("//[not-ipv6]/feed", False, "unsafe-https-url"),
             ("https://[::1]/", False, "non-public-address"),
+            ("https://second.example:8443/", False, "unapproved-https-port"),
+            (A_FEED, False, "redirect-cycle"),
             (MALFORMED_LOCATION, True, "redirect-not-allowed"),
         ):
             with (
                 self.subTest(location=location, fixed=fixed),
                 patch(
-                    "ip_geofeed.networking.transport.dial", return_value=_redirect_wire(location)
+                    "ip_geofeed.networking.transport.dial",
+                    return_value=_redirect_wire(location, retry_after=("600",)),
                 ) as connect,
             ):
                 timer = Timer()
                 with self.assertRaises(FetchError) as caught:
-                    client.get(A_FEED, timer.deadline, fixed=fixed)
+                    Transport().get(A_FEED, timer.deadline, fixed=fixed)
                 self.assertEqual(caught.exception.code, code)
                 self.assertFalse(caught.exception.transient)
                 self.assertEqual(timer.tick, 0)
                 connect.assert_called_once()
+
+    def test_rejected_redirect_records_cooldown_without_waiting_or_contacting_destination(
+        self,
+    ) -> None:
+        for location, code in (
+            (B_FEED, "redirect-cycle"),
+            ("https://[::1]/", "non-public-address"),
+            (MALFORMED_LOCATION, "unsafe-https-url"),
+        ):
+            with self.subTest(location=location):
+                timer = Timer()
+                client = Transport()
+                with patch(
+                    "ip_geofeed.networking.transport.dial",
+                    side_effect=[
+                        _redirect_wire(B_FEED),
+                        _redirect_wire(location, retry_after=("120",)),
+                        _feed_wire(),
+                        _feed_wire(),
+                    ],
+                ) as connect:
+                    with self.assertRaisesRegex(FetchError, f"^{code}$"):
+                        client.get(A_FEED, timer.deadline)
+                    self.assertEqual((connect.call_count, timer.tick), (2, 0))
+                    timer.sleep(60)
+                    for url in (A_FEED, B_FEED):
+                        with self.assertRaisesRegex(FetchError, "http-retry-after-budget-exceeded"):
+                            client.get(url, Deadline(timer.clock, 120))
+                    self.assertEqual((connect.call_count, timer.tick), (2, 60))
+                    timer.sleep(60)
+                    for url in (A_FEED, B_FEED):
+                        self.assertEqual(client.get(url, timer.deadline).body, FEED)
+                    self.assertEqual((connect.call_count, timer.tick), (4, 120))
 
     def test_explicit_redirect_authority_must_not_be_repaired(self) -> None:
         client = Transport()

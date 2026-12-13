@@ -47,6 +47,7 @@ CANONICAL = {
     "geofeed.scope": "revision_obligations",
     "networking.deadlines": "FetchError Clock Deadline",
     "networking.addresses": "Target url_target resolve dial",
+    "networking.protocol": "RetryAfter parse_retry_after",
     "networking.transport": "Transport Response decode_json GitHubWireError validate_github_token TRANSIENT",
     "authority.evidence": "Evidence",
     "authority.discovery": "Selection Discovery discover",
@@ -340,6 +341,16 @@ class ArchitectureTests(unittest.TestCase):
             tuple(TopologicalSorter(graph).static_order())
         except CycleError as exc:
             self.fail(f"checkout import cycle: {exc.args[1]}")
+
+    def test_http_retry_after_protocol_is_shared_and_stdlib_only(self) -> None:
+        module = "ip_geofeed.networking.protocol"
+        self.assertLessEqual(
+            {name.partition(".")[0] for _, name in self.dependencies[module]},
+            sys.stdlib_module_names,
+        )
+        for caller in ("ip_geofeed.networking.transport", "ip_geofeed.github.client"):
+            with self.subTest(caller=caller):
+                self.assertIn(module, {name for _, name in self.dependencies[caller]})
 
     def test_site_free_commands_only_reach_stdlib_and_checkout_package(self) -> None:
         deps = self.dependencies

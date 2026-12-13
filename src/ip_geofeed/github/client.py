@@ -5,11 +5,11 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
-from email.utils import parsedate_to_datetime
 from enum import Enum
 
 from ip_geofeed.domain.common import load_json, object_fields
 from ip_geofeed.networking.deadlines import Deadline, FetchError
+from ip_geofeed.networking.protocol import parse_retry_after
 from ip_geofeed.networking.transport import (
     TRANSIENT,
     GitHubWireError,
@@ -87,17 +87,9 @@ def positive_int(value: object) -> int:
     return value
 
 
-def seconds(value: str, wall: float, *, retry_after: bool = False) -> float:
-    """Convert a throttle header to a safe delay in seconds."""
+def _reset_delay(value: str, wall: float) -> float:
     if re.fullmatch(r"[0-9]{1,12}", value):
-        return float(value) if retry_after else max(0.0, int(value) - wall)
-    if retry_after:
-        try:
-            date = parsedate_to_datetime(value)
-            if date.tzinfo is not None:
-                return max(0.0, date.timestamp() - wall)
-        except ValueError, TypeError, OverflowError, OSError:
-            return float("inf")
+        return max(0.0, int(value) - wall)
     return float("inf")  # A malformed limit must not make the client retry sooner.
 
 
@@ -187,7 +179,7 @@ class GitHubAPI:
         after = fields.get("retry-after")
         if fields.get("x-ratelimit-remaining") == "0":
             reset = fields.get("x-ratelimit-reset")
-            delay = seconds(reset, wall) if reset is not None else (60 if after is None else 0)
+            delay = _reset_delay(reset, wall) if reset is not None else (60 if after is None else 0)
             kind = "primary"
         elif status == 429 or (status == 403 and (after is not None or secondary_limit(body))):
             kind, delay = "secondary", (60 * 2 ** (attempt - 1) if after is None else 0)
@@ -195,7 +187,11 @@ class GitHubAPI:
             kind, delay = "retry-after", 0
         else:
             return "none", 0
-        server_delay = seconds(after, wall, retry_after=True) if after is not None else 0
+        parsed = parse_retry_after(after, wall)
+        # Unlike public HTTPS, GitHub treats a malformed throttle as unpayable.
+        server_delay = (
+            float("inf") if parsed == "malformed" else 0 if parsed == "absent" else parsed
+        )
         return kind, max(delay, server_delay)
 
     def get(

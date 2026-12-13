@@ -79,6 +79,8 @@ both the selected URL and the throttled destination, so rotating a
 redirect target cannot bypass the delay on a later poll. This is not
 a host-wide or cross-job limit. Keep authenticated
 GitHub throttling separate. These are local resource and retry policies.
+[ADR 0019](0019-http-retry-semantics.md) extends the delay rule to
+redirects and shares HTTP date interpretation with GitHub.
 
 ## Verification and rollback
 

@@ -266,6 +266,30 @@ class PublisherTests(unittest.TestCase):
                     [call.kwargs["method"] for call in self.exchange.call_args_list], methods
                 )
 
+    def test_read_retry_uses_the_rolling_http_year_not_the_email_pivot(self) -> None:
+        for value, allowed in (
+            ("Thursday, 01-Jan-71 00:00:00 GMT", False),
+            ("Friday, 01-Jan-21 00:00:00 GMT", True),
+        ):
+            with self.subTest(value=value):
+                timer = Timer(120)
+                wire = Mock()
+                wire.github_exchange.side_effect = [
+                    http(429, {"retry-after": value}),
+                    response([]),
+                ]
+                api = GitHubAPI(wire, "synthetic-credential", timer.deadline, Mock())
+                if allowed:
+                    reply = api.get(Operation.ISSUES, PATH)
+                    self.assertEqual((reply.receipt.attempt, timer.tick), (2, 1))
+                else:
+                    with self.assertRaisesRegex(
+                        ApiError, "backoff-budget-exceeded.*status=429 attempt=1 throttle=secondary"
+                    ):
+                        api.get(Operation.ISSUES, PATH)
+                    self.assertEqual(timer.tick, 0)
+                    wire.github_exchange.assert_called_once()
+
     def test_read_retry_honours_later_of_retry_after_and_primary_reset(self) -> None:
         self.exchange.side_effect = [
             http(

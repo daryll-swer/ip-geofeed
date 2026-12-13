@@ -5,8 +5,6 @@ from __future__ import annotations
 import re
 import zlib
 from dataclasses import dataclass
-from datetime import UTC, datetime
-from email.utils import parsedate_to_datetime
 
 from ip_geofeed.networking.addresses import BUFFER, ReadSocket, recv_bounded
 from ip_geofeed.networking.deadlines import Deadline, FetchError
@@ -17,39 +15,6 @@ TOKEN = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 SINGLE_HEADERS = frozenset(
     {"location", "transfer-encoding", "content-length", "content-encoding", "etag", "last-modified"}
 )
-_HTTP_DATE = re.compile(
-    r"(?:[A-Za-z]{3}, [0-9]{2} [A-Za-z]{3} [0-9]{4} (?:[0-9]{2}:){2}[0-9]{2} GMT"
-    r"|[A-Za-z]{6,9}, [0-9]{2}-[A-Za-z]{3}-(?P<short_year>[0-9]{2}) (?:[0-9]{2}:){2}[0-9]{2} GMT"
-    r"|[A-Za-z]{3} [A-Za-z]{3} (?: [0-9]|[0-9]{2}) (?:[0-9]{2}:){2}[0-9]{2} [0-9]{4})"
-)
-
-
-def retry_after_seconds(value: str, wall: float) -> float | None:
-    """Return an HTTP delay, distinguishing absent or invalid values from long waits."""
-    if re.fullmatch(r"[0-9]+", value):
-        return float(value)
-    match = _HTTP_DATE.fullmatch(value)
-    if not match:
-        return None
-    try:
-        date = parsedate_to_datetime(value)
-        if date.tzinfo is None:
-            date = date.replace(tzinfo=UTC)
-        if match["short_year"]:
-            # HTTP's obsolete date uses a rolling 50-year rule, not email's fixed pivot.
-            now = datetime.fromtimestamp(wall, UTC)
-            limit = now.year + 50
-            year = limit - (limit - int(match["short_year"])) % 100
-            if year == limit and (date.month, date.day, date.time()) > (
-                now.month,
-                now.day,
-                now.time(),
-            ):
-                year -= 100
-            date = date.replace(year=year)
-        return max(0.0, date.timestamp() - wall)
-    except ValueError, TypeError, OverflowError, OSError:
-        return None
 
 
 class Reader:

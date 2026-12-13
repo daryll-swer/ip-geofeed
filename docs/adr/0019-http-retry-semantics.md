@@ -1,0 +1,73 @@
+# ADR 0019: One HTTP retry clock interpretation
+
+Date: 2026-12-13
+
+Status: Accepted. Extends [ADR 0017](0017-final-evidence-and-http.md)
+to redirects and supersedes separate date parsing for GitHub.
+
+## Context
+
+All five supported redirects followed a delayed Location immediately
+in offline tests. At a November 2026 wall time, the public reader
+resolved a two-digit year of 71 to 2071. The GitHub reader used
+an email parser's fixed pivot and treated the delay as expired.
+
+## Decision
+
+Interpret decimal seconds and the three [HTTP date forms](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.7)
+once, using the wall clock at receipt. The obsolete two-digit year
+rolls back a century only beyond the full 50-year boundary. Convert
+valid delays to monotonic scheduling decisions. Validate weekday
+spelling but use the calendar date for arithmetic. A disagreement
+with the weekday does not override a valid date. A large delay is
+not permission to contact the destination at the local time limit.
+
+For 301, 302, 303, 307 and 308 validate the next URL and redirect
+policy before waiting. Respect [Retry-After](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3)
+before the next request, including across a later poll through a
+different destination. Do not sleep through the remaining budget.
+Record the selected URL and responding hop's delay on receipt.
+Reject a prohibited, cyclic or malformed target without sleeping;
+the rejection does not cancel the responder's cooldown. A redirect instructs
+this client to delay following that Location. It must not give the
+responding server authority to block independent requests to another
+URL. A destination which itself returns a transient error can impose
+its own delay. Cooldowns are per transport, not host-wide or shared
+across workflow runs.
+
+For overlapping delays keep the latest expiry, even if an earlier
+request ran out of time. A decimal too large to schedule is still
+a valid instruction: retain the block, do not fall back to a retry.
+Diagnose `http-retry-after-budget-exceeded` separately from
+`redirect-not-allowed` or a confirmed content mismatch.
+
+Absent and malformed fields are distinct parser results. Repeated
+values are not lists of valid delays. Public transient errors keep
+ordinary backoff; a redirect without a usable delay may proceed
+after validation. Neither case treats invalid syntax as a valid zero.
+Bound each active attempt to 120 seconds. If the wait cannot fit
+this attempt, but is at most 120 seconds and fits the operation,
+wait against the operation deadline, then start another I/O attempt
+at the validated destination. Charge it to the same three-attempt
+limit. Preserve visited URLs and redirect count. For instance, a
+120-second delay received at second 1 can start another attempt at
+second 121 only if the operation deadline is strictly later.
+Restarting at the original URL can repeat the same delay forever.
+Never extend the operation. If no budget remains, stop with missing evidence.
+Delays over 120 seconds are deliberately unsupported within one
+acquisition. Later polls still respect the cooldown. They do not
+reuse a pending Location, so a persistent over-limit redirect can
+remain unverifiable even across a long publication window.
+These choices are local policy, not additional HTTP requirements.
+
+GitHub retains its fixed origin, reset timestamps, throttle policy
+and read budget. Malformed server instructions cannot shorten its
+wait. A write gets one attempt; use [read-back](0003-issue-reconciliation.md)
+if its outcome is uncertain. Only protocol parsing is shared.
+
+## Verification
+
+Use fragmented synthetic replies and independently controlled clocks.
+Test exact boundary seconds, rotating and forbidden targets, repeated
+fields, overflows and insufficient budgets. Check public and authenticated
+clients separately. Roll back both callers and the parser together.

@@ -25,12 +25,18 @@ WHOIS precedence, bounded interim HTTP responses, public retry delays
 and the final revision check. These decisions do not change the v3
 report format or the authenticated publisher's retry policy.
 
+[ADR 0019](docs/adr/0019-http-retry-semantics.md) separates protocol
+parsing in `networking/protocol.py` from scheduling. Public redirects and transient responses use
+the transport's monotonic deadlines. GitHub consumes the same delay
+syntax but owns authentication, throttle classification and write
+reconciliation. A shared parser does not grant redirect permission.
+
 [ADR 0013](docs/adr/0013-error-boundaries.md) covers regular-file inputs,
 malformed redirects and the 1,024-prefix limit on the distinct union of
 candidate and delegation scopes. Sharing a lookup does not authorise a row.
 
 1. The required `validate` job checks candidate and policy independently of historical availability. Compare semantic rows only when both inputs are usable. Do not confuse this with the accepted-byte check. See [ADR 0007](docs/adr/0007-independent-comparison.md).
-2. Unprivileged live checks discover URLs from APNIC, not documentation. Check public DNS answers and pin the address for each connection, including redirect targets. Bound DNS to 12 seconds, headers to 64 KiB and bodies to 20 MiB. Allow five redirects and up to three transient attempts of 120 seconds within the outer budget. Ordinary audit: 15 minutes. Managed publication: two hours. Preserve incomplete and superseded outcomes. See [ADR 0002](docs/adr/0002-independent-validation-and-publication.md).
+2. Unprivileged live checks discover URLs from APNIC, not documentation. Check public DNS answers and pin the address for each connection, including redirect targets. Bound DNS to 12 seconds, headers to 64 KiB and bodies to 20 MiB. Allow five redirects and up to three 120-second I/O attempts shared by retries and delayed redirect continuations within the outer budget. Ordinary audit: 15 minutes. Managed publication: two hours. Preserve incomplete and superseded outcomes. See [ADR 0002](docs/adr/0002-independent-validation-and-publication.md).
 3. Treat JSON reports as untrusted input. The trusted main publisher alone receives issue-write capability. It uses a fixed GitHub origin, 120 seconds overall, 30 seconds per exchange and at most three eligible read attempts. Recheck freshness before mutations, send once, reconcile uncertain outcomes by reading. There is no atomic transaction with GitHub branch state. See [ADR 0003](docs/adr/0003-issue-reconciliation.md).
 4. Release drift is a separate maintenance finding. Never classify it as a network incident.
 
