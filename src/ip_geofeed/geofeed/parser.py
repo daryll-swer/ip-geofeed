@@ -1,19 +1,15 @@
 """Pure parsing of managed and independent feed bytes."""
 
-import csv
-import io
 import re
-import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from ip_geofeed.domain.common import BODY_LIMIT, InputError
-from ip_geofeed.domain.networks import Network, network
+from ip_geofeed.domain.common import InputError
+from ip_geofeed.domain.networks import Network
 from ip_geofeed.geofeed.geography import known_country, known_subdivision
+from ip_geofeed.geofeed.records import Warnings, feed_records
 
 type Location = tuple[str, str, str, str]
-type _Warnings = list[tuple[str, int]]
-_CSV_FIELD = re.compile(r'(?:"(?:[^"]|"")*"|[^,"]*)(?=,|$)')
 
 
 @dataclass(frozen=True)
@@ -22,48 +18,6 @@ class Feed:
 
     rows: dict[Network, Location]
     warnings: tuple[tuple[str, int], ...]
-
-
-def _decode(raw: bytes, own: bool) -> tuple[str, bool]:
-    if len(raw) > BODY_LIMIT:
-        raise InputError("input-size-limit", severity="incomplete")
-    if raw.startswith(b"\xef\xbb\xbf"):
-        raise InputError("utf8-bom")
-    try:
-        content = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        raise InputError("invalid-utf8") from None
-    without_crlf = raw.replace(b"\r\n", b"")
-    if b"\r" in without_crlf:
-        raise InputError("bare-cr")
-    lf_only = b"\n" in without_crlf
-    if own and lf_only:
-        raise InputError("publication-requires-crlf")
-    return content, lf_only
-
-
-def _fields(value: str, number: int, warnings: _Warnings) -> list[str]:
-    if len(value) > 128 * 1024:
-        raise InputError("record-size-limit", line=number, severity="incomplete")
-    if any(unicodedata.category(char) == "Cc" for char in value):
-        raise InputError("control-character", line=number)
-    try:
-        # csv.reader accepts stray quotes inside unquoted fields.
-        pos = 0
-        while pos < len(value):
-            field = _CSV_FIELD.match(value, pos)
-            if field is None:
-                raise csv.Error
-            pos = field.end() + 1
-        fields = next(csv.reader([value], strict=True))
-    except csv.Error:
-        raise InputError("invalid-csv", line=number) from None
-    if len(fields) < 5:
-        warnings.append(("omitted-fields", number))
-    elif len(fields) > 5:
-        # RFC 8805 requires consumers to ignore future fields.
-        warnings.append(("extra-fields-ignored", number))
-    return (fields + [""] * 5)[:5]
 
 
 def _normalise_codes(country: str, region: str, number: int) -> tuple[str, str]:
@@ -75,7 +29,7 @@ def _normalise_codes(country: str, region: str, number: int) -> tuple[str, str]:
     return country.upper(), region.upper()
 
 
-def _location(location: Location, number: int, warnings: _Warnings) -> Location:
+def _location(location: Location, number: int, warnings: Warnings) -> Location:
     country, region, city, postal = location
     country, region = _normalise_codes(country, region, number)
     if country == "ZZ" and not (region or city or postal):
@@ -92,39 +46,12 @@ def _location(location: Location, number: int, warnings: _Warnings) -> Location:
     return country, region, city, postal
 
 
-def _prefix(
-    prefix: str, number: int, rows: dict[Network, Location], warnings: _Warnings
-) -> Network:
-    try:
-        key = network(prefix.strip())
-    except ValueError:
-        raise InputError("invalid-prefix", line=number) from None
-    if key in rows:
-        raise InputError("duplicate-prefix", line=number)
-    if len(rows) >= 500_000:
-        raise InputError("row-count-limit", severity="incomplete")
-    if prefix != str(key) and key.version == 6 and "/" in prefix:
-        warnings.append(("noncanonical-ipv6", number))
-    return key
-
-
 def parse_feed(raw: bytes, *, own: bool, check_budget: Callable[[], float] | None = None) -> Feed:
     """Parse bytes; managed feeds require CRLF and a budget callback may stop parsing."""
-    content, lf_only = _decode(raw, own)
     rows: dict[Network, Location] = {}
-    warnings: _Warnings = [("lf-line-ending", 0)] if lf_only else []
-    for number, physical in enumerate(io.StringIO(content, newline="\n"), 1):
-        if check_budget is not None and number % 128 == 1:
-            check_budget()
-        line = physical.removesuffix("\n").removesuffix("\r")
-        value = line.partition("#")[0]
-        if not value.strip():
-            continue
-        prefix, country, region, city, postal = _fields(value, number, warnings)
-        key = _prefix(prefix, number, rows, warnings)
-        rows[key] = _location((country, region, city, postal), number, warnings)
-    if not rows:
-        raise InputError("empty-feed")
-    if check_budget is not None:
-        check_budget()
+    warnings: Warnings = []
+    for number, key, location in feed_records(
+        raw, own=own, warnings=warnings, check_budget=check_budget
+    ):
+        rows[key] = _location(location, number, warnings)
     return Feed(rows, tuple(warnings))

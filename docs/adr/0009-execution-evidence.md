@@ -6,6 +6,8 @@ Status: Accepted. Supersedes the v1 completion and validation rules in
 [ADR 0008](0008-live-reports.md).
 [ADR 0012](0012-evidence-integrity.md) supersedes the v2 envelope version
 and observation format. The decision table below still applies.
+[ADR 0015](0015-authority-scope.md) requires independent input corroboration
+before the authority counts below can support recovery.
 
 ## Decision
 

@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
 from ip_geofeed.authority.discovery import Discovery, Selection
+from ip_geofeed.authority.registration import Registration
 from ip_geofeed.authority.routing import Observation
 from ip_geofeed.domain.networks import Span, network
 from ip_geofeed.domain.observations import ObservationEvidence
@@ -34,7 +35,7 @@ from ip_geofeed.github.issues import (
     TrackingIssue,
     main,
 )
-from ip_geofeed.github.reporting import issue_lines, validate_report
+from ip_geofeed.github.reporting import decode_report, validate_report
 from ip_geofeed.networking.deadlines import Clock, Deadline
 from ip_geofeed.networking.transport import Response
 from ip_geofeed.operations.audit import audit
@@ -47,6 +48,7 @@ from tests.support import (
     bind_fixture,
     complete_discovery,
     complete_work,
+    issue_lines,
     reconcile_fixture,
     report_fixture,
     report_json,
@@ -76,11 +78,107 @@ def discover_url(url: str, report: Report) -> Discovery:
 
 
 class PublicationTests(unittest.TestCase):
+    def test_late_feed_oserror_returns_receiver_valid_incomplete_report(self) -> None:
+        prefix = network("8.8.8.0/24")
+        registration = Registration(Span.of(prefix), "ORG-OWNER", (URL,))
+        with (
+            patch(
+                "ip_geofeed.operations.publication.load_policy",
+                return_value=Policy((), frozenset()),
+            ),
+            patch("ip_geofeed.operations.publication.read_bounded", return_value=EXPECTED),
+            patch("ip_geofeed.operations.publication.Evidence") as evidence,
+            patch("ip_geofeed.networking.transport.Transport.get", side_effect=OSError) as fetch,
+            redirect_stdout(StringIO()) as stdout,
+        ):
+            provider = evidence.return_value
+
+            def bind(transport: object, _asn: int) -> object:
+                provider.transport = transport
+                return provider
+
+            evidence.side_effect = bind
+            provider.observations.return_value = Observation(
+                (prefix,), ObservationEvidence(OBSERVATION_TIME, OBSERVATION_TIME, 1, 1, 1, 1)
+            )
+            provider.rpki.return_value = "invalid-length"
+            provider.as_registrant.return_value = "ORG-OWNER"
+            provider.ranges.return_value = ([registration], registration)
+            self.assertEqual(run_live_check("audit", ["--revision", REVISION]), 2)
+            raw = stdout.getvalue()
+            decoded = decode_report(raw, "audit", REVISION)
+            self.assertEqual(decoded.outcome, "incomplete")
+            self.assertEqual(decoded.stages["authority"].work, Work(1, 1, 1))
+            self.assertEqual(decoded.stages["feeds"].work, Work(1, 1, 0))
+            self.assertIn(
+                ("feeds", "incomplete", "network-io-unavailable"),
+                {(row.stage, row.severity, row.code) for row in decoded.findings},
+            )
+            self.assertIn('"code":"rpki-invalid-length"', raw)
+            self.assertNotIn("transport-initialisation-unavailable", raw)
+            fetch.side_effect = RuntimeError("programming bug")
+            with self.assertRaisesRegex(RuntimeError, "programming bug"):
+                run_live_check("audit", ["--revision", REVISION])
+            self.assertEqual(stdout.getvalue(), raw)
+
     def setUp(self) -> None:
         self.timer = Timer(WINDOW)
         self.report = Report("publication", REVISION)
         complete_work(self.report, "input")
         self.transport = Mock()
+
+    def test_currency_io_error_is_incomplete_at_initial_or_final_boundary(self) -> None:
+        for initial_ok in (False, True):
+            with self.subTest(initial_ok=initial_ok):
+                report = Report("publication", REVISION)
+                complete_work(report, "input")
+                self.transport.get.return_value = Response(200, EXPECTED, {}, URL)
+                discover = Mock(side_effect=lambda _, status: discover_url(URL, status))
+                unavailable = Mock(side_effect=OSError("unpublished text"))
+                verify_publication(
+                    EXPECTED,
+                    discover,
+                    (lambda _: True) if initial_ok else unavailable,
+                    self.transport,
+                    self.timer.deadline,
+                    report,
+                    final_currency=unavailable,
+                )
+                decoded = decode_report(report.serialise(), "publication", REVISION)
+                self.assertEqual(decoded.outcome, "incomplete")
+                self.assertEqual(decoded.stages["currency"].work, Work(1, 1, 0))
+                self.assertEqual(decoded.stages["publication"].work.attempted, int(initial_ok))
+                self.assertEqual(
+                    [(row.stage, row.code) for row in decoded.findings],
+                    [("currency", "network-io-unavailable")],
+                )
+
+    def test_publication_io_error_keeps_proven_sibling_byte_mismatch(self) -> None:
+        prefix = network("8.8.8.0/24")
+        span = Span.of(prefix)
+
+        def discover(_deadline: Deadline, report: Report) -> Discovery:
+            complete_discovery(report, 2, 2)
+            return Discovery(
+                tuple(Selection(prefix, span, span, url, False) for url in (URL, NEW_URL))
+            )
+
+        def fetch(url: str, *_args: object, **_kwargs: object) -> Response:
+            if url == URL:
+                raise OSError("unpublished text")
+            return Response(200, STALE, {}, url)
+
+        self.transport.get.side_effect = fetch
+        verify_publication(
+            EXPECTED, discover, lambda _: True, self.transport, self.timer.deadline, self.report
+        )
+        decoded = decode_report(self.report.serialise(), "publication", REVISION)
+        self.assertEqual(decoded.outcome, "incomplete")
+        self.assertEqual(decoded.stages["publication"].work, Work(2, 2, 1))
+        self.assertEqual(
+            {(finding.severity, finding.code) for finding in decoded.findings},
+            {("failure", "publication-byte-mismatch"), ("incomplete", "network-io-unavailable")},
+        )
 
     def test_poll_wait_uses_one_clock_sample_to_decide_and_bound_sleep(self) -> None:
         for next_sample in (60.0, 60.125):
@@ -356,6 +454,8 @@ class PublicationTests(unittest.TestCase):
 
 class IssuesTests(unittest.TestCase):
     def setUp(self) -> None:
+        scope = self.enterContext(patch("ip_geofeed.github.issues.revision_authority"))
+        scope.return_value.count = 1
         self.audit = report_json("audit", REVISION)
         self.publication = report_json("publication", REVISION)
         self.issues = Mock()
@@ -782,7 +882,7 @@ class IssuesTests(unittest.TestCase):
             evidence.transport.get.return_value = Response(200, EXPECTED, {}, URL)
             with patch(
                 "ip_geofeed.operations.audit.discover",
-                side_effect=lambda _feed, _policy, _evidence, _deadline, status, _origins: (
+                side_effect=lambda _feed, _policy, _evidence, _deadline, status, _origins, **_kw: (
                     discover_url(URL, status)
                 ),
             ):

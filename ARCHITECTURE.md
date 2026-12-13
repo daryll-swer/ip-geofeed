@@ -43,6 +43,18 @@ The two live operations emit [version 3 JSON](docs/evidence-contract.md) on stdo
 
 Observed prefix counts constrain RPKI work. [ADR 0012](docs/adr/0012-evidence-integrity.md) separates observation freshness at evaluation from later publication latency. Discovery distinguishes all selected URLs (audit) from managed URLs (publication). The consumer checks cross-stage evidence and derives the verdict again because JSON crosses a privilege boundary. Internal consistency cannot attest to external truth. [Independent tests](tests/properties/test_completeness.py) construct wire examples without the producer.
 
+For [authority scope](docs/adr/0015-authority-scope.md), the input defines
+the required identities independently of discovery. Both CI receivers
+derive the required count from the event revision. A matching pair of
+reports is insufficient on its own. Recovery is a decision on evidence;
+issue rendering cannot grant permission to close.
+
+Within `geofeed/`, `records.py` reads CSV records and canonicalises
+prefixes using the standard library. `parser.py` adds geography checks.
+`files.py` reads bounded revision blobs and validates policy; `scope.py`
+derives the producer obligation and separately counts the revision
+prefixes for receivers. This keeps ISO imports out of the publisher.
+
 ## Offline verification
 
 [ADR 0014](docs/adr/0014-verification-strategy.md) records the shared

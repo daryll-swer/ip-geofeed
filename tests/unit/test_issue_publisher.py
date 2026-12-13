@@ -2,7 +2,7 @@ import json
 import unittest
 from dataclasses import replace
 from itertools import permutations
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
 from ip_geofeed.domain.reports import ReportSeverity, RunBinding
@@ -173,6 +173,8 @@ class MainRefTests(unittest.TestCase):
 
 class PublisherTests(unittest.TestCase):
     def setUp(self) -> None:
+        scope = self.enterContext(patch("ip_geofeed.github.issues.revision_authority"))
+        scope.return_value.count = 1
         self.timer = Timer(120)
         self.wire = Mock()
         self.log = Mock()
@@ -348,6 +350,7 @@ class PublisherTests(unittest.TestCase):
         payload = {"title": TITLE, "body": MARKER + "\nnew"}
         for failure in (
             FetchError("network-io-unavailable", transient=True),
+            OSError("must not become a public diagnostic"),
             http(102),
             http(503),
             http(201, body={"number": 1}),

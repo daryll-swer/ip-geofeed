@@ -2,6 +2,7 @@
 
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -52,33 +53,26 @@ class CliTests(unittest.TestCase):
         blob_status: int = 0,
     ) -> dict[str, str]:
         git = self.work / "git"
+        fixture = self.work / "git-object"
+        fixture.write_bytes(content)
         git.write_text(
             "#!/bin/sh\n"
-            'printf "%s\\n" "$@" >> "$TEST_GIT_LOG"\n'
+            f'printf "%s\\n" "$@" >> {shlex.quote(str(self.log))}\n'
             'case "$4" in\n'
             '    -t) case "$5" in\n'
-            '        *:geofeed.csv) printf "%s\\n" "$TEST_GIT_FEED_TYPE" ;;\n'
-            '        *) printf "%s\\n" "$TEST_GIT_TYPE" ;;\n'
+            f'        *:geofeed.csv) printf "%s\\n" {shlex.quote(feed_type)} ;;\n'
+            f'        *) printf "%s\\n" {shlex.quote(object_type)} ;;\n'
             "        esac ;;\n"
-            '    -s) if [ "$TEST_GIT_STATUS" -ne 0 ]; then exit "$TEST_GIT_STATUS"; fi\n'
-            '        printf "%s\\n" "$TEST_GIT_SIZE" ;;\n'
-            '    blob) if [ "$TEST_GIT_BLOB_STATUS" -ne 0 ]; then exit "$TEST_GIT_BLOB_STATUS"; fi\n'
-            '          printf "%s" "$TEST_GIT_CONTENT" ;;\n'
+            f"    -s) if [ {status} -ne 0 ]; then exit {status}; fi\n"
+            f'        printf "%s\\n" {size} ;;\n'
+            f"    blob) if [ {blob_status} -ne 0 ]; then exit {blob_status}; fi\n"
+            f"          /bin/cat {shlex.quote(str(fixture))} ;;\n"
             "    *) exit 91 ;;\n"
             "esac\n",
             encoding="utf-8",
         )
         git.chmod(0o700)
-        return os.environ | {
-            "PATH": f"{self.work}{os.pathsep}{os.environ.get('PATH', os.defpath)}",
-            "TEST_GIT_CONTENT": content.decode("ascii"),
-            "TEST_GIT_LOG": str(self.log),
-            "TEST_GIT_SIZE": str(size),
-            "TEST_GIT_STATUS": str(status),
-            "TEST_GIT_TYPE": object_type,
-            "TEST_GIT_FEED_TYPE": feed_type,
-            "TEST_GIT_BLOB_STATUS": str(blob_status),
-        }
+        return os.environ | {"PATH": f"{self.work}{os.pathsep}{os.environ.get('PATH', os.defpath)}"}
 
     def assert_unavailable(self, result: subprocess.CompletedProcess[str], reason: str) -> None:
         self.assertEqual((result.returncode, result.stdout), (0, SUCCESS))

@@ -8,6 +8,7 @@ from ip_geofeed.domain.networks import Network, Span
 from ip_geofeed.domain.policy import Policy
 from ip_geofeed.domain.reports import Report, StageReason, StageState
 from ip_geofeed.geofeed.parser import Feed, parse_feed
+from ip_geofeed.geofeed.scope import required_prefixes
 from ip_geofeed.networking.deadlines import Deadline, FetchError
 from ip_geofeed.networking.transport import Transport
 
@@ -32,7 +33,10 @@ def _has_in_scope_data(choice: Selection, feed: Feed, deadline: Deadline) -> boo
 def _audit_feed(
     choices: list[Selection], transport: Transport, deadline: Deadline, report: Report
 ) -> None:
-    response = transport.get(choices[0].url, deadline)
+    try:
+        response = transport.get(choices[0].url, deadline)
+    except OSError:
+        raise FetchError("network-io-unavailable") from None
     if response.status != 200:
         report.add("feeds", "failure", "feed-http-status", choices[0].prefix)
         return
@@ -95,8 +99,12 @@ def _audit_observations(
     report.attempt("bgp", "snapshot")
     try:
         observed = evidence.observations(deadline)
-    except FetchError as exc:
-        report.add("bgp", "incomplete", exc.code)
+    except (FetchError, OSError) as exc:
+        report.add(
+            "bgp",
+            "incomplete",
+            exc.code if isinstance(exc, FetchError) else "network-io-unavailable",
+        )
         report.skip("rpki", StageReason.BGP_UNAVAILABLE)
         return None
     origins = tuple(dict.fromkeys(observed.prefixes))
@@ -120,13 +128,14 @@ def _audit_rpki(
         report.attempt("rpki", route)
         try:
             state = evidence.rpki(route, deadline)
-            for code in _RPKI_FAILURE_CODES[state]:
-                report.add("rpki", "failure", code, route)
-        except FetchError as exc:
-            report.add("rpki", "incomplete", exc.code, route)
+        except (FetchError, OSError) as exc:
+            code = exc.code if isinstance(exc, FetchError) else "network-io-unavailable"
+            report.add("rpki", "incomplete", code, route)
             if deadline.clock.now() >= deadline.end:
                 break
         else:
+            for code in _RPKI_FAILURE_CODES[state]:
+                report.add("rpki", "failure", code, route)
             report.evaluate("rpki", route)
     report.finish("rpki")
 
@@ -135,8 +144,11 @@ def audit(
     feed: Feed, policy: Policy, evidence: Evidence, deadline: Deadline, report: Report
 ) -> None:
     """Audit observed routes, registry authority and selected feeds within one budget."""
+    required = required_prefixes(feed.rows, policy.delegations)
     origins = _audit_observations(evidence, deadline, report)
     if origins:
         _audit_rpki(origins, evidence, deadline, report)
-    discovered = discover(feed, policy, evidence, deadline, report, lambda: origins)
+    discovered = discover(
+        feed, policy, evidence, deadline, report, lambda: origins, required=required
+    )
     audit_feeds(discovered, evidence.transport, deadline, report)

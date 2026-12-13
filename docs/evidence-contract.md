@@ -57,6 +57,32 @@ ASCII letters, digits or hyphens starting with a letter. No remote text,
 URLs or credentials. Only approved authority notes are informational.
 Findings never count as work; a warning is never recovery.
 
+## Authority scope
+
+For either mode, establish the required identities from the input before
+evaluating the discovery plan. Count the distinct union of parsed networks
+and policy delegations, not CSV lines, addresses, registry cells or
+requests. Completion requires exact identity agreement, including after
+rediscovery. Unknown input scope is not an empty scope.
+
+Both CI receivers independently read the event commit's `geofeed.csv` and
+`geofeed-policy.json`. For a pass, require:
+
+```text
+1 <= required <= 1024
+authority.expected == authority.attempted == authority.evaluated == required
+```
+
+The three counts live under `stages.authority.work`. The adapter also
+checks the checkout against the event blobs before and after the child.
+It rejects a pass or warning if corroboration fails. Negative reports
+retain their findings without requiring successful discovery. Never infer the
+required number from the other report. Input failures and justified skips
+are not successes. Preserve them as such. Do not equate changing URL or
+route totals between modes. As [ADR 0015](adr/0015-authority-scope.md)
+explains, the producer checks identities; receivers cannot detect an
+equal-sized substitution from counts alone.
+
 ## Routing snapshot
 
 Use the [RIPEstat BGP state](https://stat.ripe.net/docs/data-api/api-endpoints/bgp-state)

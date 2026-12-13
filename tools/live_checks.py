@@ -18,6 +18,7 @@ from typing import Literal
 
 from ip_geofeed.domain.observations import EvaluationWindow
 from ip_geofeed.domain.reports import MAX_REPORT_CHARS, SHA, RunBinding, StageState
+from ip_geofeed.geofeed.scope import revision_authority
 from ip_geofeed.github.client import ApiError, Operation, Receipt
 from ip_geofeed.github.currency import (
     PUBLICATION_REPOSITORY,
@@ -35,7 +36,13 @@ from ip_geofeed.github.ref_channel import (
     SUPERSEDED,
     UNAVAILABLE,
 )
-from ip_geofeed.github.reporting import DecodedReport, decode_report
+from ip_geofeed.github.reporting import (
+    DecodedReport,
+    ScopeProblem,
+    authority_scope_problem,
+    decode_report,
+    render_issue_lines,
+)
 from ip_geofeed.networking.deadlines import Clock, Deadline, FetchError
 from ip_geofeed.networking.transport import Transport, validate_github_token
 from ip_geofeed.operations.publication import EXIT
@@ -75,6 +82,13 @@ class _Cancelled(Exception):
     """The parent must abort and reap any running child."""
 
 
+class _ScopeError(ValueError):
+    def __init__(self, code: ScopeProblem, report: DecodedReport) -> None:
+        super().__init__(code)
+        self.code = code
+        self.report = report
+
+
 @dataclass
 class _Cancellation:
     requested: bool = False
@@ -107,6 +121,7 @@ def _report(
     revision: str,
     status: int,
     *,
+    authority_count: int | None,
     audit_window: EvaluationWindow | None = None,
     session: _ReferenceSession | None = None,
     run: RunBinding | None = None,
@@ -127,6 +142,8 @@ def _report(
         raise ValueError
     if session is not None:
         session.verify(status, report)
+    if problem := authority_scope_problem(report, authority_count):
+        raise _ScopeError(problem, report)
     if run is not None:
         # Decode above already proved this is an unbound compact JSON object.
         # Attach only the trusted keys while preserving the producer's other bytes.
@@ -324,13 +341,36 @@ def _check(
         command.extend(("--repository", PUBLICATION_REPOSITORY))
     session = _ReferenceSession(reader) if reader is not None else None
     try:
+        authority = revision_authority(revision)
+        matched_before = authority is not None and authority.matches(ROOT)
+        cancel.check()
         raw, status, window = _capture(command, CHECK_SECONDS[mode], cancel, session)
         cancel.check()
-        report = _report(raw, mode, revision, status, audit_window=window, session=session, run=run)
+        count = (
+            authority.count
+            if status == 0 and matched_before and authority is not None and authority.matches(ROOT)
+            else None
+        )
+        report = _report(
+            raw,
+            mode,
+            revision,
+            status,
+            authority_count=count,
+            audit_window=window,
+            session=session,
+            run=run,
+        )
         cancel.check()
     except TimeoutError, subprocess.TimeoutExpired:
         cancel.check()
         print(f"ERROR: {mode} timed out", file=sys.stderr)
+        return 2
+    except _ScopeError as exc:
+        cancel.check()
+        print(f"ERROR: {mode} {exc.code}", file=sys.stderr)
+        for finding in render_issue_lines(exc.report, mode):
+            _stderr(finding)
         return 2
     except OSError, ValueError, RecursionError:
         cancel.check()

@@ -2,7 +2,7 @@
 
 import json
 import re
-from collections.abc import Hashable, Iterable, Mapping
+from collections.abc import Collection, Hashable, Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Literal
@@ -208,6 +208,7 @@ class _Progress:
     skipped: StageReason | None = None
     stale: bool = False
     unknown_id: bool = False
+    wrong_plan: bool = False
     finished: bool = False
 
     def execution(self, corroborated: int | None = None) -> Execution:
@@ -217,13 +218,15 @@ class _Progress:
         work = Work(expected, len(self.attempted), len(self.evaluated))
         if self.stale:
             return Execution(StageState.SUPERSEDED, StageReason.STALE_REVISION, work)
+        if self.wrong_plan:
+            return Execution(StageState.INCOMPLETE, StageReason.WORK_SCOPE_MISMATCH, work)
         if self.unknown_id:
             return Execution(StageState.INCOMPLETE, StageReason.WORK_ID_UNKNOWN, work)
         if self.skipped is not None:
             return Execution(StageState.SKIPPED, self.skipped, work)
         if expected is None:
             return Execution(StageState.INCOMPLETE, StageReason.WORK_UNKNOWN, work)
-        if expected and expected == work.evaluated:
+        if self.ids and self.ids == self.attempted == self.evaluated:
             if self.finished:
                 return Execution(StageState.COMPLETE, None, work)
             return Execution(StageState.INCOMPLETE, StageReason.WORK_UNFINISHED, work)
@@ -312,6 +315,13 @@ class Report:
         if progress.ids is not None or progress.skipped is not None:
             raise ValueError("stage already planned")
         progress.ids = set(ids)
+
+    def plan_authority(self, required: frozenset[Network], planned: Collection[Network]) -> bool:
+        """Track the input obligation and refuse an unequal registry query plan."""
+        self.start("authority", required)
+        matches = len(planned) == len(required) and required == set(planned)
+        self._progress["authority"].wrong_plan = not matches
+        return matches
 
     def attempt(self, stage: ReportStage, work_id: Hashable) -> None:
         """Record one logical attempt; repeats do not increase the count."""

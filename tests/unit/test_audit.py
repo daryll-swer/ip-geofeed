@@ -225,7 +225,15 @@ class RegistryTests(unittest.TestCase):
         evidence.ranges.return_value = ([child, parent], child)
         report = Report("audit")
         feed = Feed({network("8.8.8.8"): ("US", "", "", "")}, ())
-        selection = discover(feed, NO_POLICY, evidence, Timer().deadline, report, lambda: ())
+        selection = discover(
+            feed,
+            NO_POLICY,
+            evidence,
+            Timer().deadline,
+            report,
+            lambda: (),
+            required=frozenset(feed.rows),
+        )
         self.assertEqual(selection.managed, {CHILD})
         evidence.corroborate.assert_not_called()
         self.assertEqual(report.stages["authority"].state, "complete")
@@ -239,13 +247,29 @@ class RegistryTests(unittest.TestCase):
         report = Report("audit")
         feed = Feed({network("8.8.8.8"): ("US", "", "", "")}, ())
         self.assertEqual(
-            discover(feed, NO_POLICY, evidence, Timer().deadline, report, lambda: None).managed,
+            discover(
+                feed,
+                NO_POLICY,
+                evidence,
+                Timer().deadline,
+                report,
+                lambda: None,
+                required=frozenset(feed.rows),
+            ).managed,
             {MANAGED},
         )
         evidence.rpki.assert_not_called()
         evidence.ranges.return_value = ([child], child)
         report = Report("audit")
-        discover(feed, NO_POLICY, evidence, Timer().deadline, report, lambda: None)
+        discover(
+            feed,
+            NO_POLICY,
+            evidence,
+            Timer().deadline,
+            report,
+            lambda: None,
+            required=frozenset(feed.rows),
+        )
         self.assertEqual(report.stages["authority"].state, "complete")
         self.assertEqual(report.findings[-1]["code"], "owned-reference-undiscoverable")
 
@@ -260,14 +284,28 @@ class RegistryTests(unittest.TestCase):
         policy = Policy((network("8.8.8.128/25"),), frozenset())
         report = Report("audit")
         result = discover(
-            Feed(candidates, ()), policy, evidence, Timer().deadline, report, lambda: ()
+            Feed(candidates, ()),
+            policy,
+            evidence,
+            Timer().deadline,
+            report,
+            lambda: (),
+            required=frozenset(candidates).union(policy.delegations),
         )
         self.assertEqual(result.managed, {MANAGED})
         self.assertTrue(any(item.url == CHILD and item.delegated for item in result.selected))
         self.assertEqual(report.stages["authority"].state, "complete")
         candidates[policy.delegations[0]] = ("", "", "", "")
         report = Report("audit")
-        discover(Feed(candidates, ()), policy, evidence, Timer().deadline, report, lambda: ())
+        discover(
+            Feed(candidates, ()),
+            policy,
+            evidence,
+            Timer().deadline,
+            report,
+            lambda: (),
+            required=frozenset(candidates),
+        )
         self.assertEqual(report.stages["authority"].work, Work(2, 2, 2))
         self.assertIn(
             "explicit-row-in-independent-delegation", {f["code"] for f in report.findings}
@@ -285,6 +323,7 @@ class RegistryTests(unittest.TestCase):
             Timer().deadline,
             report,
             lambda: (),
+            required=frozenset({network("8.8.8.8")}),
         )
         self.assertEqual(report.stages["authority"].state, "incomplete")
 

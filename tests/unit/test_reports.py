@@ -17,12 +17,12 @@ from ip_geofeed.domain.reports import (
     ReportStage,
     Work,
 )
-from ip_geofeed.github.reporting import issue_lines, validate_report
+from ip_geofeed.github.reporting import validate_report
 from ip_geofeed.networking.deadlines import Deadline, FetchError
 from ip_geofeed.networking.transport import Response
 from ip_geofeed.operations.publication import EXIT
 from ip_geofeed.publication.verification import WINDOW, verify_publication
-from tests.support import Timer, complete_discovery, complete_work, report_fixture
+from tests.support import Timer, complete_discovery, complete_work, issue_lines, report_fixture
 
 REVISION = "a" * 40
 PREFIX = network("8.8.8.0/24")

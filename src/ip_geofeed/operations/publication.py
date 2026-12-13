@@ -15,6 +15,7 @@ from ip_geofeed.domain.policy import Policy
 from ip_geofeed.domain.reports import SHA, STAGES, Report, ReportMode, StageReason
 from ip_geofeed.geofeed.files import POLICY_PATH, accepted_blob, load_policy, read_bounded
 from ip_geofeed.geofeed.parser import Feed, parse_feed
+from ip_geofeed.geofeed.scope import required_prefixes
 from ip_geofeed.github.currency import PUBLICATION_REPOSITORY, current_main, repository_name
 from ip_geofeed.github.ref_channel import MainRefChecks, inherited_main_ref
 from ip_geofeed.networking.deadlines import Clock, Deadline, FetchError
@@ -71,7 +72,14 @@ def _arguments(mode: ReportMode, argv: list[str]) -> _Arguments:
 
 
 def _discover_publication(
-    feed: Feed, policy: Policy, transport: Transport, asn: int, budget: Deadline, status: Report
+    feed: Feed,
+    policy: Policy,
+    transport: Transport,
+    asn: int,
+    budget: Deadline,
+    status: Report,
+    *,
+    required: frozenset[Network] | None,
 ) -> Discovery:
     evidence = Evidence(transport, asn)
     observed: tuple[Network, ...] | None = None
@@ -84,11 +92,11 @@ def _discover_publication(
             attempted = True
             try:
                 observed = evidence.observations(budget).prefixes
-            except FetchError:
+            except FetchError, OSError:
                 return None
         return observed
 
-    return discover(feed, policy, evidence, budget, status, origins)
+    return discover(feed, policy, evidence, budget, status, origins, required=required)
 
 
 def _local_input(
@@ -139,30 +147,34 @@ def _run_checks(
     policy, raw, feed = candidate
     try:
         deadline.remaining()
-        transport = Transport(policy.https_ports)
-        if mode == "audit":
-            audit(feed, policy, Evidence(transport, args.asn), deadline, report)
-        else:
-            revision = args.revision
-            if revision is None:
-                raise FetchError("accepted-feed-unavailable")
-            verify_publication(
-                raw,
-                lambda budget, status: _discover_publication(
-                    feed, policy, transport, args.asn, budget, status
-                ),
-                reference.current
-                if reference is not None
-                else (lambda budget: current_main(transport, args.repository, revision, budget)),
-                transport,
-                deadline,
-                report,
-                final_currency=reference.final if reference is not None else None,
-            )
-    except OSError:
-        report.add("authority", "incomplete", "transport-initialisation-unavailable")
     except FetchError as exc:
         report.add("authority", "incomplete", exc.code)
+        return
+    try:
+        transport = Transport(policy.https_ports)
+    except OSError:
+        report.add("authority", "incomplete", "transport-initialisation-unavailable")
+        return
+    if mode == "audit":
+        audit(feed, policy, Evidence(transport, args.asn), deadline, report)
+        return
+    revision = args.revision
+    if revision is None:
+        raise ValueError("publication requires an accepted revision")
+    required = required_prefixes(feed.rows, policy.delegations)
+    verify_publication(
+        raw,
+        lambda budget, status: _discover_publication(
+            feed, policy, transport, args.asn, budget, status, required=required
+        ),
+        reference.current
+        if reference is not None
+        else (lambda budget: current_main(transport, args.repository, revision, budget)),
+        transport,
+        deadline,
+        report,
+        final_currency=reference.final if reference is not None else None,
+    )
 
 
 def main(mode: ReportMode, argv: list[str]) -> int:

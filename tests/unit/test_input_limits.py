@@ -17,6 +17,7 @@ from ip_geofeed.domain.policy import Policy
 from ip_geofeed.domain.reports import Report, Work
 from ip_geofeed.geofeed.files import accepted_blob, read_bounded, read_revision
 from ip_geofeed.geofeed.parser import Feed, Location
+from ip_geofeed.geofeed.scope import required_prefixes
 from ip_geofeed.networking.deadlines import Deadline, FetchError
 from ip_geofeed.networking.transport import Transport
 from tests.support import Timer
@@ -151,6 +152,38 @@ class _NoRowsIteration(dict[Network, Location]):
 
 
 class AuthorityLimitTests(unittest.TestCase):
+    def test_plan_must_match_required_prefix_identities(self) -> None:
+        first, second, unrelated = map(network, ("8.8.8.0/24", "8.8.9.0/24", "8.8.10.0/24"))
+        policy = Policy((second,), frozenset())
+        feed = Feed({first: LOCATION}, ())
+        for planned in ({first}, {first, unrelated}):
+            with self.subTest(planned=planned):
+                evidence = Mock()
+                evidence.transport = Transport()
+                evidence.as_registrant.return_value = "ORG-OWNER"
+
+                def ranges(prefix: Network, _: Deadline) -> tuple[list[Registration], Registration]:
+                    record = Registration(Span.of(prefix), "ORG-OWNER", (MANAGED,))
+                    return [record], record
+
+                evidence.ranges.side_effect = ranges
+                report = Report("audit")
+                with patch(
+                    "ip_geofeed.authority.discovery._candidate_prefixes", return_value=planned
+                ):
+                    result = discover(
+                        feed,
+                        policy,
+                        evidence,
+                        Timer().deadline,
+                        report,
+                        lambda: (),
+                        required=required_prefixes(feed.rows, policy.delegations),
+                    )
+                self.assertEqual(report.execution("authority").state, "incomplete")
+                self.assertEqual(result.selected, ())
+                evidence.as_registrant.assert_not_called()
+
     def test_limit_counts_distinct_prefixes_and_keeps_explicit_delegation_failure(self) -> None:
         explicit = network("8.8.0.0/23")
         parent = network("2001:db8::/48")
@@ -175,7 +208,13 @@ class AuthorityLimitTests(unittest.TestCase):
                 report = Report("audit")
 
                 result = discover(
-                    Feed(rows, ()), policy, evidence, Timer().deadline, report, lambda: ()
+                    Feed(rows, ()),
+                    policy,
+                    evidence,
+                    Timer().deadline,
+                    report,
+                    lambda: (),
+                    required=required_prefixes(rows, policy.delegations),
                 )
                 codes = {finding["code"] for finding in report.findings}
                 if size <= 1_024:
@@ -199,7 +238,13 @@ class AuthorityLimitTests(unittest.TestCase):
         evidence = Mock()
         report = Report("audit")
         result = discover(
-            Feed(rows, ()), Policy((), frozenset()), evidence, Timer().deadline, report, lambda: ()
+            Feed(rows, ()),
+            Policy((), frozenset()),
+            evidence,
+            Timer().deadline,
+            report,
+            lambda: (),
+            required=required_prefixes(rows, ()),
         )
         self.assertEqual(result.selected, ())
         self.assertEqual(report.execution("authority").work, Work(None, 0, 0))
@@ -223,6 +268,7 @@ class AuthorityLimitTests(unittest.TestCase):
             Timer().deadline,
             report,
             lambda: (),
+            required=frozenset({parent, independent}),
         )
         self.assertEqual(result.urls, {MANAGED})
         self.assertEqual(report.execution("authority").work, Work(2, 2, 1))

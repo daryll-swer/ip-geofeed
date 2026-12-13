@@ -2,6 +2,7 @@
 
 import json
 from datetime import UTC, datetime, timedelta
+from unittest.mock import patch
 
 from ip_geofeed.domain.observations import EvaluationWindow, ObservationEvidence
 from ip_geofeed.domain.reports import (
@@ -14,6 +15,7 @@ from ip_geofeed.domain.reports import (
     StageReason,
 )
 from ip_geofeed.github.issues import Current, IssueAction, Issues, update
+from ip_geofeed.github.reporting import decode_report, render_issue_lines
 from ip_geofeed.networking.deadlines import Clock, Deadline
 from ip_geofeed.networking.transport import Response
 
@@ -111,8 +113,25 @@ def bind_fixture(raw: str, run: RunBinding = TEST_RUN) -> str:
 
 
 def reconcile_fixture(
-    issues: Issues, current: Current, audit: str, publication: str, revision: str
+    issues: Issues,
+    current: Current,
+    audit: str,
+    publication: str,
+    revision: str,
+    *,
+    expected: int = 1,
 ) -> IssueAction:
-    return update(
-        issues, current, bind_fixture(audit), bind_fixture(publication), revision, run=TEST_RUN
-    )
+    with patch("ip_geofeed.github.issues.revision_authority") as scope:
+        scope.return_value.count = expected
+        return update(
+            issues, current, bind_fixture(audit), bind_fixture(publication), revision, run=TEST_RUN
+        )
+
+
+def issue_lines(raw: str, mode: ReportMode, revision: str) -> tuple[bool, list[str]]:
+    """Inspect schema and rendering in tests, without deciding issue recovery."""
+    try:
+        report = decode_report(raw, mode, revision)
+    except ValueError:
+        report = None
+    return report is not None and report.outcome == "pass", render_issue_lines(report, mode)
