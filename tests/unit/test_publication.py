@@ -59,6 +59,7 @@ from tests.support import (
     response,
     stale_currency,
 )
+from tests.wire import MANAGED_OBLIGATIONS
 
 REVISION = "a" * 40
 URL = "https://managed.example/feed"
@@ -812,8 +813,9 @@ class PublicationTests(unittest.TestCase):
 
 class IssuesTests(unittest.TestCase):
     def setUp(self) -> None:
-        scope = self.enterContext(patch("ip_geofeed.github.issues.revision_authority"))
-        scope.return_value.count = 1
+        self.enterContext(
+            patch("ip_geofeed.github.issues.revision_obligations", return_value=MANAGED_OBLIGATIONS)
+        )
         self.audit = report_json("audit", REVISION)
         self.publication = report_json("publication", REVISION)
         self.issues = Mock()

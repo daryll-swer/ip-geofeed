@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from ip_geofeed.cli import COMMANDS
+from ip_geofeed.domain.common import object_fields
 from ip_geofeed.domain.reports import (
     MAX_FINDINGS,
     MAX_REPORT_CHARS,
@@ -29,6 +30,7 @@ from ip_geofeed.github.reporting import validate_report
 from ip_geofeed.operations.publication import AUDIT_SECONDS
 from ip_geofeed.runtime import STRICT_FLAGS
 from tests.support import complete_discovery, complete_work, report_fixture, report_window
+from tests.wire import MANAGED_OBLIGATIONS
 from tools import live_checks
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -98,6 +100,7 @@ with socket.socket(fileno=int(os.environ["GEOFEED_CI_REF_FD"])) as wire:
     wire.settimeout(5)
     plan = {
         "normal": {0: b"??F", 3: b"?"}.get(status, b""),
+        "two-managed": b"???F",
         "none": b"",
         "no-final": b"????",
         "too-few": b"?F",
@@ -188,6 +191,120 @@ def forwarded(raw: bytes, run: RunBinding = RUN) -> bytes:
 
 
 class LiveChecksTests(unittest.TestCase):
+    def test_adapter_rejects_two_managed_urls_for_a_single_address_in_either_family(self) -> None:
+        self.reference_mode("two-managed")
+        modes: tuple[tuple[ReportMode, str, str], ...] = (
+            ("audit", "audit", "feeds"),
+            ("publication", "verify-publication", "publication"),
+        )
+        for prefix in ("8.8.8.8/32", "2001:4860::1/128"):
+            with self.subTest(prefix=prefix):
+                feed = f"{prefix},,,,\r\n".encode("ascii")
+                for name in ("event-feed", "geofeed.csv"):
+                    (self.work / name).write_bytes(feed)
+                for mode, command, stage in modes:
+                    report = json.loads(line(report_fields(mode)))
+                    report["discovery"] = {"selected_urls": 2, "managed_urls": 2}
+                    report["stages"][stage]["work"] = {
+                        "expected": 2,
+                        "attempted": 2,
+                        "evaluated": 2,
+                    }
+                    self.reply(command, line(report))
+                result = self.adapter(TRUSTED_AUTH)
+                self.assertEqual((result.returncode, result.stdout), (2, b""))
+                self.assertEqual(result.stderr.count(b"authority-scope-mismatch"), 2)
+                self.assertFalse(self.output.exists())
+
+    def test_adapter_rejects_delegated_url_claims_without_policy_delegations(self) -> None:
+        control_audit = line(report_fields())
+        control_publication = line(report_fields("publication"))
+        for audit_counts, publication_counts in (
+            ((1, 1), (1, 1)),
+            ((1, 1), (2, 1)),
+            ((1, 0), (1, 1)),
+            ((2, 1), (2, 1)),
+        ):
+            with self.subTest(audit=audit_counts, publication=publication_counts):
+                self.output.unlink(missing_ok=True)
+                audit = json.loads(control_audit)
+                audit["discovery"] = dict(
+                    zip(("selected_urls", "managed_urls"), audit_counts, strict=True)
+                )
+                if audit_counts[0] == 2:
+                    audit["stages"]["feeds"]["work"] = {
+                        "expected": 2,
+                        "attempted": 2,
+                        "evaluated": 2,
+                    }
+                publication = json.loads(control_publication)
+                publication["discovery"] = dict(
+                    zip(("selected_urls", "managed_urls"), publication_counts, strict=True)
+                )
+                self.reply("audit", line(audit))
+                self.reply("verify-publication", line(publication))
+                result = self.adapter(TRUSTED_AUTH)
+                expected = (forwarded(control_audit) if audit_counts == (1, 1) else b"") + (
+                    forwarded(control_publication) if publication_counts == (1, 1) else b""
+                )
+                self.assertEqual(result.stdout, expected, result.stderr.decode("ascii"))
+                self.assertEqual(
+                    result.returncode,
+                    0
+                    if expected == forwarded(control_audit) + forwarded(control_publication)
+                    else 2,
+                )
+
+    def test_adapter_allows_mixed_snapshots_and_valid_fully_delegated_selection(self) -> None:
+        for fully_delegated, policy in (
+            (False, b'{"version":1,"delegations":["8.8.8.0/25"],"https_ports":[]}'),
+            (True, b'{"version":1,"delegations":["8.8.8.0/25","8.8.8.128/25"],"https_ports":[]}'),
+        ):
+            with self.subTest(fully_delegated=fully_delegated):
+                self.output.unlink(missing_ok=True)
+                for name in ("event-policy", "geofeed-policy.json"):
+                    (self.work / name).write_bytes(policy)
+                audit = json.loads(line(report_fields()))
+                publication = json.loads(line(report_fields("publication")))
+                required = 3 if fully_delegated else 2
+                for report in (audit, publication):
+                    report["stages"]["authority"]["work"] = {
+                        "expected": required,
+                        "attempted": required,
+                        "evaluated": required,
+                    }
+                if fully_delegated:
+                    audit["discovery"] = {"selected_urls": 1, "managed_urls": 0}
+                    publication["discovery"] = audit["discovery"]
+                    publication["outcome"] = "warning"
+                    publication["stages"]["publication"] = {
+                        "state": "skipped",
+                        "reason": "no-managed-urls",
+                        "work": {"expected": 0, "attempted": 0, "evaluated": 0},
+                    }
+                    publication["findings"] = [
+                        {
+                            "stage": "publication",
+                            "severity": "warning",
+                            "code": "no-managed-publications",
+                        }
+                    ]
+                else:
+                    audit["discovery"] = {"selected_urls": 3, "managed_urls": 2}
+                    audit["stages"]["feeds"]["work"] = {
+                        "expected": 3,
+                        "attempted": 3,
+                        "evaluated": 3,
+                    }
+                    publication["discovery"] = {"selected_urls": 2, "managed_urls": 1}
+                self.reply("audit", line(audit))
+                self.reply("verify-publication", line(publication))
+                result = self.adapter(TRUSTED_AUTH)
+                self.assertEqual(result.returncode, 0, result.stderr.decode("ascii"))
+                self.assertEqual(
+                    result.stdout, forwarded(line(audit)) + forwarded(line(publication))
+                )
+
     def setUp(self) -> None:
         self.work = Path(
             self.enterContext(tempfile.TemporaryDirectory(prefix="live-checks-"))
@@ -326,7 +443,13 @@ class LiveChecksTests(unittest.TestCase):
             self.assertRaises(ValueError),
         ):
             live_checks._report(
-                raw, "audit", REVISION, 0, authority_count=1, audit_window=report_window(), run=RUN
+                raw,
+                "audit",
+                REVISION,
+                0,
+                obligations=MANAGED_OBLIGATIONS,
+                audit_window=report_window(),
+                run=RUN,
             )
 
     def test_adapter_uses_child_wall_window_with_only_bounded_clock_skew(self) -> None:
@@ -469,6 +592,15 @@ class LiveChecksTests(unittest.TestCase):
                 else:
                     self.assertEqual((result.returncode, result.stdout), (status, forwarded(audit)))
                     self.assertTrue(self.output.exists())
+
+    def test_malformed_policy_blocks_pass_even_when_working_bytes_match(self) -> None:
+        for name in ("event-policy", "geofeed-policy.json"):
+            (self.work / name).write_bytes(b'{"version":1,"delegations":[false],"https_ports":[]}')
+        self.reply("audit", line(report_fields()))
+        result = self.adapter()
+        self.assertEqual((result.returncode, result.stdout), (2, b""))
+        self.assertIn(b"authority-scope-unavailable", result.stderr)
+        self.assertFalse(self.output.exists())
 
     def test_authenticated_publication_requires_initial_poll_and_explicit_final_proof(self) -> None:
         audit, publication = line(report_fields()), line(report_fields("publication"))
@@ -761,6 +893,16 @@ class LiveChecksTests(unittest.TestCase):
 
     def test_finding_count_is_bounded_independently_of_report_bytes(self) -> None:
         report = report_fields()
+        total = MAX_FINDINGS + 1
+        feed = b"".join(f"8.8.8.{index}/32,,,,\r\n".encode("ascii") for index in range(total))
+        for name in ("event-feed", "geofeed.csv"):
+            (self.work / name).write_bytes(feed)
+        authority = object_fields(object_fields(report["stages"])["authority"])
+        authority["work"] = {
+            "expected": total,
+            "attempted": total,
+            "evaluated": total,
+        }
         findings = [
             {
                 "stage": "authority",
@@ -768,7 +910,7 @@ class LiveChecksTests(unittest.TestCase):
                 "code": "plaintext-whois-url-binding",
                 "prefix": f"8.8.8.{index}/32",
             }
-            for index in range(MAX_FINDINGS + 1)
+            for index in range(total)
         ]
         valid = line(report | {"findings": findings[:-1]})
         self.reply("audit", valid)

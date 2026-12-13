@@ -4,6 +4,7 @@ import json
 from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
+from ip_geofeed.domain.obligations import InputObligations
 from ip_geofeed.domain.observations import EvaluationWindow, ObservationEvidence
 from ip_geofeed.domain.reports import (
     STAGES,
@@ -18,6 +19,7 @@ from ip_geofeed.github.issues import Current, IssueAction, Issues, update
 from ip_geofeed.github.reporting import decode_report, render_issue_lines
 from ip_geofeed.networking.deadlines import Clock, Deadline
 from ip_geofeed.networking.transport import Response
+from tests.wire import MANAGED_OBLIGATIONS
 
 OBSERVATION_TIME = datetime(2026, 11, 21, 16, tzinfo=UTC)
 TEST_RUN = RunBinding(10, 2)
@@ -119,10 +121,9 @@ def reconcile_fixture(
     publication: str,
     revision: str,
     *,
-    expected: int = 1,
+    obligations: InputObligations = MANAGED_OBLIGATIONS,
 ) -> IssueAction:
-    with patch("ip_geofeed.github.issues.revision_authority") as scope:
-        scope.return_value.count = expected
+    with patch("ip_geofeed.github.issues.revision_obligations", return_value=obligations):
         return update(
             issues, current, bind_fixture(audit), bind_fixture(publication), revision, run=TEST_RUN
         )

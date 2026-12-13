@@ -57,15 +57,17 @@ Observed prefix counts constrain RPKI work. [ADR 0012](docs/adr/0012-evidence-in
 
 For [authority scope](docs/adr/0015-authority-scope.md), the input defines
 the required identities independently of discovery. Both CI receivers
-derive the required count from the event revision. A matching pair of
-reports is insufficient on its own. Recovery is a decision on evidence;
+derive [policy obligations](docs/adr/0018-policy-obligations.md) from
+the event revision. A matching pair of reports is insufficient on its
+own. Recovery is a decision on evidence;
 issue rendering cannot grant permission to close.
 
 Within `geofeed/`, `records.py` reads CSV records and canonicalises
 prefixes using the standard library. `parser.py` adds geography checks.
 `files.py` reads bounded revision blobs and validates policy; `scope.py`
-derives the producer obligation and separately counts the revision
-prefixes for receivers. This keeps ISO imports out of the publisher.
+derives the producer obligation and separately loads receiver inputs.
+`domain/obligations.py` represents the immutable policy partitions.
+This keeps ISO imports out of the publisher.
 
 ## Offline verification
 

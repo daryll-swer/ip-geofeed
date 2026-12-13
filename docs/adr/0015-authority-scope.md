@@ -2,7 +2,8 @@
 
 Date: 2026-12-13
 
-Status: Accepted. Extends [ADR 0012](0012-evidence-integrity.md) without
+Status: Accepted. [ADR 0018](0018-policy-obligations.md) supersedes
+count-only receiver validation. Extends [ADR 0012](0012-evidence-integrity.md) without
 changing the v3 wire format. Supersedes reliance on internally consistent
 authority totals alone for [recovery](0009-execution-evidence.md#trust-boundary).
 

@@ -34,6 +34,7 @@ from tests.support import (
     report_window,
     response,
 )
+from tests.wire import MANAGED_OBLIGATIONS
 
 REPOSITORY = PUBLICATION_REPOSITORY
 REVISION = "a" * 40
@@ -173,8 +174,9 @@ class MainRefTests(unittest.TestCase):
 
 class PublisherTests(unittest.TestCase):
     def setUp(self) -> None:
-        scope = self.enterContext(patch("ip_geofeed.github.issues.revision_authority"))
-        scope.return_value.count = 1
+        self.enterContext(
+            patch("ip_geofeed.github.issues.revision_obligations", return_value=MANAGED_OBLIGATIONS)
+        )
         self.timer = Timer(120)
         self.wire = Mock()
         self.log = Mock()

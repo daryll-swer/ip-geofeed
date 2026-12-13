@@ -37,12 +37,14 @@ LEGACY_ROOTS = {
     "validate_geofeed",
 }
 CANONICAL = {
+    "domain.obligations": "InputObligations PrefixPartition",
     "domain.networks": "Network network net_key Span public_ip",
     "domain.policy": "Policy",
     "domain.reports": "Report STAGES SEVERITY MAX_FINDINGS CODE SHA REPORT_EXIT PUBLICATION_WINDOW",
     "domain.common": "BODY_LIMIT InputError hostname no_duplicate_keys timestamp",
     "geofeed.parser": "Feed parse_feed",
     "geofeed.files": "read_bounded load_policy POLICY_PATH",
+    "geofeed.scope": "revision_obligations",
     "networking.deadlines": "FetchError Clock Deadline",
     "networking.addresses": "Target url_target resolve dial",
     "networking.transport": "Transport Response decode_json GitHubWireError validate_github_token TRANSIENT",
@@ -418,6 +420,29 @@ class ArchitectureTests(unittest.TestCase):
                             or target.startswith(domain + "."),
                             "domain depends on an adapter or third-party package",
                         )
+
+    def test_policy_bound_receivers_reach_accepted_inputs_without_discovery(self) -> None:
+        for entry in ("tools.live_checks", "ip_geofeed.github.issues"):
+            with self.subTest(entry=entry):
+                reachable = reachable_imports(entry, self.dependencies)
+                self.assertLessEqual(
+                    {
+                        "ip_geofeed.domain.obligations",
+                        "ip_geofeed.geofeed.scope",
+                        "ip_geofeed.geofeed.files",
+                        "ip_geofeed.geofeed.records",
+                    },
+                    reachable,
+                )
+                self.assertFalse(
+                    {
+                        "ip_geofeed.geofeed.parser",
+                        "ip_geofeed.geofeed.geography",
+                        "ip_geofeed.authority.discovery",
+                        "ip_geofeed.authority.evidence",
+                    }
+                    & reachable
+                )
 
     def test_ast_scan_covers_lazy_alias_and_literal_imports(self) -> None:
         tree = ast.parse(

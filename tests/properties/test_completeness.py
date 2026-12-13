@@ -9,6 +9,7 @@ from ip_geofeed.domain.reports import Report, ReportMode, ReportStage, StageReas
 from ip_geofeed.github.issues import TrackingIssue
 from ip_geofeed.github.reporting import validate_report
 from tests.support import issue_lines, reconcile_fixture, report_window
+from tests.wire import OBLIGATIONS
 from tools import live_checks
 
 REVISION = "c" * 40
@@ -148,7 +149,7 @@ class ProducerTests(unittest.TestCase):
                             mode,
                             REVISION,
                             2,
-                            authority_count=9,
+                            obligations=OBLIGATIONS,
                             audit_window=report_window(),
                         ),
                         raw,
@@ -304,7 +305,12 @@ class CompletenessTests(unittest.TestCase):
                 issues = Mock()
                 issues.find.return_value = TrackingIssue(42, "Tracking", "Earlier", "open", None)
                 action = reconcile_fixture(
-                    issues, report_window, audit[left], publication[right], REVISION, expected=9
+                    issues,
+                    report_window,
+                    audit[left],
+                    publication[right],
+                    REVISION,
+                    obligations=OBLIGATIONS,
                 )
                 expected = left == right == "pass"
                 self.assertIs(action == "closed", expected)
@@ -320,7 +326,7 @@ class CompletenessTests(unittest.TestCase):
                 mode,
                 REVISION,
                 0,
-                authority_count=9,
+                obligations=OBLIGATIONS,
                 audit_window=report_window(),
             )
         recovered, lines = issue_lines(raw, mode, REVISION)
@@ -338,13 +344,23 @@ class CompletenessTests(unittest.TestCase):
                 data = (raw + "\n").encode("ascii")
                 self.assertEqual(
                     live_checks._report(
-                        data, mode, REVISION, 0, authority_count=9, audit_window=report_window()
+                        data,
+                        mode,
+                        REVISION,
+                        0,
+                        obligations=OBLIGATIONS,
+                        audit_window=report_window(),
                     ),
                     raw,
                 )
                 with self.assertRaises(ValueError):
                     live_checks._report(
-                        data, mode, REVISION, 2, authority_count=9, audit_window=report_window()
+                        data,
+                        mode,
+                        REVISION,
+                        2,
+                        obligations=OBLIGATIONS,
+                        audit_window=report_window(),
                     )
                 self.rejected(mode, wire(mode, warning=warning, version=1))
 

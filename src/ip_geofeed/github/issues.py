@@ -12,9 +12,10 @@ from urllib.parse import urlencode
 
 from ip_geofeed import runtime
 from ip_geofeed.domain.common import object_fields
+from ip_geofeed.domain.obligations import InputObligations
 from ip_geofeed.domain.observations import EvaluationWindow
 from ip_geofeed.domain.reports import SHA, ReportMode, RunBinding
-from ip_geofeed.geofeed.scope import revision_authority
+from ip_geofeed.geofeed.scope import revision_obligations
 from ip_geofeed.github.client import (
     PUBLISHER_SECONDS,
     READ_ATTEMPTS,
@@ -271,7 +272,7 @@ def decide_recovery(
     audit: DecodedReport | None,
     publication: DecodedReport | None,
     *,
-    expected: int | None,
+    obligations: InputObligations | None,
     window: EvaluationWindow | None,
 ) -> Recovery:
     """Combine run-bound evidence with the accepted scope and current attempt window."""
@@ -281,12 +282,12 @@ def decide_recovery(
     audit_problem = (
         "missing-or-invalid-report"
         if audit is None or not in_attempt
-        else authority_scope_problem(audit, expected)
+        else authority_scope_problem(audit, obligations)
     )
     publication_problem = (
         "missing-or-invalid-report"
         if publication is None
-        else authority_scope_problem(publication, expected)
+        else authority_scope_problem(publication, obligations)
     )
     if audit_problem or publication_problem:
         return Recovery("invalid-evidence", audit_problem, publication_problem, in_attempt)
@@ -300,12 +301,17 @@ def decide_recovery(
 
 
 def _issue_body(
-    recovery: Recovery, audit: DecodedReport | None, publication: DecodedReport | None
+    recovery: Recovery,
+    audit: DecodedReport | None,
+    publication: DecodedReport | None,
+    obligations: InputObligations | None,
 ) -> str:
     if recovery.decision == "recover":
         return ""
-    lines = render_issue_lines(audit, "audit", problem=recovery.audit_problem) + render_issue_lines(
-        publication, "publication", problem=recovery.publication_problem
+    lines = render_issue_lines(
+        audit, "audit", problem=recovery.audit_problem, obligations=obligations
+    ) + render_issue_lines(
+        publication, "publication", problem=recovery.publication_problem, obligations=obligations
     )
     return MARKER + "\n\nCurrent geofeed checks require attention.\n\n" + "\n".join(lines) + "\n"
 
@@ -324,15 +330,13 @@ def update(
     published = _decode(publication, "publication", revision, run)
     if _superseded(audited, published):
         return "superseded"
-    scope = revision_authority(revision)
+    obligations = revision_obligations(revision)
     window = current()
-    recovery = decide_recovery(
-        audited, published, expected=None if scope is None else scope.count, window=window
-    )
+    recovery = decide_recovery(audited, published, obligations=obligations, window=window)
     if window is None or recovery.decision == "superseded":
         return "superseded"
     complete = recovery.decision == "recover"
-    body = _issue_body(recovery, audited, published)
+    body = _issue_body(recovery, audited, published, obligations)
     for _ in range(READ_ATTEMPTS):
         pauses = issues.api.pauses
         existing = issues.find()

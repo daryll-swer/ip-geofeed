@@ -4,6 +4,8 @@ import json
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
+from ip_geofeed.domain.networks import network
+from ip_geofeed.domain.obligations import InputObligations
 from ip_geofeed.domain.observations import EvaluationWindow
 from ip_geofeed.domain.reports import RunBinding
 
@@ -37,10 +39,24 @@ LEGACY_OBSERVED: Object = {
     "prefixes": 7,
 }
 COUNTS = ("snapshot_rows", "collectors", "matching_paths", "prefixes")
-AUTHORITY_COUNT = 9
 POLICY = b'{"version":1,"delegations":["8.8.8.128/25"],"https_ports":[]}'
 SCOPE_FEED = b"8.8.8.0/24,,,,\r\n2001:0DB8:0000::/48,,,,\r\n" + b"".join(
     f"11.0.0.{i}/32,,,,\r\n".encode("ascii") for i in range(6)
+)
+OBLIGATIONS = InputObligations.derive(
+    frozenset(
+        network(value)
+        for value in ("8.8.8.0/24", "2001:db8::/48", *(f"11.0.0.{i}/32" for i in range(6)))
+    ),
+    frozenset({network("8.8.8.128/25")}),
+    SCOPE_FEED,
+    POLICY,
+)
+MANAGED_OBLIGATIONS = InputObligations.derive(
+    frozenset({network("8.8.8.0/24")}),
+    frozenset(),
+    b"8.8.8.0/24,,,,\r\n",
+    b'{"version":1,"delegations":[],"https_ports":[]}',
 )
 
 
@@ -65,14 +81,16 @@ def document(
     prefixes: int = 7,
     unavailable: bool = False,
     authority: int = 9,
+    selected: int = 3,
+    managed: int = 2,
 ) -> Object:
     stages: Object = {"input": complete(1), "authority": complete(authority)}
     findings: list[Object] = []
     outcome: Outcome = "pass"
     if mode == "publication":
-        stages.update(currency=complete(1), publication=complete(2))
+        stages.update(currency=complete(1), publication=complete(managed))
     else:
-        stages.update(bgp=complete(1), feeds=complete(3), rpki=complete(prefixes))
+        stages.update(bgp=complete(1), feeds=complete(selected), rpki=complete(prefixes))
         if unavailable:
             outcome = "incomplete"
             stages["bgp"] = execution("incomplete", "work-incomplete", 1, 1, 0)
@@ -91,7 +109,7 @@ def document(
         "outcome": outcome,
         "stages": stages,
         "observations": observations,
-        "discovery": {"selected_urls": 3, "managed_urls": 2},
+        "discovery": {"selected_urls": selected, "managed_urls": managed},
         "findings": findings,
     }
 

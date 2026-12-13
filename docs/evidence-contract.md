@@ -83,7 +83,14 @@ authority.expected == authority.attempted == authority.evaluated == required
 
 The three counts live under `stages.authority.work`. The adapter also
 checks the checkout against the event blobs before and after the child.
-It rejects a pass or warning if corroboration fails. Negative reports
+Apply [policy corroboration](adr/0018-policy-obligations.md) to each
+report separately. With no independent delegation, selected and managed
+counts must agree. With both managed and delegated work, a clean pass
+requires both classes. Neither prefix counts nor delegation counts
+determine the exact number of URLs. Check the address capacity of
+each class and the 4,096 selection budget before URL grouping. A
+single delegated URL can consume several selection slots.
+Both receivers reject a pass or warning if corroboration fails. Negative reports
 retain their findings without requiring successful discovery. Never infer the
 required number from the other report. Input failures and justified skips
 are not successes. Preserve them as such. Do not equate changing URL or
