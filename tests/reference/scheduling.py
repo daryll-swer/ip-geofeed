@@ -35,7 +35,32 @@ _GUARDS = {"discover guard", "read guard", "idle guard", "final"}
 _LOST = {"unavailable": "incomplete", "obsolete": "superseded"}
 
 
-def _guard_error(step: Step, window: int, bounds: _Bounds, generation: int, sweep: int) -> str:
+def _read_guard_error(
+    step: Step, bounds: _Bounds, generation: int, sweep: int, seen: set[tuple[int, int]]
+) -> str:
+    identity = step.generation, step.sweep
+    if not generation or identity != (generation, sweep + 1):
+        return "read guard reuses or skips a sweep"
+    if identity in seen:
+        return "duplicate pending read guard"
+    seen.add(identity)
+    end = {
+        (1, False): min(bounds.initial_guard, bounds.refresh),
+        (1, True): bounds.early_retry,
+        (2, False): bounds.initial_guard,
+        (2, True): bounds.late_retry,
+    }[generation, bool(sweep)]
+    return "late read guard" if step.time >= end else ""
+
+
+def _guard_error(
+    step: Step,
+    window: int,
+    bounds: _Bounds,
+    generation: int,
+    sweep: int,
+    seen: set[tuple[int, int]],
+) -> str:
     if step.kind not in _GUARDS:
         return ""
     if step.time >= window:
@@ -46,16 +71,7 @@ def _guard_error(step: Step, window: int, bounds: _Bounds, generation: int, swee
         if generation and not bounds.refresh <= step.time < bounds.initial_guard:
             return "rediscovery guard outside reserve"
     if step.kind == "read guard":
-        if not generation or (step.generation, step.sweep) != (generation, sweep + 1):
-            return "read guard reuses or skips a sweep"
-        end = {
-            (1, False): min(bounds.initial_guard, bounds.refresh),
-            (1, True): bounds.early_retry,
-            (2, False): bounds.initial_guard,
-            (2, True): bounds.late_retry,
-        }[generation, bool(sweep)]
-        if step.time >= end:
-            return "late read guard"
+        return _read_guard_error(step, bounds, generation, sweep, seen)
     if step.kind == "idle guard" and step.time >= (
         bounds.early_retry if generation == 1 else bounds.late_retry
     ):
@@ -107,6 +123,7 @@ def trace_error(trace: tuple[Step, ...], window: int) -> str:
     bounds = _WINDOWS[window]
     generation = sweep = 0
     matched = False
+    seen: set[tuple[int, int]] = set()
     last = Step("begin", 0)
     if not trace or trace[0].kind != "discover guard":
         return "missing initial guard"
@@ -119,7 +136,7 @@ def trace_error(trace: tuple[Step, ...], window: int) -> str:
             return "unknown action"
         error = (
             _closure_error(step, last, generation, sweep, matched)
-            or _guard_error(step, window, bounds, generation, sweep)
+            or _guard_error(step, window, bounds, generation, sweep, seen)
             or _work_error(step, last, bounds, generation, sweep)
         )
         if error:

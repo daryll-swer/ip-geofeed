@@ -44,6 +44,91 @@ from tests.support.issue_api import (
 
 
 class PublisherTests(PublisherFixture):
+    def test_tracking_issue_reselected_after_final_currency_before_patch(self) -> None:
+        for changed in (False, True):
+            with self.subTest(changed=changed):
+                selected = ISSUE if not changed else dict(ISSUE, body="operator removed marker")
+                currency = Mock(side_effect=(report_window(), report_window()))
+
+                def exchange(
+                    _path: str,
+                    _budget: Deadline,
+                    _token: str,
+                    *,
+                    method: str,
+                    payload: dict[str, str] | None,
+                    selected: dict[str, object] = selected,
+                    currency: Mock = currency,
+                ) -> Response:
+                    if method == "GET":
+                        return response([selected] if currency.call_count == 2 else [ISSUE])
+                    self.assertEqual(method, "PATCH")
+                    self.assertIsNotNone(payload)
+                    return response(dict(ISSUE, state="closed", state_reason="completed"))
+
+                self.exchange.reset_mock()
+                self.exchange.side_effect = exchange
+                if changed:
+                    with self.assertRaisesRegex(FetchError, "issue-selection-changed"):
+                        reconcile_fixture(
+                            self.issues, currency, self.audit, self.publication, REVISION
+                        )
+                else:
+                    self.assertEqual(
+                        reconcile_fixture(
+                            self.issues, currency, self.audit, self.publication, REVISION
+                        ),
+                        "closed",
+                    )
+                self.assertEqual(
+                    [call.kwargs["method"] for call in self.exchange.call_args_list],
+                    ["GET", "GET"] if changed else ["GET", "GET", "PATCH"],
+                )
+
+    def test_new_run_created_during_final_main_read_prevents_patch(self) -> None:
+        for superseded in (False, True):
+            with self.subTest(superseded=superseded):
+                main_reads = 0
+                newer = dict(RUN, id=11, run_number=71)
+
+                def exchange(
+                    path: str,
+                    _budget: Deadline,
+                    _token: str,
+                    *,
+                    method: str,
+                    payload: dict[str, str] | None,
+                    superseded: bool = superseded,
+                    newer: dict[str, object] = newer,
+                ) -> Response:
+                    nonlocal main_reads
+                    if method == "PATCH":
+                        self.assertIsNotNone(payload)
+                        return response(dict(ISSUE, state="closed", state_reason="completed"))
+                    if path.endswith("/runs/10"):
+                        return response(RUN)
+                    if "/runs?" in path:
+                        return page([RUN, newer] if superseded and main_reads == 2 else [RUN])
+                    if path.endswith("/heads/main"):
+                        main_reads += 1
+                        return response(MAIN)
+                    return response([ISSUE])
+
+                self.exchange.reset_mock()
+                self.exchange.side_effect = exchange
+                outcome = reconcile_fixture(
+                    self.issues,
+                    lambda: publisher_current(self.api, REPOSITORY, REVISION, 10, 2),
+                    self.audit,
+                    self.publication,
+                    REVISION,
+                )
+                self.assertEqual(outcome, "superseded" if superseded else "closed")
+                self.assertEqual(
+                    sum(call.kwargs["method"] == "PATCH" for call in self.exchange.call_args_list),
+                    int(not superseded),
+                )
+
     def test_issue_body_normalises_crlf_only_and_keeps_exact_bot_marker(self) -> None:
         body = MARKER + "\r\n\n old \r\ntail\rwith-CR\r\n"
         row = dict(ISSUE, body=body)
@@ -89,7 +174,7 @@ class PublisherTests(PublisherFixture):
             reconcile_fixture(self.issues, report_window, audit, self.publication, REVISION),
             "updated",
         )
-        intended = self.exchange.call_args_list[1].kwargs["payload"]["body"]
+        intended = self.exchange.call_args.kwargs["payload"]["body"]
         crlf = dict(ISSUE, body=intended.replace("\n", "\r\n", 1))
 
         self.exchange.reset_mock()
@@ -353,11 +438,12 @@ class PublisherTests(PublisherFixture):
         api = GitHubAPI(self.wire, "synthetic", Deadline(clock, 120), self.log)
         audit = json.loads(self.audit)
         audit["observations"]["snapshot_at"] = "2026-11-21T04:00:00Z"  # Exactly 12 h at evaluation.
-        snapshot = [response(run), page([run]), response(MAIN)]
+        snapshot = [response(run), page([run]), response(MAIN), page([run])]
         self.exchange.side_effect = [
             *snapshot,
             response([ISSUE]),
             *snapshot,
+            response([ISSUE]),
             response(dict(ISSUE, state="closed", state_reason="completed")),
         ]
 
@@ -393,7 +479,12 @@ class PublisherTests(PublisherFixture):
         ):
             with self.subTest(invalid=invalid):
                 self.exchange.reset_mock()
-                self.exchange.side_effect = [response(invalid), page([invalid]), response(MAIN)]
+                self.exchange.side_effect = [
+                    response(invalid),
+                    page([invalid]),
+                    response(MAIN),
+                    page([invalid]),
+                ]
                 with self.assertRaisesRegex(ApiError, "workflow-currency-unavailable"):
                     update(
                         self.issues,
@@ -438,7 +529,7 @@ class PublisherTests(PublisherFixture):
         for newer_run in (False, True):
             with self.subTest(newer_run=newer_run):
                 self.setUp()
-                snapshot = [response(RUN), page([RUN]), response(MAIN)]
+                snapshot = [response(RUN), page([RUN]), response(MAIN), page([RUN])]
                 after_delay = (
                     [response(RUN), page([RUN, dict(RUN, id=11, run_number=71)])]
                     if newer_run
@@ -523,12 +614,12 @@ class PublisherTests(PublisherFixture):
 
     def test_transient_empty_list_does_not_create_a_duplicate(self) -> None:
         warning = report_json("audit", REVISION, "warning")
-        self.exchange.side_effect = [response([]), response([ISSUE]), http(403)]
+        self.exchange.side_effect = [response([]), response([ISSUE]), response([ISSUE]), http(403)]
         with self.assertRaisesRegex(ApiError, "operation=issue-patch"):
             reconcile_fixture(self.issues, report_window, warning, self.publication, REVISION)
         self.assertEqual(
             [call.kwargs["method"] for call in self.exchange.call_args_list],
-            ["GET", "GET", "PATCH"],
+            ["GET", "GET", "GET", "PATCH"],
         )
         self.assertEqual(self.exchange.call_args.args[0], f"{PATH}/{ISSUE['number']}")
         self.assertEqual(self.timer.tick, 1)
@@ -604,7 +695,7 @@ class PublisherTests(PublisherFixture):
                     self.assertEqual(self.exchange.call_args.kwargs["method"], "GET")
 
     def test_null_or_malformed_final_currency_does_not_allow_close(self) -> None:
-        snapshot = [response(RUN), page([RUN]), response(MAIN)]
+        snapshot = [response(RUN), page([RUN]), response(MAIN), page([RUN])]
         for final, code in (
             ([response(None)], "workflow-currency-unavailable"),
             ([response(dict(RUN, head_repository=None))], "workflow-currency-unavailable"),

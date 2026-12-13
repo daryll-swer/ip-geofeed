@@ -10,6 +10,7 @@ from ip_geofeed.authority.asn import as_number
 from ip_geofeed.authority.discovery import Discovery, discover
 from ip_geofeed.authority.evidence import Evidence
 from ip_geofeed.domain.common import InputError
+from ip_geofeed.domain.execution import Disposition
 from ip_geofeed.domain.networks import Network
 from ip_geofeed.domain.policy import Policy
 from ip_geofeed.domain.reports import (
@@ -142,7 +143,7 @@ def _local_input(
     except InputError as exc:
         report.add("input", exc.severity, exc.code)
         if exc.severity == "failure":
-            report.evaluate("input", "candidate")
+            report.evaluate("input", "candidate", Disposition.FAILURE)
             report.finish("input")
             blocked = StageReason.INVALID_INPUT
         else:
@@ -150,7 +151,9 @@ def _local_input(
     except FetchError as exc:
         report.add("input", "incomplete", exc.code)
     else:
-        report.evaluate("input", "candidate")
+        report.evaluate(
+            "input", "candidate", Disposition.WARNING if feed.warnings else Disposition.COMPLETE
+        )
         report.finish("input")
         return policy, raw, feed
     if blocked is not None:

@@ -160,6 +160,8 @@ class GitHubAPI:
             delay = self._blocked_until - self.deadline.clock.now()
             if delay > 0:
                 self._pause(delay, receipt, budget or self.deadline)
+                if not self.ready:
+                    raise receipt.error("github-backoff-budget-exceeded")
 
     def _pause(self, delay: float, receipt: Receipt, budget: Deadline) -> None:
         try:

@@ -119,7 +119,7 @@ def whois_ranges(text: str) -> list[Registration]:
     result: list[Registration] = []
     try:
         for obj in rpsl_objects(text):
-            if not ({"inetnum", "inet6num"} & obj.keys()) or not apnic_source(obj):
+            if not apnic_source(obj):
                 continue
             span = _whois_span(obj)
             urls = obj.get("geofeed", []) or [

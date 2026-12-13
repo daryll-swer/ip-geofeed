@@ -186,6 +186,7 @@ class IssuesTests(unittest.TestCase):
                 response(run),
                 response({"workflow_runs": [run], "total_count": 1}),
                 response({"ref": "refs/heads/main", "object": {"type": "commit", "sha": REVISION}}),
+                response({"workflow_runs": [run], "total_count": 1}),
                 response([]),
             ]
             with (
@@ -199,12 +200,12 @@ class IssuesTests(unittest.TestCase):
             ):
                 self.assertEqual(main(["--apply"]), 0)
                 log.assert_called_once_with("issue-unchanged")
-            self.assertEqual(exchange.call_count, 4)
+            self.assertEqual(exchange.call_count, 5)
             for call in exchange.call_args_list:
                 self.assertEqual((call.args[0].host, call.args[0].port), ("api.github.com", 443))
                 self.assertEqual(call.args[4] if len(call.args) > 4 else "GET", "GET")
             self.assertEqual(
-                [call.kwargs.get("github_token") for call in exchange.call_args_list], [token] * 4
+                [call.kwargs.get("github_token") for call in exchange.call_args_list], [token] * 5
             )
 
     def test_entrypoint_token_rejections_are_named_and_do_not_start_transport(self) -> None:
@@ -252,6 +253,7 @@ class IssuesTests(unittest.TestCase):
         another = {**marked, "number": 10, "user": {"login": "human"}}
         transport = Mock()
         transport.github_exchange.side_effect = [
+            response([marked, another]),
             response([marked, another]),
             response(dict(marked, state="closed", state_reason="completed")),
         ]

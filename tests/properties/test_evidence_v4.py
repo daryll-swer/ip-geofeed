@@ -11,12 +11,13 @@ from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 from ip_geofeed.authority.discovery import discover
+from ip_geofeed.domain.common import object_fields
 from ip_geofeed.domain.execution import Disposition
 from ip_geofeed.domain.networks import Span, network
 from ip_geofeed.domain.obligations import CellWitness, PrefixWitness, cover, partition_scope
 from ip_geofeed.domain.policy import Policy
 from ip_geofeed.domain.reports import Report
-from ip_geofeed.evidence import validation
+from ip_geofeed.evidence import encoding, validation
 from ip_geofeed.evidence.encoding import decode_receipts, encode_receipts, serialise_report
 from ip_geofeed.evidence.receipts import GroupSelection
 from ip_geofeed.geofeed.parser import parse_feed
@@ -176,10 +177,8 @@ class EvidenceV4Tests(unittest.TestCase):
         for field, invalid in (
             ("authority", b64(b"\x05" + authority[1:])),
             ("groups", b64(b"\x62" + groups[1:])),
-            ("groups", b64(b"\x42" + groups[1:])),  # Equal incidence; disposition tie-break.
             ("authority", proof["authority"] + "="),
             ("selections", b64(selections[:-1])),
-            ("selections", b64(pack("!I", 511 << 13) + selections[4:])),
             ("selections", b64(selections[:4] + selections[:-4])),
         ):
             with self.subTest(field=field, invalid=invalid[:20]), self.assertRaises(ValueError):
@@ -192,6 +191,48 @@ class EvidenceV4Tests(unittest.TestCase):
             decode_receipts(proof, True)
         with self.assertRaises(ValueError):
             encode_receipts(replace(actual, selections=(GroupSelection(0, 512, 0, False),)))
+
+    def test_packed_guard_mutations_have_no_independent_rejection(self) -> None:
+        document = maximum()
+        proof = object_fields(document["receipts"])
+        rows = document["findings"]
+        if not isinstance(rows, list):
+            self.fail("missing fixture findings")
+        # The same two groups have equal incidence. Both orders have a
+        # matching warning finding; only the disposition tie-break differs.
+        warned = document | {
+            "findings": [
+                {"stage": "feeds", "severity": "warning", "code": "feed-warning"},
+                *rows[1:],
+            ]
+        }
+        groups = b64decode(str(proof["groups"]))
+        waiting = wire.encode(
+            warned | {"receipts": proof | {"groups": b64(groups[:1] + b"\x24" + groups[2:])}}
+        )
+        reversed_groups = wire.encode(
+            warned | {"receipts": proof | {"groups": b64(groups[:1] + b"\x42" + groups[2:])}}
+        )
+        self.assertEqual(decode_report(waiting, "audit", wire.REVISION).outcome, "warning")
+        with self.assertRaises(ValueError):
+            decode_report(reversed_groups, "audit", wire.REVISION)
+        with patch.object(encoding, "_ordered_incidence", return_value=True):
+            self.assertEqual(
+                decode_report(reversed_groups, "audit", wire.REVISION).outcome, "warning"
+            )
+
+        records = b64decode(str(proof["selections"]))
+        last = int.from_bytes(records[-4:]) | (511 << 13)
+        overflow = wire.encode(
+            document | {"receipts": proof | {"selections": b64(records[:-4] + pack("!I", last))}}
+        )
+        self.assertEqual(
+            decode_report(wire.encode(document), "audit", wire.REVISION).outcome, "warning"
+        )
+        with self.assertRaises(ValueError):
+            decode_report(overflow, "audit", wire.REVISION)
+        with patch.object(encoding, "MAX_PARTITIONS", 512):
+            self.assertEqual(decode_report(overflow, "audit", wire.REVISION).outcome, "warning")
 
     def test_equal_sized_route_substitution_cannot_match_both_commitments(self) -> None:
         data = json.loads(wire.encode(maximum()))

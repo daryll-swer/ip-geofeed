@@ -29,7 +29,9 @@ class _Objects:
         self.apnic_header = False
 
     def finish(self) -> None:
-        if self.current:
+        if self.previous is not None:
+            # Keep object boundaries even when none of its attributes are
+            # recognised, so a malformed object cannot simulate no entries.
             self.objects.append(self.current)
             self.current = {}
             if len(self.objects) > 1024:
@@ -88,4 +90,7 @@ def scalar(attrs: Attributes, key: str) -> str:
 
 def apnic_source(attrs: Attributes) -> bool:
     """Require an APNIC source, ignoring its trailing comment."""
-    return scalar(attrs, "source").partition("#")[0].strip() == "APNIC"
+    source = scalar(attrs, "source").partition("#")[0].strip()
+    if not source:
+        raise ValueError
+    return source == "APNIC"

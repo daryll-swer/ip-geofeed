@@ -20,7 +20,6 @@ class _RouteChecks:
     unavailable: bool = False
     invalid: bool = False
     vrp_cover: Span | None = None
-    irr_conflict: bool = False
 
     def eligible(self, routes: Iterable[Network]) -> list[Network]:
         candidates = set()
@@ -85,11 +84,16 @@ class _RouteChecks:
                 return "valid"
             if state == "not-found":
                 not_found = True
-                # Invalid and unavailable state-only checks already block fallback.
-                # NotFound can also conflict with a VRP from a row or block lookup.
-                cover = self.vrp_cover
-                self.irr_conflict |= cover is not None and cover.covers(Span.of(route))
         return "not-found" if not_found else None
+
+    def conflicting_not_found(self) -> bool:
+        # A covering VRP contradicts NotFound for any checked route, not
+        # just IRR candidates. The IRR route can be a less specific parent.
+        cover = self.vrp_cover
+        return cover is not None and any(
+            state == "not-found" and cover.covers(Span.of(route))
+            for route, state in self.states.items()
+        )
 
 
 def supporting_route(
@@ -111,13 +115,14 @@ def supporting_route(
     irr = checks.check_irr(prefix)
     if irr == "valid":
         return "valid"
-    if irr == "not-found" and not (checks.unavailable or checks.invalid or checks.irr_conflict):
+    conflict = checks.conflicting_not_found()
+    if irr == "not-found" and not (checks.unavailable or checks.invalid or conflict):
         # A registered route cannot cure invalid or unavailable routing evidence.
         return "irr"
     if checks.unavailable or observed is None:
         raise FetchError("lease-evidence-unavailable")
     if checks.invalid:
         return "invalid"
-    if checks.irr_conflict:
+    if conflict:
         raise FetchError("lease-evidence-unavailable")
     return "no-irr" if have_unknown else "no-route"

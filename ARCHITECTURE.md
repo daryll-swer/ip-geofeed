@@ -57,6 +57,11 @@ bounded records; `evidence/validation.py` checks untrusted claims
 and derives the outcome without calling the producer's outcome logic.
 Keep authenticated operations out of these modules.
 
+Corroborate disposition and diagnostic severity even for single-item
+work. Do not infer correctness from matching totals or a truncation
+marker. The [receipt controls](tests/properties/test_receipt_consistency.py)
+exercise contradictory attributions and neighbouring valid cases.
+
 [ADR 0016](docs/adr/0016-publication-integrity.md) binds both local
 publication inputs to the event commit. Managed comparisons use full
 responses, not cached bodies. The first polling phase yields to
@@ -111,6 +116,14 @@ The architecture suite builds one syntax tree per module for its own
 read-only checks. Temporary inventory fixtures always traverse afresh.
 
 [Workflow contracts](docs/adr/0010-workflow-contracts.md) parse the three reviewed workflows only in offline tests. They check execution and permission invariants alongside actionlint, without importing the YAML parser into any live command.
+
+The required job runs the candidate's own verifier. A passing result
+is not independent evidence that the candidate retained the checks.
+Review changes to the launcher, verifier, dependencies, test inventory
+and workflows against the accepted base. The test process audit hook
+detects accidental network use in that process only; it is not an OS
+sandbox and does not enforce isolation for subprocesses. Keep child
+commands and fixtures under review.
 
 [Verification](tools/verification.py) checks the Git and working-tree test inventories before importing the selected suites. It loads modules by qualified name inside the offline guard, then runs the standard library test runner. The [coverage collector](tools/statement_coverage.py) owns monitoring and critical statement thresholds. Both use the [source walker](tools/inventory.py) to reject symlinks and surface directory read failures. The quality commands and limited secret scan remain separate from the test result.
 

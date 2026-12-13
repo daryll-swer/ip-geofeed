@@ -66,6 +66,12 @@ Only the final status can establish an HTTP result. If a write loses
 the final reply, use [read-back](0003-issue-reconciliation.md), never
 replay the mutation.
 
+Validate [message framing](https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3)
+even when the body will not be read. An ambiguous redirect or error
+response cannot establish a target or a conclusive mismatch. Keep
+an [empty query distinct from an absent query](https://www.rfc-editor.org/rfc/rfc3986.html#section-6.2.3)
+when constructing the HTTPS request target.
+
 For public transient responses, respect
 [Retry-After](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3)
 including [429](https://www.rfc-editor.org/rfc/rfc6585.html#section-4).

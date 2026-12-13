@@ -158,6 +158,26 @@ Disposition codes: 0 unattempted, 1 attempted but inconclusive,
 conclusive evaluations. Exclusion cannot discharge an authority
 obligation. A delegated-only group has no managed byte comparison.
 
+Retain the private results of input, BGP and currency work as well
+as iterative work until projection. An explicit failure or warning
+without its stage's corresponding diagnostic cannot establish a pass.
+If that contradiction is present in private work, projection emits
+`incomplete` (exit 2), null receipts and the receipt-unavailable marker
+described below. Keep other supported failures; do not invent a missing
+diagnostic. The adapter and publisher must not recover from that
+fallback. If the contradiction is visible in supplied packed receipts,
+both receivers reject the report, even with another stage's limit marker.
+For packed authority and group dispositions, a limit marker cannot
+replace the required representative of a failure or warning.
+
+A missing-reference finding for a named query requires room for an
+unselected cell of the relevant policy class. For instance, a managed
+/32 with a selected group cannot also lack a reference. A /31 with
+one group could. Do not let a contradicted absence discredit an
+independently supported feed failure. Opaque labels cannot establish
+an exact cell identity. Invalid partition evidence on one prefix
+does not remove the capacity checks on other prefixes.
+
 Use lower-case hexadecimal SHA-256. For each route commitment sort
 the distinct networks using the prefix order above, then concatenate
 canonical ASCII CIDRs each followed by a single LF. Do not hash path
@@ -186,6 +206,13 @@ Use canonical UTC timestamps ending in `Z`. Snapshot age at evaluation
 must be between -300 and 43,200 seconds inclusive. Collector count can
 exceed matching paths: non-matching paths still identify collectors.
 Do not apply the age limit against the end of publication polling.
+
+Count distinct public prefixes named in RPKI failures, not messages.
+One evaluated route can fail both origin and maximum length checks;
+it cannot support two different failing prefix labels. When named
+failures account for every evaluated route, recompute their commitment
+and require an exact match. A digest alone cannot prove individual
+membership when the names describe only part of the evaluated set.
 
 The adapter allows two seconds of clock skew around the child invocation.
 The publisher independently requires evaluation between `run_started_at`

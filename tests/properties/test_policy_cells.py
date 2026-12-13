@@ -1,5 +1,6 @@
 """Independent input, adapter and publisher controls for policy cells."""
 
+import json
 from unittest.mock import Mock, patch
 
 from ip_geofeed.domain.common import object_fields
@@ -7,7 +8,7 @@ from ip_geofeed.github import issues
 from ip_geofeed.github.reporting import authority_scope_problem, decode_report, render_issue_lines
 from tests.reference.obligations import accepted_inputs
 from tests.support import wire
-from tests.support.scope import _EMPTY_POLICY, _OPEN, RevisionScopeFixture, _feed
+from tests.support.scope import _EMPTY_POLICY, _OPEN, RevisionScopeFixture
 from tools import live_checks
 
 
@@ -208,12 +209,15 @@ class RevisionScopeTests(RevisionScopeFixture):
             ("delegated-reference-missing", parent, True, False),
         ):
             with self.subTest(code=code, prefix=prefix, managed_missing=managed_missing):
+                absent = {(child, 0)} if prefix == child else {(parent, 1)}
+                if managed_missing:
+                    absent.add((parent, 0))
                 raw = wire.document(
                     "audit",
                     observations=wire.OBSERVED,
                     authority=2,
-                    selected=2,
-                    managed=1,
+                    selected=1 if managed_missing else 2,
+                    managed=0 if managed_missing else 1,
                 )
                 findings = [
                     {"stage": "authority", "severity": "failure", "code": code, "prefix": prefix},
@@ -233,11 +237,25 @@ class RevisionScopeTests(RevisionScopeFixture):
                             "prefix": parent,
                         }
                     )
-                report = decode_report(
+                # When the named feed has no selection, its claim can only
+                # be attributed to a failed group on another prefix.
+                seed = (
+                    findings
+                    if has_cell
+                    else [
+                        *findings,
+                        {"stage": "feeds", "severity": "failure", "code": "feed-http-status"},
+                    ]
+                )
+                encoded = json.loads(
                     wire.encode(
-                        raw | {"outcome": "failure", "findings": findings},
+                        raw | {"outcome": "failure", "findings": seed},
                         scope=accepted_inputs(inputs.feed_bytes, inputs.policy_bytes),
-                    ),
+                        omit=frozenset(absent),
+                    )
+                )
+                report = decode_report(
+                    wire.encode(encoded | {"findings": findings}),
                     "audit",
                     wire.REVISION,
                 )
@@ -270,7 +288,8 @@ class RevisionScopeTests(RevisionScopeFixture):
                         *findings,
                         {"stage": "feeds", "severity": "incomplete", "code": "finding-limit"},
                     ],
-                }
+                },
+                scope=accepted_inputs(inputs.feed_bytes, inputs.policy_bytes),
             ),
             "audit",
             wire.REVISION,
@@ -445,6 +464,8 @@ class RevisionScopeTests(RevisionScopeFixture):
                 )
 
     def test_publisher_omits_impossible_negative_detail_only_when_policy_is_known(self) -> None:
+        feed = b"11.0.0.0/31,,,,\r\n"
+        scope = accepted_inputs(feed, _EMPTY_POLICY)
         audit = wire.document(
             "audit", observations=wire.OBSERVED, authority=1, selected=1, managed=1
         ) | {
@@ -460,7 +481,7 @@ class RevisionScopeTests(RevisionScopeFixture):
                     "stage": "authority",
                     "severity": "failure",
                     "code": "lease-does-not-cover-row",
-                    "prefix": "11.0.0.0/32",
+                    "prefix": "11.0.0.0/31",
                 },
             ],
         }
@@ -475,9 +496,7 @@ class RevisionScopeTests(RevisionScopeFixture):
         for policy in (_EMPTY_POLICY, b"malformed"):
             with (
                 self.subTest(known=policy == _EMPTY_POLICY),
-                patch(
-                    "ip_geofeed.geofeed.scope.read_revision_inputs", return_value=(_feed(1), policy)
-                ),
+                patch("ip_geofeed.geofeed.scope.read_revision_inputs", return_value=(feed, policy)),
             ):
                 client = Mock()
                 client.find.return_value = _OPEN
@@ -485,8 +504,8 @@ class RevisionScopeTests(RevisionScopeFixture):
                     issues.update(
                         client,
                         lambda: wire.ATTEMPT,
-                        wire.forwarded(audit),
-                        wire.forwarded(publication),
+                        wire.forwarded(audit, scope=scope),
+                        wire.forwarded(publication, scope=scope),
                         wire.REVISION,
                         run=wire.BINDING,
                     ),

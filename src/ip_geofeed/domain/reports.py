@@ -116,6 +116,9 @@ class ReceiptSource:
     downstream: IdentityEvidence
     observed: frozenset[Network] | None
     rpki: IdentityEvidence
+    input: IdentityEvidence
+    bgp: IdentityEvidence
+    currency: IdentityEvidence
 
 
 @dataclass(frozen=True, slots=True)
@@ -600,6 +603,9 @@ class Report:
             freeze(self._progress[downstream]),
             self._observed,
             freeze(self._progress.get("rpki")),
+            freeze(self._progress["input"]),
+            freeze(self._progress.get("bgp")),
+            freeze(self._progress.get("currency")),
         )
 
         def build(observations: tuple[tuple[str, int | str], ...]) -> ReportSnapshot:

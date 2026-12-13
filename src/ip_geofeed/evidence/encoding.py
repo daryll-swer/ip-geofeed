@@ -300,12 +300,11 @@ def _check_conclusive_findings(snapshot: ReportSnapshot) -> None:
     source = snapshot.source
     downstream = "feeds" if snapshot.mode == "audit" else "publication"
     found = {(finding.stage, finding.severity) for finding in snapshot.findings}
-    compacted = {
-        finding.stage
-        for finding in snapshot.findings
-        if finding.code in {"finding-limit", SIZE_LIMIT}
-    }
+    # Compaction keeps a representative of each actionable severity per stage.
     for stage, evidence in (
+        ("input", source.input),
+        ("bgp", source.bgp),
+        ("currency", source.currency),
         ("authority", source.authority),
         (downstream, source.downstream),
         ("rpki", source.rpki),
@@ -313,11 +312,7 @@ def _check_conclusive_findings(snapshot: ReportSnapshot) -> None:
         codes = {state for _, state in evidence.results}
         if Disposition.FAILURE in codes and (stage, "failure") not in found:
             raise ValueError("failure finding missing from conclusive work")
-        if (
-            Disposition.WARNING in codes
-            and (stage, "warning") not in found
-            and stage not in compacted
-        ):
+        if Disposition.WARNING in codes and (stage, "warning") not in found:
             raise ValueError("warning finding missing from conclusive work")
 
 
