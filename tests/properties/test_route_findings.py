@@ -15,7 +15,7 @@ from ip_geofeed.domain.observations import ObservationEvidence
 from ip_geofeed.domain.reports import Report, corroborated_route_work, qualify_route_findings
 from ip_geofeed.evidence.decoding import decode_report
 from ip_geofeed.evidence.encoding import finalise_report
-from ip_geofeed.evidence.validation import assess_report
+from ip_geofeed.evidence.validation import assess_report, validate_report
 from ip_geofeed.github import issues
 from tests.reference import diagnostics as diagnostic_spec
 from tests.reference.route_findings import Claim, fits
@@ -1356,6 +1356,14 @@ class RouteFindingTests(unittest.TestCase):
         ):
             self.assertIn(_CONTRADICTION, output)
             self.assertEqual(
+                [
+                    line
+                    for line in output.splitlines()
+                    if line.startswith("- `audit/rpki`: **") and "**unverified detail**" not in line
+                ],
+                [f"- `audit/rpki`: **incomplete** (`{_CONTRADICTION}`)"],
+            )
+            self.assertEqual(
                 {line for line in output.splitlines() if line.startswith("- `audit/rpki`: `")},
                 expected_lines,
             )
@@ -1381,6 +1389,150 @@ class RouteFindingTests(unittest.TestCase):
                     self.assert_disputed_handoff(
                         wire.encode(_audit(ordered, evaluated, pending)), retained, status=2
                     )
+
+    def test_matching_singleton_commitments_cannot_account_for_two_evaluations(self) -> None:
+        a, b = "11.0.0.0/24", "11.0.1.0/24"
+        claims: tuple[Claim, ...] = ((a, "not-found"),)
+        audit = _audit(claims, (a, b))
+        self.assertEqual(validate_report(wire.encode(audit), "audit", wire.REVISION), "failure")
+        singleton = _commitment((a,))
+        object_fields(audit["receipts"]).update(observed_sha256=singleton, rpki_sha256=singleton)
+        raw = wire.encode(audit)
+        with self.assertRaises(ValueError):
+            validate_report(raw, "audit", wire.REVISION)
+        self.assert_disputed_handoff(raw, claims, status=1)
+
+    def test_wrong_count_observation_commitments_still_bound_named_membership(self) -> None:
+        a, b, c, d = (f"11.0.{i}.0/24" for i in range(4))
+        failure: Claim = (a, "not-found")
+        stops: tuple[Claim, ...] = ((b, "interrupted"), (c, "interrupted"))
+        cases = (
+            ((b,), stops[:1]),
+            ((b, c), stops),
+            ((a, b, c), (failure, *stops)),
+        )
+        for committed, retained in cases:
+            with self.subTest(committed=committed):
+                audit = _audit((failure, *stops), (a,), (b, c), observed=(a, b, c, d))
+                object_fields(audit["receipts"])["observed_sha256"] = _commitment(committed)
+                self.assert_disputed_handoff(wire.encode(audit), retained, status=2)
+
+    def test_unnamed_singleton_evaluation_cannot_erase_proven_observed_stops(self) -> None:
+        a, b, c, d = (f"11.0.{i}.0/24" for i in range(4))
+        stops: tuple[Claim, ...] = ((b, "interrupted"), (c, "interrupted"))
+        audit = _audit(stops, (a,), (b, c), observed=(a, b, c, d))
+        original = decode_report(wire.encode(audit), "audit", wire.REVISION)
+        self.assertIsNone(assess_report(original, wire.MANAGED_OBLIGATIONS).route_problem)
+        object_fields(audit["receipts"])["observed_sha256"] = _commitment((b, c))
+        self.assert_disputed_handoff(wire.encode(audit), stops, status=2)
+
+    def test_unknown_evaluation_membership_cannot_displace_observed_stops(self) -> None:
+        for size in range(2, 7):
+            routes = tuple(f"11.0.{i}.0/24" for i in range(size))
+            stop = "11.1.0.0/24"
+            claims: tuple[Claim, ...] = ((routes[0], "not-found"), (stop, "interrupted"))
+            with self.subTest(size=size):
+                audit = _audit(claims, routes, (stop,))
+                original = decode_report(wire.encode(audit), "audit", wire.REVISION)
+                self.assertIsNone(assess_report(original, wire.MANAGED_OBLIGATIONS).route_problem)
+                observed = _commitment((routes[0], stop))
+                object_fields(audit["receipts"])["observed_sha256"] = observed
+                self.assert_disputed_handoff(wire.encode(audit), claims, status=2)
+
+    def test_contradicted_scope_reserves_names_without_double_counting_collisions(self) -> None:
+        a, b, c, d = (f"11.0.{i}.0/24" for i in range(4))
+        stops: tuple[Claim, ...] = ((b, "interrupted"), (c, "interrupted"))
+        for label, retained in ((c, stops[:1]), (None, stops)):
+            with self.subTest(label=label):
+                audit = _audit((*stops, (label, "not-found")), (a, d), (b, c))
+                object_fields(audit["receipts"])["observed_sha256"] = _commitment((b, c))
+                self.assert_disputed_handoff(wire.encode(audit), retained, status=2)
+
+    def test_wrong_count_evaluation_commitments_still_bound_named_membership(self) -> None:
+        a, b, c, d, e, f = (f"11.0.{i}.0/24" for i in range(6))
+        failure: Claim = (a, "not-found")
+        stops: tuple[Claim, ...] = ((b, "interrupted"), (c, "interrupted"))
+        cases = (
+            ((b,), stops[1:]),
+            ((a,), (failure, *stops)),
+            ((b, c), ()),
+            ((a, b, c), (failure,)),
+        )
+        for committed, retained in cases:
+            with self.subTest(committed=committed):
+                audit = _audit((failure, *stops), (a, d, e, f), (b, c), observed=(a, b, c, d, e, f))
+                object_fields(audit["receipts"])["rpki_sha256"] = _commitment(committed)
+                self.assert_disputed_handoff(wire.encode(audit), retained, status=2)
+
+    def test_wrong_count_named_failure_cohort_preserves_compatible_redacted_sibling(self) -> None:
+        a, b, c, d = (f"11.0.{i}.0/24" for i in range(4))
+        claims: tuple[Claim, ...] = (
+            (a, "not-found"),
+            (b, "invalid-asn"),
+            (None, "invalid-length"),
+            (d, "interrupted"),
+        )
+        audit = _audit(claims, (a, b, c), (d,))
+        object_fields(audit["receipts"])["rpki_sha256"] = _commitment((a, b))
+        self.assert_disputed_handoff(wire.encode(audit), claims, status=2)
+
+    def test_matching_smaller_commitments_do_not_supply_a_phantom_redacted_slot(self) -> None:
+        a, b = "11.0.0.0/24", "11.0.1.0/24"
+        for reason in ("not-found", "invalid-asn"):
+            with self.subTest(reason=reason):
+                claims: tuple[Claim, ...] = ((a, "not-found"), (None, reason))
+                audit = _audit(claims, (a, b))
+                self.assertTrue(fits(claims, (a, b), ()))
+                singleton = _commitment((a,))
+                object_fields(audit["receipts"]).update(
+                    observed_sha256=singleton, rpki_sha256=singleton
+                )
+                retained = claims if fits(claims, (a,), ()) else ()
+                self.assert_disputed_handoff(wire.encode(audit), retained, status=1)
+
+    def test_matching_larger_evaluation_commitment_leaves_no_proven_pending_slot(self) -> None:
+        a, b, c, d, e = (f"11.0.{i}.0/24" for i in range(5))
+        claims: tuple[Claim, ...] = (
+            (b, "interrupted"),
+            (c, "interrupted"),
+            (d, "interrupted"),
+            (None, "interrupted"),
+        )
+        audit = _audit(claims, (a,), (b, c), observed=(a, b, c, d, e))
+        object_fields(audit["receipts"])["rpki_sha256"] = _commitment((b, c, d))
+        self.assert_disputed_handoff(wire.encode(audit), (), status=2)
+
+    def test_partial_route_commitments_leave_anonymous_work_and_recovery_controls_intact(
+        self,
+    ) -> None:
+        a, b, c, d = (f"11.0.{i}.0/24" for i in range(4))
+        claims: tuple[Claim, ...] = ((a, "not-found"), (None, "interrupted"))
+        self.assertTrue(fits(claims, (a, b), (c,)))
+        publication = decode_report(
+            wire.forwarded(_PUBLICATION), "publication", wire.REVISION, run=wire.BINDING
+        )
+        for doc, status, outcome, recovery in (
+            (_audit(claims, (a, b), (c,), observed=(a, b, c, d)), 2, "incomplete", "attention"),
+            (_audit((), (a, b)), 0, "pass", "recover"),
+        ):
+            raw = wire.encode(doc)
+            with self.subTest(outcome=outcome):
+                self.assertEqual(validate_report(raw, "audit", wire.REVISION), outcome)
+                forwarded = live_checks._validated_report(
+                    wire.child_output(raw),
+                    "audit",
+                    wire.REVISION,
+                    status,
+                    obligations=wire.MANAGED_OBLIGATIONS,
+                    audit_window=wire.ATTEMPT,
+                    run=wire.BINDING,
+                )
+                self.assertIsNone(forwarded.log_problem)
+                decoded = decode_report(forwarded.line, "audit", wire.REVISION, run=wire.BINDING)
+                decision = issues.decide_recovery(
+                    decoded, publication, obligations=wire.MANAGED_OBLIGATIONS, window=wire.ATTEMPT
+                )
+                self.assertEqual(decision.decision, recovery)
 
     def test_receiver_reserves_disputed_evaluation_without_losing_a_compatible_sibling(
         self,

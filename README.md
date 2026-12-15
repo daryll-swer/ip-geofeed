@@ -60,6 +60,10 @@ Each stage reports execution separately from findings. Evaluating six of seven o
 
 An RPKI timeout counts as an attempt only for the observed route in question. Checking another prefix cannot substitute for it. A mismatch between planned and observed routes makes the report incomplete, even when their counts agree.
 
+Check the report's revision before acting on it. Matching route
+digests alone do not establish how many routes were checked. A digest
+that identifies just one route contradicts a claim of two evaluations.
+
 A valid BGP snapshot with no observed routes produces a warning. It does not prove an outage or successful RPKI validation. A confirmed invalid route can have both an origin and a length finding. Neither can coexist with NotFound for that same evaluation. Treat conflicting diagnoses as disputed evidence, not a reason to change a ROA. See [routing outcomes](docs/adr/0002-independent-validation-and-publication.md#clarification-corroborating-route-evidence).
 
 An `incomplete` result can include a proven failure. For example, one
@@ -78,6 +82,13 @@ decode is not a fresh audit or permission to close an issue.
 Public checks respect [server retry delays](docs/adr/0019-http-retry-semantics.md),
 including on redirects. A wait that cannot fit the check's budget can
 leave verification incomplete; it does not establish a byte mismatch.
+
+An initial mismatch shows that the fetched bytes differed. It does
+not establish a persistent publication failure. Without a result
+after rediscovery, the issue retains the mismatch and marks
+publication incomplete. A refreshed mismatch still needs confirmation
+of the sweep and revision. An initial match needs final revision
+confirmation, but not a second discovery.
 
 Only two passing reports from the same current workflow attempt can close
 the tracking issue. Both must account for the [prefixes required by that

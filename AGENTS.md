@@ -109,6 +109,21 @@ from a draft. Swap two work identities without changing totals, repeat
 after rediscovery and check both limits: 100 findings and 32,703
 characters before stamping. Inspect the stamped line separately. Preserve
 supported failures; do not expose private work IDs in diagnostics.
+Check that neither a collector nor a draft can relabel completed work.
+Also copy the public evidence from a passing draft into an unplanned
+draft for another revision, without changing either identity. Check
+that this cannot issue passing receipts. Retain a value-copy control.
+With two evaluations and one named failure, substitute the singleton
+digest for both commitments. Keep the true two-route digest as a
+control. A mismatch with a partial list alone proves no exclusion.
+
+For a managed mismatch, inspect the publication discovery generation.
+Retain supported observations but require a refreshed evaluation for
+a conclusive failure. Test both generations with and without a pending
+guard. A guard is not a replacement sweep. Check the stage summary
+and the observed detail separately in the simulated issue.
+Repeat with an unfinished currency or publication stage. Exit 2
+does not corroborate the final sweep, even after rediscovery.
 
 For a [receiver change](docs/evidence-contract.md#receiver-assessment),
 compare the raw child line, stamped output, log, issue text and

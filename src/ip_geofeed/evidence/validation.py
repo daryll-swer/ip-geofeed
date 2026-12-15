@@ -37,6 +37,9 @@ type RouteFindingProblem = Literal["rpki-finding-contradiction"]
 type TerminalFindingProblem = Literal[
     "terminal-finding-contradiction", "terminal-finding-unverified"
 ]
+type PublicationNotice = Literal[
+    "publication-refresh-required", "publication-confirmation-unverified"
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,6 +52,7 @@ class ReportAssessment:
     terminal_problem: TerminalFindingProblem | None
     findings: frozenset[Finding]
     terminal_disputes: TerminalDisputes
+    publication_notice: PublicationNotice | None = None
 
     @property
     def has_problem(self) -> bool:
@@ -60,7 +64,9 @@ def assess_report(report: DecodedReport, obligations: InputObligations | None) -
     scope = corroborate(report, obligations) if obligations is not None else None
     scope_problem = authority_scope_problem(report, scope)
     route_problem: RouteFindingProblem | None = (
-        "rpki-finding-contradiction" if report.routes.disputed else None
+        "rpki-finding-contradiction"
+        if report.routes.scope_mismatch or report.routes.disputed
+        else None
     )
     terminal = _terminal_disputes(report, scope)
     terminal_problem: TerminalFindingProblem | None = (
@@ -72,8 +78,22 @@ def assess_report(report: DecodedReport, obligations: InputObligations | None) -
     )
     disputed = report.routes.disputed | terminal.incompatible | terminal.unverified
     supported = qualify_scope(report, tuple(f for f in report.findings if f not in disputed), scope)
+    publication_notice: PublicationNotice | None = None
+    if any(f.stage == "publication" and f.severity == "failure" for f in supported):
+        if report.receipts is None or report.receipts.generation != 2:
+            publication_notice = "publication-refresh-required"
+        elif report.outcome != "failure":
+            # Only a conclusive handoff corroborates the refreshed sweep
+            # and final currency through the adapter's revision channel.
+            publication_notice = "publication-confirmation-unverified"
     return ReportAssessment(
-        report, scope_problem, route_problem, terminal_problem, supported, terminal
+        report,
+        scope_problem,
+        route_problem,
+        terminal_problem,
+        supported,
+        terminal,
+        publication_notice=publication_notice,
     )
 
 

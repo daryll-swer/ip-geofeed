@@ -3,6 +3,7 @@
 import json
 import unittest
 from collections.abc import Callable
+from copy import deepcopy
 from dataclasses import replace
 from typing import Never
 from unittest.mock import Mock, patch
@@ -34,6 +35,7 @@ from tests.support.fixtures import (
     complete_discovery,
     complete_work,
     issue_lines,
+    projectable_report,
     report_fixture,
     serialise_fixture,
 )
@@ -62,6 +64,161 @@ def selection(url: str) -> Discovery:
 
 
 class ReportTests(unittest.TestCase):
+    def test_report_identity_cannot_be_reassigned_or_deleted(self) -> None:
+        revision, foreign = "1" * 40, "2" * 40
+        report = projectable_report("publication", revision)
+        baseline = finalise_report(report.snapshot())
+        self.assertIsNotNone(baseline.receipts)
+        for field, value in (("revision", foreign), ("mode", "audit")):
+            with self.subTest(field=field):
+                with self.assertRaises(AttributeError):
+                    setattr(report, field, value)
+                with self.assertRaises(AttributeError):
+                    delattr(report, field)
+                self.assertEqual(finalise_report(report.snapshot()), baseline)
+        self.assertEqual(validate_report(baseline.text, "publication", revision), "pass")
+        with self.assertRaises(ValueError):
+            validate_report(baseline.text, "publication", foreign)
+
+    def test_detached_report_cannot_relabel_construction_identity(self) -> None:
+        for mode in ("audit", "publication"):
+            with self.subTest(mode=mode):
+                draft = projectable_report(mode, REVISION).snapshot()
+                baseline = finalise_report(draft)
+                self.assertIsNotNone(baseline.receipts)
+                self.assertEqual(finalise_report(replace(draft)), baseline)
+                with self.assertRaisesRegex(ValueError, "invalid report identity"):
+                    finalise_report(replace(draft, revision="2" * 40))
+                with self.assertRaisesRegex(ValueError, "invalid report identity"):
+                    finalise_report(
+                        replace(draft, mode="publication" if mode == "audit" else "audit")
+                    )
+
+    def test_detached_publication_cannot_receive_another_revisions_completed_work(self) -> None:
+        donor = projectable_report("publication", "1" * 40).snapshot()
+        recipient = Report("publication", "2" * 40).snapshot()
+        self.assertEqual(finalise_report(donor).outcome, "pass")
+        self.assertIsNotNone(finalise_report(donor).receipts)
+        for foreign in (donor, deepcopy(donor)):
+            with self.subTest(copied=foreign is not donor):
+                moved = replace(
+                    recipient,
+                    stages=foreign.stages,
+                    findings=foreign.findings,
+                    discovery=foreign.discovery,
+                    source=foreign.source,
+                )
+                final = finalise_report(moved)
+                self.assertEqual((final.revision, final.exit_status), (recipient.revision, 2))
+                self.assertIsNone(final.receipts)
+                self.assertEqual(validate_report(final.text, "publication", "2" * 40), "incomplete")
+
+    def test_detached_nested_work_cannot_be_substituted_at_equal_public_counts(self) -> None:
+        original = projectable_report("publication", "1" * 40).snapshot()
+        foreign = projectable_report("publication", "2" * 40)
+        foreign.reset("input")
+        complete_work(foreign, "input", "foreign-input")
+        donor = foreign.snapshot()
+        self.assertEqual(original.stages, donor.stages)
+        self.assertEqual(original.findings, donor.findings)
+        self.assertIsNotNone(finalise_report(original).receipts)
+        self.assertIsNotNone(finalise_report(donor).receipts)
+        changed = replace(original, source=replace(original.source, input=donor.source.input))
+        final = finalise_report(changed)
+        self.assertEqual(final.exit_status, 2)
+        self.assertIsNone(final.receipts)
+
+    def test_frozen_report_preserves_opaque_hashable_work_identities(self) -> None:
+        class NoCopy:
+            def __deepcopy__(self, memo: object) -> Never:
+                raise AssertionError("work identities are opaque")
+
+        for mode in ("audit", "publication"):
+            for identity in (object(), ("typed", object()), NoCopy()):
+                with self.subTest(mode=mode, identity_type=type(identity)):
+                    report = projectable_report(mode, REVISION)
+                    report.reset("input")
+                    report.start("input", (identity,))
+                    report.attempt("input", identity)
+                    report.evaluate("input", identity)
+                    report.finish("input")
+                    final = finalise_report(report.snapshot())
+                    self.assertEqual(final.outcome, "pass")
+                    self.assertIsNotNone(final.receipts)
+
+    def test_mutable_network_attribute_cannot_rewrite_the_frozen_source_baseline(self) -> None:
+        draft = projectable_report("publication", REVISION).snapshot()
+        original = finalise_report(draft)
+        self.assertIsNotNone(original.receipts)
+        (witness,) = draft.source.prefixes
+        changed_address = network("8.8.8.1").network_address
+        for prefix in (witness, deepcopy(witness)):
+            with self.subTest(detached=prefix is not witness):
+                copy = replace(draft, source=replace(draft.source, prefixes=(prefix,)))
+                self.assertEqual(finalise_report(copy), original)
+                with patch.object(prefix.prefix, "broadcast_address", changed_address):
+                    final = finalise_report(copy)
+                self.assertEqual(final.outcome, "incomplete")
+                self.assertIsNone(final.receipts)
+        self.assertEqual(finalise_report(draft), original)
+
+    def test_detached_removal_of_collected_adverse_finding_cannot_enable_recovery(self) -> None:
+        for mode in ("audit", "publication"):
+            with self.subTest(mode=mode):
+                report = projectable_report(mode, REVISION)
+                report.add("input", "warning", "legacy-blank-country")
+                draft = report.snapshot()
+                baseline = finalise_report(draft)
+                self.assertEqual(baseline.outcome, "warning")
+                self.assertIsNotNone(baseline.receipts)
+                final = finalise_report(replace(draft, findings=()))
+                self.assertEqual(final.exit_status, 2)
+                self.assertIsNone(final.receipts)
+                self.assertEqual(validate_report(final.text, mode, REVISION), "incomplete")
+
+    def test_detached_supersession_cannot_be_removed_or_transferred(self) -> None:
+        current = projectable_report("publication", "1" * 40).snapshot()
+        obsolete = projectable_report("publication", "2" * 40)
+        obsolete.supersede()
+        stale = obsolete.snapshot()
+        self.assertEqual(finalise_report(stale).outcome, "superseded")
+        for original, donor, expected in (
+            (stale, current, "superseded"),
+            (current, stale, "incomplete"),
+        ):
+            with self.subTest(expected=expected):
+                final = finalise_report(
+                    replace(original, stages=donor.stages, findings=donor.findings)
+                )
+                self.assertEqual(final.outcome, expected)
+                self.assertIsNone(final.receipts)
+
+    def test_detached_value_copies_and_reordered_public_rows_preserve_receipts(self) -> None:
+        for mode in ("audit", "publication"):
+            with self.subTest(mode=mode):
+                report = projectable_report(mode, REVISION)
+                report.add("input", "warning", "legacy-blank-country")
+                report.add("input", "warning", "fixture-warning")
+                if mode == "audit":
+                    route = FIXTURE_ORIGINS[0]
+                    report.reset("rpki")
+                    report.start("rpki", (route,))
+                    report.attempt("rpki", route)
+                    report.record_route_result(
+                        route, Disposition.FAILURE, ("rpki-invalid-asn", "rpki-invalid-length")
+                    )
+                    report.finish("rpki")
+                draft = report.snapshot()
+                baseline = finalise_report(draft)
+                copy = deepcopy(draft)
+                self.assertIsNotNone(baseline.receipts)
+                self.assertEqual(finalise_report(copy), baseline)
+                reordered = finalise_report(
+                    replace(copy, stages=copy.stages[::-1], findings=copy.findings[::-1])
+                )
+                self.assertEqual(reordered.receipts, baseline.receipts)
+                self.assertEqual(reordered.outcome, baseline.outcome)
+
     def test_completing_rpki_removes_snapshot_only_missing_evidence(self) -> None:
         report = report_fixture("audit", REVISION, rpki=False)
         missing = {"stage": "rpki", "severity": "incomplete", "code": "rpki-evidence-missing"}

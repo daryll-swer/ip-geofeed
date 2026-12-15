@@ -41,6 +41,22 @@ process status or wire record. Only the detached final result may
 answer those questions. Never compute the command exit from an
 earlier stage summary. Re-encoding a final result cannot change it.
 
+Bind mode and revision when constructing the collector, before any
+work. They cannot be reassigned or deleted. A detached draft cannot
+transfer progress to another revision or mode. Reject such changes
+before fitting the report. The receivers must still compare the wire
+identity with their own invocation and accepted revision.
+
+Keep a private snapshot of the evidence behind that identity.
+Changing public work while leaving the revision untouched must not
+issue receipts. Include equal-count substitutions and removal of an
+adverse finding in the negative controls. Equal value copies and
+reordered stage rows are not substitutions. Additional input warnings
+cannot improve a verdict. Preserve supersession from the original,
+not a replacement. Bind network values without copying opaque work
+IDs: their identity may be significant. The binding does not
+defend against fabrication of the private original itself.
+
 Require exactly one execution row per stage for the draft's mode,
 in any order. Missing, duplicate or foreign rows are structural
 programming errors: raise `ValueError` before projection. Do not
@@ -191,6 +207,29 @@ distinguish a guard from a sweep start. A guard alone supplies no
 body. A new sweep replaces all prior body evidence, including results
 for unchanged URLs. A poll ending in a full match still requires a
 separate final currency confirmation.
+
+| Managed result | Receiver treatment |
+| --- | --- |
+| Complete matching first sweep | Eligible for recovery with all other checks, including final currency |
+| Initial mismatch or negative HTTP result only | Publication incomplete; retain the supported observation |
+| Refreshed complete negative sweep | Conclusive failure with final currency and corroborated sweep evidence |
+| Refreshed negative in an incomplete handoff | Retain the observation; confirmation unverified |
+| Replacement starts but does not finish | Incomplete; do not reuse the previous comparison |
+
+Generation 2 is required for a conclusive managed publication failure.
+The receiver must not promote an initial observation merely because
+the child supplied exit 1. Keep the raw handoff separate from the
+qualified issue summary. `publication-refresh-required` is a receiver
+notice, not a new wire finding. Exit 2 bypasses the adapter's
+conclusive session checks. Even a generation-2 negative then warrants
+`publication-confirmation-unverified`. Render supported negative
+details as `observed` in either case. Slow initial discovery can
+consume the first download window. The refreshed selection must have
+its own corroborated sweep, not necessarily a preceding download.
+An unused guard neither proves rediscovery
+nor discards an already completed refreshed comparison. Input errors,
+authority failures, skips, empty managed sets and supersession follow
+their own rules. No extra request is made by the receiver.
 
 Discovery requires `0 <= managed_urls <= selected_urls <= 4096`. Audit
 uses `selected_urls`; publication uses `managed_urls`. Changing the
@@ -667,7 +706,17 @@ Assess the original claims, not a list edited as conflicts are found.
 For each commitment check complete cohorts of names, singletons and
 a cohort one name short completed by one other reported name. Include
 the confirmed evaluated set plus one candidate for the observation.
-A match establishes that set. A mismatch disproves an individual only
+Check each named singleton, the named failures, the named interruptions
+and their union independently of the reported sizes. A matching
+commitment establishes that set. If its size contradicts the reported
+count, the report cannot support recovery. For example, a digest of
+A alone cannot describe two evaluations even if the observed digest
+is identical. Unknown evaluations cannot displace specific observed
+names. Reserve named failures and interruptions against each other.
+Dispute a name claimed on both sides without consuming an extra
+slot or displacing a sibling. Use one incomplete RPKI heading for the
+contradiction and retain supported diagnoses as details.
+A mismatch disproves an individual only
 if every other required member is established. Observed does not mean
 attempted. Use a linear number of probes in the bounded list of names;
 do not enumerate arbitrary subsets. Larger partial sets can hide

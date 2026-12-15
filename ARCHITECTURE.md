@@ -150,8 +150,11 @@ PRs run only the audit. On trusted main events the [workflow adapter](tools/live
 
 The two live operations emit [version 4 JSON](docs/evidence-contract.md) on stdout. The adapter checks the current invocation and exit status before passing each stamped result as a separate job output. It never reads a persisted report. The adapter and the privileged publisher each apply the [report validator](src/ip_geofeed/evidence/validation.py) to untrusted JSON. Only the publisher receives issue credentials. A process exit of zero alone cannot establish recovery.
 
-[Report](src/ip_geofeed/domain/reports.py) tracks plans, attempts,
-conclusive results and their diagnostic support. Rediscovery resets
+[Report](src/ip_geofeed/domain/reports.py) binds the mode and revision
+before collecting plans, attempts, results and diagnoses. Finalisation
+checks both the draft identity and the original evidence behind it.
+Copying completed work into a different draft must not grant a pass.
+Rediscovery resets
 authority and dependent work together. A draft contains private
 identities: never log it or use it as a public report. Only
 [finalisation](docs/adr/0021-execution-receipts.md#one-producer-verdict)
@@ -168,6 +171,13 @@ derive [policy obligations](docs/adr/0018-policy-obligations.md) from
 the event revision. A matching pair of reports is insufficient on its
 own. Recovery is a decision on evidence;
 issue rendering cannot grant permission to close.
+
+The receiver distinguishes an observed mismatch from a conclusive
+publication failure. It checks the final discovery generation in the
+report assessment. Rendering preserves qualified details even when
+missing refresh evidence makes the stage incomplete. Incomplete
+handoffs bypass the adapter's conclusive session check, so a second
+discovery alone cannot establish a confirmed negative.
 
 Within `geofeed/`, `records.py` reads CSV records and canonicalises
 prefixes using the standard library. `parser.py` adds geography checks.
