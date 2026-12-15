@@ -29,6 +29,7 @@ from ip_geofeed.networking.deadlines import Deadline, FetchError
 from ip_geofeed.networking.transport import Response
 from ip_geofeed.publication.verification import verify_publication
 from tests.support.fixtures import (
+    FIXTURE_ORIGINS,
     Timer,
     complete_discovery,
     complete_work,
@@ -66,7 +67,7 @@ class ReportTests(unittest.TestCase):
         missing = {"stage": "rpki", "severity": "incomplete", "code": "rpki-evidence-missing"}
         self.assertIn(missing, report.findings)
         self.assertEqual(finalise_report(report.snapshot()).outcome, "incomplete")
-        complete_work(report, "rpki", "route-one", "route-two")
+        complete_work(report, "rpki", *FIXTURE_ORIGINS)
         self.assertNotIn(missing, report.findings)
         self.assertEqual(report.stages["rpki"].state, "complete")
         self.assertEqual(validate_report(serialise_fixture(report), "audit", REVISION), "pass")

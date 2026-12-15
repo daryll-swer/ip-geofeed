@@ -4,10 +4,9 @@ Read [AGENTS.md](AGENTS.md), [architecture](ARCHITECTURE.md) and the applicable 
 
 ## Semantic consistency
 
-**Release status:** [#35 publication recovered](#publication-recovery)
-on the unchanged revision. For the [cross-layer tests](#independent-cross-layer-checks),
-check the protected PR for the tested tree, hosted results and
-post-merge evidence before starting the final independent audits.
+**Release status:** [#36 verified](https://github.com/daryll-swer/ip-geofeed/pull/36#issuecomment-7735874722)
+at `2c80eda`. Follow up [RPKI attempt identity](#rpki-attempt-identity)
+before restarting both final independent audits.
 
 Baseline: [PR #28](https://github.com/daryll-swer/ip-geofeed/pull/28#issuecomment-7677403161)
 at `bbc9268`. Local validation, comparison and strict checks passed:
@@ -35,7 +34,7 @@ counterexamples, not observed production incidents.
 4. Verified [PR #35](https://github.com/daryll-swer/ip-geofeed/pull/35#issuecomment-7730829868) at `9ded59b`:
    separate receiver responsibilities without changing accepted cases.
 5. [Cross-layer tests](#independent-cross-layer-checks) and documentation
-   reviewed locally. No change to the production implementation.
+   released in #36. No change to the production implementation.
 
 Admission: independently checked 714 scope cases, 432 input-refusal
 variants and the live entry points with forbidden transport. Count the
@@ -359,6 +358,101 @@ Record evidence on each PR. Reproduce any new defect, retain a regression
 and repeat through a protected fix. Finish with separate requirements
 and adversarial audits of the same unchanged main commit. Any change
 resets both reviews. A green job alone is not release evidence.
+
+### RPKI attempt identity
+
+Both #36 workflows passed on the reviewed tree: 716 tests, nine
+authority queries, seven evaluated origins, one managed publication.
+Both endpoints matched Git. The publisher made no change.
+
+The behaviour-first audit reproduced a producer defect offline.
+Observe A and B. Plan A and C, attempt both and evaluate A only.
+The resulting audit credited two attempts and retained the same
+receipts as an interrupted lookup of B. Both outcomes were incomplete;
+this did not demonstrate false recovery or a live scheduling error.
+The live path normally plans from the observed set.
+
+Baseline on `2c80eda`: independently enumerated both IP families,
+observing A and B and planning AB, AC, A, ABC or C. For each planned
+identity try no attempt, pending without a diagnosis, timeout,
+valid or NotFound. Of 320 incorrect plans, 122 outputs failed
+decoding. Among the remaining cases, 166 had incorrect work counts
+and 66 retained receipts (overlapping categories). The 50 exact-plan
+controls did not exhibit these defects. This is a synthetic test of
+private work accounting, not a sample of production failures.
+
+Two other observations were consistent with existing decisions:
+late contradictions preserve evaluated counts but withdraw receipts;
+a main change after the last successful currency check may go
+unobserved during issue reselection. In a two-page mock, observed
+supersession, a changed issue and a retry pause each stopped the
+write. See [the race limit](docs/adr/0003-issue-reconciliation.md#consequences).
+
+The producer now corroborates route identities in both progress
+and finalisation. A finalisation-only fix left 288 incorrect progress
+counts in the same matrix. With both paths checked, all 370 reports
+decoded and agreed with the independent counts. No incorrect plan
+retained receipts. Through the adapter and mock writer only the two
+complete, valid controls requested closure. No wire, receiver, input
+or network change. See [the contract](docs/evidence-contract.md#route-diagnostic-consistency)
+and [regressions](tests/properties/test_route_findings.py).
+
+Review found a second gap: rejected transitions left no identity
+in the work set, and discarded details could suppress the missing
+evidence notice. The producer now checks which private routes
+support each retained diagnosis. A separate 512-case matrix varied
+public or redacted routes, plan membership, attempts and results,
+late calls, unbound stops and deadlines. Before correction: 24
+undecodable reports, 68 disputes and 32 cases retaining receipts
+after illegal work. After correction: none in those categories;
+supported negative findings survived. Recheck both matrices on
+accepted main. These cases do not attest remote queries.
+
+Direct evaluation and batch submission previously disagreed in
+eight of 50 active or frozen transition pairs. Both paths now use
+the same transition rules. Across the independent inventory's
+176 known codes and both APIs, 259 of 352 synthetic interruption
+placements previously produced undecodable output. After admission
+checks, all 78 legitimate placements survived. Four attempts to
+insert report-only markers raised the expected error; the rest
+decoded without a placement mismatch. The receiver is unchanged.
+
+Review also exercised premature results and frozen contradictions
+in 30 paired execution orders. Reject the new work without losing
+an independently attempted sibling. When investigating a missing
+diagnosis, compare retained contributor identities and reasons
+before wire fitting. Tests that deliberately replace fields of a
+frozen draft simulate internal evidence loss, not a public write
+path or a demonstrated live incident.
+
+The final review cases distinguished evidence loss from legitimate
+compaction. Two pending contradictions shared one truthful marker;
+losing one private diagnosis went unnoticed. Swapping the successful
+and pending routes also changed the partial commitment without
+changing counts. Compare against the original frozen route projection
+before normalisation. Test equal copies, collection and wire limits,
+rejected calls on completed and skipped stages, and both directions
+of the diagnostic inventory. Coordinated fabrication of the original
+and replacement evidence is outside this check.
+
+Two draft checks distinguish malformed structure from recoverable
+loss. A missing stage raised a lookup error and a duplicate could
+silently retain receipts. Reject both before projection. Removing
+the last attempt from a timeout left zero credited attempts but
+suppressed the new missing-work marker. Recompute the marker after
+qualifying the surviving findings, including sibling controls.
+
+Caller ownership matters too. Changing a caller's IPv6 network
+address after collection could change both commitments without
+changing the verdict when the two addresses hashed alike. Recheck
+by-value admission before and after snapshotting, including distinct
+objects, mixed results and resets. The live caller does not mutate
+the network objects. This is an offline robustness case.
+
+Next: check the protected follow-up PR for the reviewed tree, strict
+checks and production evidence. After verification, restart both
+independent audits on unchanged accepted main. Neither partial review
+of #36 counts as a clean final audit.
 
 ## Evidence redesign
 

@@ -1,12 +1,12 @@
 """Finalise private execution as one bounded public report."""
 
 import json
+from collections import Counter
 from collections.abc import Hashable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from ip_geofeed.domain.common import load_json, object_fields
 from ip_geofeed.domain.execution import Disposition, IdentityEvidence
-from ip_geofeed.domain.networks import Network
 from ip_geofeed.domain.obligations import cover
 from ip_geofeed.domain.observations import ObservationEvidence
 from ip_geofeed.domain.reports import (
@@ -17,6 +17,7 @@ from ip_geofeed.domain.reports import (
     REPORT_VERSION,
     SEVERITY,
     SIZE_LIMIT,
+    STAGES,
     DiscoveryCounts,
     Execution,
     Finding,
@@ -27,6 +28,9 @@ from ip_geofeed.domain.reports import (
     StageState,
     WorkFindings,
     authority_collision,
+    corroborate_route_execution,
+    corroborated_route_work,
+    qualify_route_findings,
     supports_url_guard,
 )
 from ip_geofeed.domain.retention import RECEIPTS_UNAVAILABLE, REFERENCE_COLLISION, discard_optional
@@ -137,19 +141,13 @@ def _route_commitments(snapshot: ReportDraft) -> tuple[str | None, str | None]:
     source = snapshot.source
     if not source.route_findings_projectable:
         raise ValueError("route finding lacks reconciled execution evidence")
-    observed = rpki = None
-    if source.observed is not None:
-        observed = prefix_commitment(source.observed)
-        route_ids: set[Network] = set()
-        for route, _ in source.rpki.results:
-            if route not in source.observed:
-                raise ValueError("unobserved route identity")
-        # Intersect the reference set with actual conclusive receipt keys,
-        # never with the plan or the count of attempted requests.
-        actual = dict(source.rpki.results)
-        route_ids.update(route for route in source.observed if route in actual)
-        rpki = prefix_commitment(route_ids)
-    return observed, rpki
+    if source.observed is None:
+        return None, None
+    actual = dict(source.rpki.results)
+    return (
+        prefix_commitment(source.observed),
+        prefix_commitment(route for route in source.observed if route in actual),
+    )
 
 
 def _check_conclusive_findings(snapshot: ReportDraft, findings: Iterable[Finding]) -> None:
@@ -344,6 +342,67 @@ def _evidence_stage(snapshot: ReportDraft) -> ReportStage:
     return "bgp" if snapshot.mode == "audit" and snapshot.observations else "authority"
 
 
+def _route_execution(snapshot: ReportDraft) -> tuple[ReportDraft, bool]:
+    """Align public route execution and claims with the detached private proof."""
+    original = snapshot._route_projection
+    if snapshot.mode != "audit":
+        if original is not None:
+            raise ValueError("publication cannot include an audit route projection")
+        return snapshot, True
+    if original is None:
+        raise ValueError("audit requires an original route projection")
+    source = snapshot.source
+    recorded = dict(snapshot.stages)["rpki"]
+    route_findings = tuple(finding for finding in snapshot.findings if finding.stage == "rpki")
+    intact = original.matches(snapshot, recorded, route_findings)
+    routing, supported = corroborate_route_execution(source.observed, source.rpki, recorded)
+    work = corroborated_route_work(source.observed, source.rpki)
+    # Check the detached pairs before any wire fitting can discard a finding.
+    counts = Counter(finding for finding, _ in source.route_contributors)
+    contributors = {
+        finding: owners for finding, owners in source.route_contributors if counts[finding] == 1
+    }
+    supported &= len(contributors) == len(source.route_contributors) and contributors.keys() <= set(
+        snapshot.findings
+    )
+    diagnosis_counts = Counter(route for route, _ in source.route_diagnoses)
+    diagnoses = {
+        route: diagnosis
+        for route, diagnosis in source.route_diagnoses
+        if diagnosis_counts[route] == 1
+    }
+    supported &= len(diagnoses) == len(source.route_diagnoses)
+    findings = snapshot.findings
+    if not intact:
+        work = original.surviving_work(work)
+        routing, _ = corroborate_route_execution(source.observed, work, routing)
+        original_bindings = dict(original.contributors)
+        contributors = {
+            finding: owners & original_bindings.get(finding, frozenset())
+            for finding, owners in contributors.items()
+        }
+        diagnoses = original.surviving_diagnoses(diagnoses)
+        original_rows = set(original.findings)
+        findings = tuple(f for f in findings if f.stage != "rpki" or f in original_rows)
+    rows, backed = qualify_route_findings(
+        findings,
+        contributors,
+        work,
+        routing,
+        diagnoses,
+    )
+    projectable = intact and supported and backed
+    if projectable and tuple(rows) == snapshot.findings:
+        return snapshot, True
+    return replace(
+        snapshot,
+        stages=tuple(
+            (stage, routing if stage == "rpki" else row) for stage, row in snapshot.stages
+        ),
+        findings=tuple(rows),
+    ), projectable
+
+
 def _fit_report(
     snapshot: ReportDraft,
     rows: list[Finding],
@@ -402,10 +461,16 @@ def _fit_report(
 
 def finalise_report(snapshot: ReportDraft) -> FinalReport:
     """Project and fit one detached draft; only the fitted value has a verdict."""
+    expected = STAGES[snapshot.mode]
+    if len(snapshot.stages) != len(expected) or {stage for stage, _ in snapshot.stages} != set(
+        expected
+    ):
+        raise ValueError("invalid report stages")
     _check_observations(snapshot)
+    snapshot, routes_match = _route_execution(snapshot)
     rows, supported = _qualify_work(snapshot)
     try:
-        receipts = _project_receipts(snapshot, rows) if supported else None
+        receipts = _project_receipts(snapshot, rows) if supported and routes_match else None
         encoded_receipts = encode_receipts(receipts) if receipts is not None else None
     except ValueError:
         receipts = None

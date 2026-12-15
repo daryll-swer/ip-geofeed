@@ -100,12 +100,14 @@ def produce(
     unfinished: ReportStage | None = None,
 ) -> Report:
     report = Report(mode, REVISION)
+    origins = tuple(network(f"11.0.{i}.0/24") for i in range(REQUIRED["audit"]["rpki"]))
     for stage, count in REQUIRED[mode].items():
         size = stop if stage == interrupted and shrink else count
-        report.start(stage, range(size))
-        for identity in range(size):
+        identities = origins[:size] if stage == "rpki" else range(size)
+        report.start(stage, identities)
+        for position, identity in enumerate(identities):
             report.attempt(stage, identity)
-            if stage == interrupted and identity == stop:
+            if stage == interrupted and position == stop:
                 break
             report.evaluate(stage, identity)
         if stage == unfinished:
@@ -114,7 +116,7 @@ def produce(
         if stage == "bgp" and interrupted != "bgp":
             report.record_observation(
                 ObservationEvidence.from_document(dict(OBSERVED)),
-                tuple(network(f"11.0.{i}.0/24") for i in range(7)),
+                origins,
             )
         if stage == "authority":
             if interrupted == "authority":

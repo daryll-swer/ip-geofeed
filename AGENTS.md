@@ -146,6 +146,17 @@ by canonical route within one audit, before retention and at each
 receiver. Test contradictory and compatible pairs with an unaffected
 sibling. Verify issue text and the mock write count, not just the exit.
 Never infer a shared route from two redacted labels.
+When checking RPKI progress, substitute a foreign route in an
+equal-sized plan before its first attempt, during a timeout and
+after evaluation. Compare counts, retained siblings and receipts
+with an interrupted exact plan. Matching observation and result
+counts alone cannot verify the intervening attempts.
+Exercise rejected attempts before and after freezing partial work.
+Separate a stage deadline from an unbound lookup stop. Check that
+the missing-evidence marker reflects surviving diagnoses.
+Compare direct and batched results, including conflicts after a
+partial finish. Run the independent diagnostic inventory through
+both APIs; keep a valid unknown extension as a control.
 An unverified finding does not free a proven work slot. Inspect
 both commitments before charging interruptions, then compare **which**
 details survived. Check raw workflow outputs separately from the
