@@ -37,6 +37,16 @@ prefixes. Reject more than 1,024 distinct prefixes before registry I/O.
 A nested prefix remains distinct. Shared work does not relax the rule
 against explicit rows in an independent delegation.
 
+### Clarification: combined candidate admission
+
+Previously the offline commands parsed both inputs separately. This
+allowed a valid pair of files to exceed the live discovery budget or
+claim an independently published child. Apply the [admission table](../evidence-contract.md#candidate-admission)
+before external work. Bound the distinct union before inspecting
+containment so that unsupported inputs do not trigger unbounded
+partition work. Keep the independent receiver checks: a claim of
+successful local admission does not prove the accepted revision passed.
+
 ## Consequences
 
 Test permitted, malformed and blocked redirects, including a subsequent

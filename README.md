@@ -26,6 +26,11 @@ The required check validates the proposed feed even when the previous version ca
 
 Use regular files for the candidate, policy and optional comparison. Do not supply a pipe or a symlink. An unavailable historical file affects comparison only.
 
+The candidate and policy must also work together. Their combined
+scope is limited to 1,024 distinct prefixes. A row may cover a smaller
+independent delegation but cannot equal it or lie inside it. These
+checks run offline and do not require a live BGP announcement.
+
 Use Git and the exact final CPython release in [`.python-version`](.python-version) as `python3` with pip. From the repository root on macOS arm64 or glibc Linux x86-64:
 
 ```bash

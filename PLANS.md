@@ -2,6 +2,51 @@
 
 Read [AGENTS.md](AGENTS.md), [architecture](ARCHITECTURE.md) and the applicable ADR before editing. Recheck the actual checkout, protection and current workflow results; recorded observations are not live health.
 
+## Semantic consistency
+
+Baseline: [PR #28](https://github.com/daryll-swer/ip-geofeed/pull/28#issuecomment-7677403161)
+at `bbc9268`. Local validation, comparison and strict checks passed:
+539 tests, 4,027/4,484 statements. Reproduced offline before editing:
+both candidate commands accepted 1,025 prefixes and an explicit row
+inside a delegation in both families. The receiver rendered NotFound
+alongside either invalidity for one route. Four synthetic undiagnosed
+failures gave a passing snapshot but incomplete output. These are
+counterexamples, not observed production incidents.
+
+1. Locally verified: check candidate and policy together before comparison or
+   live requests. Keep remote and historical parsing independent.
+2. Check diagnostic compatibility per established route identity.
+3. Finalise one immutable verdict after receipt and retention checks.
+4. Separate receiver responsibilities without changing accepted cases.
+5. Exercise the contract across layers against an independent oracle.
+
+The candidate gate matched an independent address enumeration and
+boundary matrix in 714 cases. Of those, 72 refusals were also exercised
+through both live entry functions with synthetic input, forbidden
+transport construction, adapter and publisher decisions. The real
+publication launcher sent no revision requests in four rejected cases
+with a valid synthetic channel. Draft receivers allowed competing
+stops, unattempted input, missing skips and an unsupported conflict
+against oversized inputs. Require exact refusal evidence and qualify
+conflicts without a bounded scope. See [admission](docs/evidence-contract.md#candidate-admission).
+The corrected receivers agreed on 432 combinations: 428 rejected,
+four valid controls. Six bad generation claims previously passed.
+All 549 tests passed locally, retaining all 539 baseline identities;
+4,075/4,522 statements. Validation, comparison, Ruff, formatting,
+strict mypy, actionlint and the limited scan passed. The 23 advisory
+production Any diagnostics were unchanged. Independent reviews found
+no remaining admission blocker. The valid socket experiment is an
+additional offline check, not a claim about production traffic.
+
+Next: verify the [admission PR](https://github.com/daryll-swer/ip-geofeed/pulls?q=is%3Apr+head%3Afix%2Fcandidate-policy-admission)
+and both production workflows before starting route consistency.
+Each step requires independent review, protected CI and production
+verification on its accepted revision before the next deployment.
+Record evidence on each PR. Reproduce any new defect, retain a regression
+and repeat through a protected fix. Finish with separate requirements
+and adversarial audits of the same unchanged main commit. Any change
+resets both reviews. A green job alone is not release evidence.
+
 ## Evidence redesign
 
 Baseline: `ddf1658` (426 tests). Preserve the exact feed, policy, network

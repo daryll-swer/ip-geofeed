@@ -9,6 +9,7 @@ from ip_geofeed.domain.common import InputError
 from ip_geofeed.domain.networks import net_key
 from ip_geofeed.geofeed.files import POLICY_PATH, load_policy, read_bounded, read_revision
 from ip_geofeed.geofeed.parser import Feed, parse_feed
+from ip_geofeed.geofeed.scope import admit_candidate
 
 
 class _Arguments(argparse.Namespace):
@@ -64,9 +65,10 @@ def main(command: str, argv: list[str]) -> int:
     """Validate candidate and policy before optionally comparing a historical feed."""
     args = _arguments(command, argv)
     try:
-        load_policy(args.policy)
+        policy = load_policy(args.policy)
         candidate = read_bounded(args.geofeed)
         feed = parse_feed(candidate, own=True)
+        admit_candidate(feed.rows, policy)
     except (OSError, InputError) as exc:
         reason = exc if isinstance(exc, InputError) else "local-file-unavailable"
         print(f"ERROR: {reason}", file=sys.stderr)

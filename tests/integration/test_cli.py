@@ -7,12 +7,14 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from ipaddress import ip_address
 from itertools import permutations
 from pathlib import Path
 
 from ip_geofeed.domain.common import BODY_LIMIT
 from ip_geofeed.github.ref_channel import FD_ENV
 from ip_geofeed.github.reporting import validate_report
+from tests.reference.obligations import admission
 from tests.support import wire
 
 CLI = Path(__file__).resolve().parents[2] / "geofeed"
@@ -22,6 +24,14 @@ BYTE_ONLY = "NOTE: historical comparison found byte-only differences (no locatio
 REVISION = "a" * 40
 GIT_COMMAND = ["--no-lazy-fetch", "--no-replace-objects", "cat-file"]
 POLICY = b'{"version":1,"delegations":[],"https_ports":[]}'
+
+
+def candidate_rows(prefixes: tuple[str, ...], *, ending: str = "\r\n") -> bytes:
+    return "".join(f"{prefix},,,,{ending}" for prefix in prefixes).encode("ascii")
+
+
+def candidate_policy(delegations: tuple[str, ...]) -> bytes:
+    return json.dumps({"version": 1, "delegations": delegations, "https_ports": []}).encode("ascii")
 
 
 class CliTests(unittest.TestCase):
@@ -96,6 +106,107 @@ class CliTests(unittest.TestCase):
     def assert_unavailable(self, result: subprocess.CompletedProcess[str], reason: str) -> None:
         self.assertEqual((result.returncode, result.stdout), (0, SUCCESS))
         self.assertEqual(result.stderr, f"WARNING: historical comparison unavailable ({reason})\n")
+
+    def test_validate_and_compare_admit_the_combined_candidate_scope(self) -> None:
+        policy = self.work / "candidate policy.json"
+        self.base.write_bytes(b"not-a-prefix,,,,\n")
+        for start, parent, child, adjacent, disjoint in (
+            ("11.0.0.0", "8.8.8.0/24", "8.8.8.0/25", "8.8.8.128/25", "12.0.0.0/8"),
+            ("2600::", "2001:4860::/32", "2001:4860::/33", "2001:4860:8000::/33", "2800::/12"),
+        ):
+            address = ip_address(start)
+            hosts = tuple(f"{address + i}/{address.max_prefixlen}" for i in range(1025))
+            for rows, delegations, expected in (
+                (hosts[:1023], (), "admitted"),
+                (hosts[:1024], (), "admitted"),
+                (hosts, (), "limit"),
+                (hosts[:1023], (disjoint,), "admitted"),
+                (hosts[:1024], (disjoint,), "limit"),
+                (hosts[:1024], (hosts[0],), "conflict"),
+                (hosts[:1024], (hosts[0], disjoint), "limit"),
+                ((child,), (parent,), "conflict"),
+                ((child,), (adjacent,), "admitted"),
+                ((parent,), (child, adjacent), "admitted"),
+                ((parent, child), (), "admitted"),
+            ):
+                self.assertEqual(admission(rows, delegations), expected)
+                self.candidate.write_bytes(candidate_rows(rows))
+                policy.write_bytes(candidate_policy(delegations))
+                for command, extra in (("validate", ()), ("compare", ("--base", self.base))):
+                    with self.subTest(
+                        family=address.version,
+                        rows=len(rows),
+                        delegations=delegations,
+                        expected=expected,
+                        command=command,
+                    ):
+                        result = self.cli(command, "--policy", policy, *extra)
+                        if expected == "admitted":
+                            self.assertEqual(result.returncode, 0)
+                            self.assertIn(f"OK: validated {len(rows)}", result.stdout)
+                            self.assertEqual(
+                                result.stderr,
+                                ""
+                                if not extra
+                                else "WARNING: historical comparison unavailable (invalid-prefix)\n",
+                            )
+                        else:
+                            code = {
+                                "limit": "candidate-scope-limit",
+                                "conflict": "candidate-delegation-conflict",
+                            }[expected]
+                            self.assertEqual(
+                                (result.returncode, result.stdout, result.stderr),
+                                (1, "", f"ERROR: {code}\n"),
+                            )
+
+    def test_comparison_does_not_admit_historical_rows_as_candidate_input(self) -> None:
+        policy = self.work / "delegation.json"
+        policy.write_bytes(candidate_policy(("11.0.0.0/24",)))
+        historical = tuple(f"11.0.{i // 256}.{i % 256}/32" for i in range(1025))
+        self.base.write_bytes(candidate_rows(historical, ending="\n"))
+        result = self.cli("compare", "--policy", policy, "--base", self.base)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        rows = [json.loads(line) for line in result.stdout.splitlines()[:-1]]
+        self.assertEqual(len(rows), 1026)
+        self.assertEqual(
+            rows[1], {"prefix": historical[0], "before": ["", "", "", ""], "after": None}
+        )
+        self.assertTrue(result.stdout.endswith(SUCCESS))
+
+    def test_publication_admission_preserves_git_and_parse_precedence(self) -> None:
+        policy_path = self.work / "candidate policy.json"
+        equal = ("2001:4860::/32",)
+        raw = candidate_rows(("2001:4860:0000::/32", *(f"2600::{i:x}/128" for i in range(1023))))
+        overflow = (*equal, "2800::/12")
+        invalid = raw + b"invalid,,,,\r\n"
+        for feed, delegations, accepted_feed, accepted_policy, status, code in (
+            (raw, equal, raw, candidate_policy(equal), 1, "candidate-delegation-conflict"),
+            (raw, overflow, raw, candidate_policy(overflow), 2, "candidate-scope-limit"),
+            (
+                raw,
+                overflow,
+                CANDIDATE,
+                candidate_policy(overflow),
+                1,
+                "candidate-not-accepted-revision",
+            ),
+            (raw, equal, raw, POLICY, 1, "policy-not-accepted-revision"),
+            (raw, overflow, raw, None, 2, "accepted-policy-unavailable"),
+            (invalid, overflow, CANDIDATE, POLICY, 1, "invalid-prefix"),
+        ):
+            with self.subTest(code=code):
+                self.candidate.write_bytes(feed)
+                policy_path.write_bytes(candidate_policy(delegations))
+                env = self.fake_git(len(accepted_feed), accepted_feed, policy=accepted_policy)
+                result = self.cli(
+                    "verify-publication",
+                    f"--revision={REVISION}",
+                    "--policy",
+                    policy_path,
+                    env=env | {FD_ENV: "-1"},
+                )
+                self.assert_input_report(result, status, "publication", code, REVISION)
 
     def test_help_and_bad_arguments(self) -> None:
         for args in (

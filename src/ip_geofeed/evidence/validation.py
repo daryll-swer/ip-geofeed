@@ -7,6 +7,7 @@ from typing import Literal, Self, cast
 
 from ip_geofeed.domain.common import load_json, object_fields
 from ip_geofeed.domain.execution import Disposition
+from ip_geofeed.domain.findings import CANDIDATE_DELEGATION_CONFLICT, CANDIDATE_SCOPE_LIMIT
 from ip_geofeed.domain.networks import Network, Span, network, public_ip
 from ip_geofeed.domain.obligations import InputObligations
 from ip_geofeed.domain.observations import ObservationEvidence
@@ -82,6 +83,7 @@ _AUTHORITY_INFO = {
 _UNREADABLE = {
     "accepted-feed-unavailable",
     "accepted-policy-unavailable",
+    CANDIDATE_SCOPE_LIMIT,
     "input-size-limit",
     "local-file-unavailable",
     "policy-entry-limit",
@@ -124,6 +126,7 @@ _RESERVED_FINDINGS: dict[str, tuple[ReportStage, ReportSeverity]] = {
     "publication-byte-mismatch": ("publication", "failure"),
     "publication-http-status": ("publication", "failure"),
     "publication-final-check-unavailable": ("publication", "incomplete"),
+    CANDIDATE_DELEGATION_CONFLICT: ("input", "failure"),
     "candidate-not-accepted-revision": ("input", "failure"),
     "policy-not-accepted-revision": ("input", "failure"),
 }
@@ -295,7 +298,7 @@ def _ordinary_finding(finding: Finding, execution: Execution) -> bool:
 
 def _finding_code_fits(finding: Finding, mode: ReportMode) -> bool:
     code = finding.code
-    if code == _REFERENCE_COLLISION and finding.prefix is not None:
+    if code in {_REFERENCE_COLLISION, CANDIDATE_DELEGATION_CONFLICT} and finding.prefix is not None:
         return False
     if code in _REVISION_INPUT_CODES and (mode != "publication" or finding.prefix is not None):
         return False
@@ -356,7 +359,35 @@ def _report_findings(
     rpki = {finding.code for finding in findings.get("rpki", [])}
     if RPKI_EVIDENCE_MISSING in rpki and rpki - {RPKI_EVIDENCE_MISSING, FINDING_LIMIT}:
         raise ValueError
+    _check_candidate_refusal(findings["input"], stages)
     return findings
+
+
+def _check_candidate_refusal(
+    findings: list[Finding], stages: Mapping[ReportStage, Execution]
+) -> None:
+    # Admission runs only after earlier input checks succeed and returns one
+    # stop cause. Report-retention markers are not input decisions.
+    stops = [
+        finding.code
+        for finding in findings
+        if finding.severity in {"failure", "incomplete"}
+        and finding.code not in {FINDING_LIMIT, SIZE_LIMIT}
+    ]
+    if not {CANDIDATE_DELEGATION_CONFLICT, CANDIDATE_SCOPE_LIMIT}.intersection(stops):
+        return
+    if len(stops) != 1:
+        raise ValueError
+    if stops[0] == CANDIDATE_DELEGATION_CONFLICT:
+        expected = Execution(StageState.COMPLETE, None, Work(1, 1, 1))
+        skip = StageReason.INVALID_INPUT
+    else:
+        expected = Execution(StageState.INCOMPLETE, StageReason.WORK_INCOMPLETE, Work(1, 1, 0))
+        skip = StageReason.UNREADABLE_INPUT
+    if stages["input"] != expected or not all(
+        _skip(execution, skip) for stage, execution in stages.items() if stage != "input"
+    ):
+        raise ValueError
 
 
 def _observations(value: object) -> ObservationEvidence | None:
@@ -649,6 +680,7 @@ def _read_execution_receipts(
     authority = stages["authority"]
     if (
         value.generation > (1 if mode == "audit" else 2)
+        or (authority.state == StageState.SKIPPED and value.generation != 0)
         or (value.authority and value.generation == 0)
         or not _work_matches(value.authority, authority.work)
         or any(not value.authority[cell.prefix].evaluated for cell in value.selections)
@@ -939,6 +971,8 @@ def authority_scope_problem(
     positive = report.outcome in {"pass", "warning"}
     if obligations is None:
         return "authority-scope-unavailable" if positive else None
+    if any(not _input_claim_fits(finding, obligations) for finding in report.findings):
+        return "authority-scope-mismatch"
     if report.receipts is None:
         return "authority-scope-mismatch" if positive else None
     if not _receipt_scope_fits(report, obligations):
@@ -953,6 +987,15 @@ def authority_scope_problem(
     ):
         return "authority-scope-mismatch"
     return None
+
+
+def _input_claim_fits(finding: Finding, obligations: InputObligations) -> bool:
+    # Accepted obligations can only be reconstructed for a bounded union.
+    if finding.code == CANDIDATE_SCOPE_LIMIT:
+        return False
+    if finding.code == CANDIDATE_DELEGATION_CONFLICT:
+        return bool(obligations.explicit_delegation_conflicts)
+    return True
 
 
 def _receipt_scope_fits(report: DecodedReport, obligations: InputObligations) -> bool:
@@ -1039,7 +1082,9 @@ def verified_findings(
 ) -> frozenset[Finding]:
     """Qualify unsupported details without discarding other negative evidence."""
     if obligations is None:
-        return frozenset(report.findings)
+        # Missing obligations do not prove the union was bounded. Preserve
+        # resource refusals but do not assert a conflict that admission might not reach.
+        return frozenset(f for f in report.findings if f.code != CANDIDATE_DELEGATION_CONFLICT)
     scope = _PolicyScope.derive(obligations)
     labels = _scope_labels(obligations)
     receipts = report.receipts
@@ -1063,7 +1108,11 @@ def verified_findings(
         )
     # A contradicted absence cannot disqualify a sibling that used that cell's reference.
     missing = _MissingCells.from_findings(findings)
-    return frozenset(finding for finding in findings if scope.allows(finding, missing))
+    return frozenset(
+        finding
+        for finding in findings
+        if _input_claim_fits(finding, obligations) and scope.allows(finding, missing)
+    )
 
 
 def _missing_reference_fits(
