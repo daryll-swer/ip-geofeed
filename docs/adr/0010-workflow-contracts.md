@@ -39,3 +39,23 @@ Keep actionlint. Parsing does not interpret shell commands or prove GitHub
 will execute a job. Test negative changes in memory alongside harmless
 formatting changes. Review actual hosted permissions and results separately.
 The parser is for offline tests only, never a live or publisher dependency.
+
+## Publisher context
+
+[Actions string comparisons](https://docs.github.com/en/actions/reference/workflows-and-actions/expressions)
+are case-insensitive. Treat job predicates as filters, not proof of
+the exact repository, branch or event. The live job checks those
+values before its trusted operation. The publisher needs a separate
+check because it must still report a genuine live-job failure.
+
+`publisher-context` has no dependencies, checkout, actions, token
+inputs or permission grants. Its single shell step checks the exact
+repository and main ref for push, schedule or manual dispatch. Require
+its successful [job result](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#needs-context)
+before starting `publish-issue`. Accept only success or failure from
+`live`; block skipped or cancelled audits and cancelled runs.
+
+This checks the run identity, not receipt integrity, revision currency
+or the safety of arbitrary changes to the workflow itself. Preserve
+the separate publisher checks and protected workflow review. A
+publisher-only rerun cannot use reports from a previous attempt.

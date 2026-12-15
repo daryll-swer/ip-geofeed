@@ -6,6 +6,7 @@ from textwrap import indent
 
 from tests.contracts._workflow_yaml import Fields, parse_workflow
 from tests.support.workflows import (
+    CHECK_EXACT_CONTEXT,
     CHECKOUT,
     CI_LIVE,
     GITHUB_CREDENTIAL_EXPRESSION,
@@ -290,6 +291,51 @@ class WorkflowTests(WorkflowFixture):
             },
         )
 
+    def test_publisher_context_is_independent_and_has_no_checkout_or_credentials(self) -> None:
+        job = ("jobs", "publisher-context")
+        step = (*job, "steps", 0)
+        self._reject_workflow_changes(
+            "live-audit.yml",
+            _publisher,
+            {
+                "missing gate": (_delete(("jobs",), "publisher-context"), "live-audit.yml.jobs"),
+                "bypass dependency": (
+                    _set((*PUBLISHER_JOB, "needs"), ["live"]),
+                    "publish-issue.needs",
+                ),
+                "dependent on audit": (_set((*job, "needs"), "live"), "publisher-context:"),
+                "write grant": (
+                    _set((*job, "permissions"), {"issues": "write"}),
+                    "publisher-context.permissions",
+                ),
+                "checkout": (
+                    _append((*job, "steps"), {"uses": CHECKOUT}),
+                    "publisher-context.steps:",
+                ),
+                "step skipped": (_set((*step, "if"), "false"), "publisher-context.steps[1]:"),
+                "tolerated failure": (
+                    _set((*job, "continue-on-error"), True),
+                    "publisher-context:",
+                ),
+                "step failure ignored": (
+                    _set((*step, "continue-on-error"), True),
+                    "publisher-context.steps[1]:",
+                ),
+                "injected token": (
+                    _set((*step, "env"), {"TOKEN": GITHUB_CREDENTIAL_EXPRESSION}),
+                    "publisher-context.steps[1]:",
+                ),
+                "extra output": (_set((*job, "outputs"), {}), "publisher-context:"),
+                "missing exact ref": (
+                    _set(
+                        (*step, "run"),
+                        CHECK_EXACT_CONTEXT.replace("refs/heads/main", "refs/heads/Main"),
+                    ),
+                    "publisher-context.steps[1].run",
+                ),
+            },
+        )
+
     def test_privilege_and_token_scope_fail_closed(self) -> None:
         write_step = (*PUBLISHER_JOB, "steps", 2)
         read_step = (*LIVE_JOB, "steps", 3)
@@ -332,6 +378,27 @@ class WorkflowTests(WorkflowFixture):
                     "publish-issue.if",
                 ),
                 "missing main gate": (change_condition(MAIN + " && ", ""), "publish-issue.if"),
+                "missing context success": (
+                    change_condition("  && needs.publisher-context.result == 'success'\n", ""),
+                    "publish-issue.if",
+                ),
+                "skipped gate accepted": (
+                    change_condition(
+                        "publisher-context.result == 'success'",
+                        "publisher-context.result != 'failure'",
+                    ),
+                    "publish-issue.if",
+                ),
+                "real audit failure silenced": (
+                    change_condition(" || needs.live.result == 'failure'", ""),
+                    "publish-issue.if",
+                ),
+                "cancelled audit accepted": (
+                    change_condition(
+                        "needs.live.result == 'failure'", "needs.live.result == 'cancelled'"
+                    ),
+                    "publish-issue.if",
+                ),
                 "fork pull request admitted": (
                     change_condition(
                         "github.event_name == 'push'", "github.event_name == 'pull_request'"

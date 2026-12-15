@@ -229,6 +229,7 @@ def _live_jobs(document: Fields) -> Fields:
         MAIN_EVENTS | _scheduled("30 6 * * 6"),
         {},
         "live",
+        "publisher-context",
         "publish-issue",
     )
 
@@ -265,7 +266,28 @@ def _live(document: Fields) -> None:
     )
 
 
+def _publisher_context(document: Fields) -> None:
+    # This job is the only exception to checkout and runtime setup.
+    # Match the whole job: no step conditions, tolerated errors or actions.
+    gate = _fields(
+        _live_jobs(document)["publisher-context"],
+        "publisher-context",
+        {
+            "if": TRUSTED_MAIN,
+            "runs-on": "ubuntu-latest",
+            "timeout-minutes": 2,
+            "permissions": {},
+        },
+        inspect=("steps",),
+    )
+    steps = _sequence(gate["steps"], "publisher-context.steps")
+    if len(steps) != 1:
+        raise AssertionError("publisher-context.steps: incorrect step count")
+    _step(steps[0], "publisher-context.steps[1]", {"run": CHECK_EXACT_CONTEXT})
+
+
 def _publisher(document: Fields) -> None:
+    _publisher_context(document)
     _job(
         _live_jobs(document)["publish-issue"],
         "publish-issue",
@@ -281,11 +303,13 @@ def _publisher(document: Fields) -> None:
             },
         ),
         options={
-            "needs": "live",
+            "needs": ["live", "publisher-context"],
             # The more-indented lines of the folded YAML scalar retain newlines.
             "if": f"${{{{ always() && !cancelled() && {REPOSITORY}\n"
             f"  && {MAIN} && (github.event_name == 'push'\n"
-            "  || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}",
+            "  || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')\n"
+            "  && needs.publisher-context.result == 'success'\n"
+            "  && (needs.live.result == 'success' || needs.live.result == 'failure') }}",
             "permissions": READ_ONLY | {"actions": "read", "issues": "write"},
             "concurrency": {
                 "group": "geofeed-trusted-issue-publisher",
@@ -369,6 +393,8 @@ def _swap_checks(document: Fields) -> None:
 
 class WorkflowFixture(unittest.TestCase):
     def _setup_pins(self, filename: str, document: Fields) -> list[tuple[str, str]]:
+        if filename == "live-audit.yml":
+            _publisher_context(document)
         return [
             _setup(
                 _sequence(_mapping(value, job).get("steps"), job),
@@ -376,6 +402,7 @@ class WorkflowFixture(unittest.TestCase):
                 full_history=job == "validate",
             )
             for job, value in _mapping(document.get("jobs"), filename).items()
+            if (filename, job) != ("live-audit.yml", "publisher-context")
         ]
 
     def _reject_workflow_changes(

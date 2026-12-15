@@ -4,9 +4,24 @@ Read [AGENTS.md](AGENTS.md), [architecture](ARCHITECTURE.md) and the applicable 
 
 ## Semantic consistency
 
-**Release status:** [#37 verified](https://github.com/daryll-swer/ip-geofeed/pull/37#issuecomment-7738735484)
-at `7a3fcf2`. Follow up [report identity and commitments](#report-identity-and-commitments).
-Neither partial audit of this revision is a clean acceptance review.
+**Release status:** [#38 verified](https://github.com/daryll-swer/ip-geofeed/pull/38#issuecomment-7751302943)
+at `a5dc154`. Both hosted validations passed 774 tests. The audit
+covered nine registration queries and seven observed origins.
+Publication matched; the issue was unchanged. Neither partial audit
+is a clean acceptance review.
+
+### Publisher context
+
+The [independent job](docs/adr/0010-workflow-contracts.md#publisher-context)
+separates exact identity verification from the audit result. The new
+contracts rejected the previous workflow. Verify the exact shell check,
+job dependencies, no new grants and genuine main failure handling.
+
+Next: require strict offline checks and protected reviews, then check
+the gate and publisher are skipped on PRs and verify the accepted main
+run, publisher handoff and unchanged feed. Do not dispatch live test
+events. The separate report evidence follow-up and both final audits
+remain outstanding.
 
 ### Report identity and commitments
 
