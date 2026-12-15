@@ -4,6 +4,11 @@ Read [AGENTS.md](AGENTS.md), [architecture](ARCHITECTURE.md) and the applicable 
 
 ## Semantic consistency
 
+**Release status:** [#35 publication recovered](#publication-recovery)
+on the unchanged revision. For the [cross-layer tests](#independent-cross-layer-checks),
+check the protected PR for the tested tree, hosted results and
+post-merge evidence before starting the final independent audits.
+
 Baseline: [PR #28](https://github.com/daryll-swer/ip-geofeed/pull/28#issuecomment-7677403161)
 at `bbc9268`. Local validation, comparison and strict checks passed:
 539 tests, 4,027/4,484 statements. Reproduced offline before editing:
@@ -27,9 +32,10 @@ counterexamples, not observed production incidents.
    Verified [PR #34](https://github.com/daryll-swer/ip-geofeed/pull/34#issuecomment-7728502369) at `6f79574`:
    bind recognised diagnostic families to the correct operation,
    severity and subject without closing the v4 extension vocabulary.
-4. Candidate: separate receiver responsibilities without changing
-   accepted cases.
-5. Exercise the contract across layers against an independent oracle.
+4. Verified [PR #35](https://github.com/daryll-swer/ip-geofeed/pull/35#issuecomment-7730829868) at `9ded59b`:
+   separate receiver responsibilities without changing accepted cases.
+5. [Cross-layer tests](#independent-cross-layer-checks) and documentation
+   reviewed locally. No change to the production implementation.
 
 Admission: independently checked 714 scope cases, 432 input-refusal
 variants and the live entry points with forbidden transport. Count the
@@ -239,10 +245,113 @@ graph, the changed-context refusal path and the restored ownership
 check. Repeated the mixed-scope cases with the same three conservative
 deferrals. No workflow, data, policy or dependency changes.
 
-Next: verify protected CI, the read-only audit, both accepted
-workflows and the public bytes before the independent cross-layer
-test changes. Extend import protection to the publisher entry point.
-Keep v4, CLI and policy fixed.
+### Publication recovery
+
+The reviewed tree matched the protected PR and accepted tree.
+PR validation and read-only audit passed; the PR writer was skipped.
+The [push validation](https://github.com/daryll-swer/ip-geofeed/actions/runs/49501381892)
+passed all 680 tests. Both public CSV endpoints matched Git.
+
+[Production attempt 1](https://github.com/daryll-swer/ip-geofeed/actions/runs/49501381994/attempts/1)
+passed the audit (9 authority queries, 7 observed routes, 7 RPKI
+evaluations). Publication stopped at the initial revision check:
+`non-public-address operation=main-ref status=none attempt=1 throttle=none`.
+No publication fetch took place in that job. Both reports matched
+the handoff and the publisher updated [issue #14](https://github.com/daryll-swer/ip-geofeed/issues/14).
+Mocked resolver data reproduced the refusal before connection. The
+actual resolver answer is unknown. Do not weaken the address policy.
+
+[Full rerun, attempt 2](https://github.com/daryll-swer/ip-geofeed/actions/runs/49501381994/attempts/2)
+passed on unchanged `9ded59b`. Both reports and the publisher handoff
+matched the current attempt. All nine authority queries, seven
+observed routes and the single managed publication were evaluated.
+Both public endpoints matched Git. The publisher closed #14
+automatically. All 1,305 offline negative variations refused
+recovery. This clears the hold, not the uncertainty about the
+first resolver answer.
+
+### Independent cross-layer checks
+
+Local controls with a previous passing report pair: all 8,176
+altered skip patterns were rejected; all 16 unchanged controls
+passed. Varied each non-empty subset of the nine stage positions
+with one shared reason and either unknown or zero expected work.
+This does not cover every mixture of reasons. Tested 108 cases
+around the invocation, attempt and snapshot-age boundaries. Of
+45 simulated rerun pairs, only the current pair of passes closed
+the mock issue. Superseded cases made no write.
+
+The [inventory](tests/contracts/test_diagnostic_inventory.py)
+checks emission sites and the [model](tests/reference/diagnostics.py)
+specifies allowed placements, not permission to recover. Independent
+checks removed each of 176 codes in turn. All omissions were detected,
+including separate removal of the whole managed parser family. The
+initial inventory missed a changed RPKI code, moved stage, aliased
+emission and renamed limit. Retain these controls. Check the full
+dynamic call, including the subject, byte-mismatch flag and number
+of occurrences. The revised inventory detected an extra argument
+and a duplicate at each of 38 dynamic sites. The strict walker
+refused a simulated partial traversal error and symlink. This does
+not establish runtime data flow or cover arbitrary indirection.
+
+Compared 15,840 placements, 5,000 prerequisite cases and 4,312
+work shapes. Replayed 3,168 informational changes against both
+receivers on a public-only scope: six permissible and 3,162 rejected.
+Four additional controls with a hidden query accepted redacted
+notes. No live issue tests.
+
+All 20 isolated guard changes failed the intended assertion with
+passing controls. Counting IRR support and a missing lease reference
+as two queries initially survived a projected example. In the
+[new control](tests/properties/test_terminal_findings.py), two
+attempts leave one pending slot. Two named interruptions compete
+for that slot. The two compatible redacted findings can share the
+other attempt; neither belongs to the conflict.
+
+Initial local checks over `9ded59b`:
+
+- Validation, comparison and strict checks passed: 710 tests (all
+  680 previous IDs retained), 5,856/6,310 statements, 6,098/8,542
+  measured branch arms. Required strict mypy passed. The separate
+  advisory Any-expression check still flagged 23 production sites.
+- Initial reviews covered the producer inventory. A fresh reader
+  distinguished the recovered #35 publication from the pending
+  test release. These are not the two final audits of accepted main.
+- A permitted code can still come from the wrong branch. Separate
+  mocked publication checks distinguished a failed HTTP status,
+  a complete but different body and interrupted I/O. They caught
+  a substituted code and an overwritten severity in memory.
+
+Independent review of the 710-test candidate found gaps in test
+controls, not evidence of a production incident. The revised tests
+check receiver-only reservations, overwritten publication severity
+and the owner and multiplicity of local-only errors. The audit
+conflict cases now block transport in process and use a valid sibling
+to prove that the guard is reached. Only the offline validator runs
+in a child for these cases.
+
+The expanded matrix includes every valid count triple through two
+expected items, plus unknown scope. This covers two interrupted
+attempts as well as one. Check 6,875 prerequisites and 5,488 work
+shapes, including invalid orderings, along with the placement cases.
+
+Focused verification passed 30 tests. Restricting interruptions to
+exactly one unfinished attempt failed 88 cases, all at (2, 2, 0).
+Bypassing admission sent all four conflicts to the transport sentinel.
+The revised inventory retains all 680 baseline test identities and
+adds 36. The first 716-test strict run passed (5,866/6,310 statements).
+Follow-up review added cases within existing tests: distinguish zero
+attempts from a route contradiction, leave unknown prefixed extensions
+subject to generic rules and distinguish a stale 200 body from a 404
+alongside interrupted I/O. Recheck the final diff before release.
+
+Both review routes passed synthetic read, write-denial, network and tool checks.
+Those checks establish the review environment, not a review verdict.
+Use the protected PR record for the exact tree, independent findings,
+hosted checks and production evidence. Before submission, review the
+exact diff and handover independently in restricted text sessions.
+Recheck affected evidence on any change to the base or candidate.
+Do not use a text reviewer to execute tests.
 
 Each step requires independent review, protected CI and production
 verification on its accepted revision before the next deployment.

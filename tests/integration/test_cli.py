@@ -529,6 +529,78 @@ class CliTests(unittest.TestCase):
             "local-file-unavailable",
         )
 
+    def test_launcher_validate_and_in_process_audit_agree_on_candidate_policy_overlap(self) -> None:
+        from contextlib import redirect_stderr, redirect_stdout
+        from io import StringIO
+        from unittest.mock import patch
+
+        from ip_geofeed import cli as entrypoint
+        from ip_geofeed.operations import publication
+
+        policy = self.work / "candidate policy.json"
+        env = {"PATH": os.defpath}
+        policy_args = ["--policy", str(policy)]
+        audit_args = [
+            str(CLI),
+            "audit",
+            "--geofeed",
+            str(self.candidate),
+            *policy_args,
+            "--revision",
+            REVISION,
+        ]
+        for parent, child, sibling in (
+            ("8.8.8.0/24", "8.8.8.0/25", "8.8.8.128/25"),
+            ("2001:4860::/32", "2001:4860::/33", "2001:4860:8000::/33"),
+        ):
+            self.candidate.write_bytes(candidate_rows((child,)))
+            for delegation, expected in (
+                (child, "conflict"),
+                (parent, "conflict"),
+                (sibling, "admitted"),
+            ):
+                out, err = StringIO(), StringIO()
+                # The runner's offline guard does not extend to launcher children.
+                with (
+                    self.subTest(delegation=delegation),
+                    patch.object(sys, "argv", audit_args),
+                    patch.object(
+                        publication,
+                        "Transport",
+                        side_effect=AssertionError("audit reached transport"),
+                    ) as transport,
+                    redirect_stdout(out),
+                    redirect_stderr(err),
+                ):
+                    self.assertEqual(admission((child,), (delegation,)), expected)
+                    policy.write_bytes(candidate_policy((delegation,)))
+                    validated = self.cli("validate", *policy_args, self.candidate, env=env)
+                    if expected == "admitted":
+                        self.assertEqual(
+                            (validated.returncode, validated.stdout, validated.stderr),
+                            (0, SUCCESS, ""),
+                        )
+                        with self.assertRaisesRegex(AssertionError, "audit reached transport"):
+                            entrypoint.main()
+                        transport.assert_called_once_with(frozenset())
+                        continue
+                    self.assertEqual(
+                        (validated.returncode, validated.stdout, validated.stderr),
+                        (1, "", "ERROR: candidate-delegation-conflict\n"),
+                    )
+                    status = entrypoint.main()
+                    transport.assert_not_called()
+                    result = subprocess.CompletedProcess(
+                        audit_args, status, out.getvalue(), err.getvalue()
+                    )
+                    self.assert_input_report(
+                        result, 1, "audit", "candidate-delegation-conflict", REVISION
+                    )
+                    self.assertEqual(
+                        validate_report(result.stdout, "audit", REVISION),
+                        "failure",
+                    )
+
     def test_publication_with_unavailable_accepted_git_evidence_is_incomplete(self) -> None:
         for env in (
             self.fake_git(1, object_type="tag"),

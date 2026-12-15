@@ -488,22 +488,31 @@ class PublicationTests(unittest.TestCase):
                 tuple(Selection(prefix, span, span, url, False) for url in (URL, NEW_URL))
             )
 
-        def fetch(url: str, *_args: object, **_kwargs: object) -> Response:
-            if url == URL:
-                raise OSError("unpublished text")
-            return Response(200, STALE, {}, url)
+        for status, code in ((200, "publication-byte-mismatch"), (404, "publication-http-status")):
+            with self.subTest(status=status):
+                timer = Timer(PUBLICATION_WINDOW)
+                report = Report("publication", REVISION)
+                complete_work(report, "input")
+                transport = Mock()
 
-        self.transport.get.side_effect = fetch
-        verify_publication(
-            EXPECTED, discover, lambda _: True, self.transport, self.timer.deadline, self.report
-        )
-        decoded = decode_report(serialise_fixture(self.report), "publication", REVISION)
-        self.assertEqual(decoded.outcome, "incomplete")
-        self.assertEqual(decoded.stages["publication"].work, Work(2, 2, 1))
-        self.assertEqual(
-            {(finding.severity, finding.code) for finding in decoded.findings},
-            {("failure", "publication-byte-mismatch"), ("incomplete", "network-io-unavailable")},
-        )
+                def fetch(
+                    url: str, *_args: object, http_status: int = status, **_kwargs: object
+                ) -> Response:
+                    if url == URL:
+                        raise OSError("unpublished text")
+                    return Response(http_status, STALE, {}, url)
+
+                transport.get.side_effect = fetch
+                verify_publication(
+                    EXPECTED, discover, lambda _: True, transport, timer.deadline, report
+                )
+                decoded = decode_report(serialise_fixture(report), "publication", REVISION)
+                self.assertEqual(decoded.outcome, "incomplete")
+                self.assertEqual(decoded.stages["publication"].work, Work(2, 2, 1))
+                self.assertEqual(
+                    {(finding.severity, finding.code) for finding in decoded.findings},
+                    {("failure", code), ("incomplete", "network-io-unavailable")},
+                )
 
     def test_poll_wait_uses_one_clock_sample_to_decide_and_bound_sleep(self) -> None:
         schedule, waiting = self._initial_wait(PUBLICATION_WINDOW)

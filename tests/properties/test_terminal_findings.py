@@ -2,19 +2,26 @@
 
 import unittest
 from base64 import b64encode
+from collections import Counter
 from collections.abc import Iterator
 from hashlib import sha256
-from itertools import combinations, combinations_with_replacement, permutations, product
+from itertools import combinations, combinations_with_replacement, permutations, product, repeat
 from struct import pack
 from unittest.mock import Mock, patch
 
 from ip_geofeed.domain.common import load_json, object_fields
 from ip_geofeed.domain.execution import Disposition, Work
 from ip_geofeed.domain.findings import Finding
-from ip_geofeed.domain.networks import network
+from ip_geofeed.domain.networks import Span, network
 from ip_geofeed.domain.obligations import InputObligations
 from ip_geofeed.evidence import registration
 from ip_geofeed.evidence.decoding import decode_report
+from ip_geofeed.evidence.operation_findings import (
+    AuthorityQueries,
+    AuthorityQuery,
+    AuthoritySlot,
+    disputed_authority_operations,
+)
 from ip_geofeed.evidence.receipts import GroupSelection, Receipts
 from ip_geofeed.evidence.terminal_findings import disputed_group_findings
 from ip_geofeed.evidence.validation import assess_report
@@ -1025,6 +1032,38 @@ class TerminalFindingsTests(unittest.TestCase):
                             [row for i, row in enumerate(rows) if i not in expected],
                         )
 
+    def test_mismatched_scope_shared_note_narrows_the_receipt_domain(self) -> None:
+        label = "8.8.8.0/24"
+        scope = AuthorityQueries(
+            {label: AuthorityQuery(Span.of(network(label)), True, False, False, None)},
+            (
+                AuthorityQuery(Span.of(network("10.0.0.0/24")), True, False, False, None),
+                AuthorityQuery(Span.of(network("10.0.1.0/24")), False, True, False, None),
+            ),
+            projected=False,
+        )
+        denial = Finding("authority", "failure", "lease-invalid")
+        note = Finding("authority", "info", "plaintext-whois-url-binding")
+        stop = Finding("authority", "incomplete", "dns-timeout", label)
+        for selected, reverse in product((False, True), repeat=2):
+            claims = (denial, note, stop)
+            receipts = (
+                AuthoritySlot(Disposition.INCOMPLETE, False),
+                AuthoritySlot(Disposition.FAILURE, selected),
+            )
+            with self.subTest(selected=selected, reverse=reverse):
+                # The redacted note cannot share the named stop's query. It
+                # can share the denial's failed query only if that query selected.
+                result = disputed_authority_operations(
+                    claims[::-1] if reverse else claims,
+                    Work(2, 2, 1),
+                    scope,
+                    lambda _: True,
+                    aggregate=receipts,
+                )
+                self.assertEqual(result.incompatible, frozenset() if selected else {note, stop})
+                self.assertFalse(result.unverified)
+
     def test_mismatched_scope_joint_assignment_respects_covering_route_eligibility(self) -> None:
         scope = InputObligations.derive(
             frozenset(map(network, ("100.64.0.0/24", "10.0.0.0/24"))),
@@ -1364,6 +1403,41 @@ class TerminalFindingsTests(unittest.TestCase):
                 self.assertEqual(assess_report(report, scope).terminal_problem, problem)
                 kept = {finding.code for finding in assess_report(report, scope).findings}
                 self.assertEqual(kept.intersection(codes), set(codes) if pending == 2 else set())
+
+    def test_receiptless_residual_charges_each_opaque_stop_one_pending_slot(self) -> None:
+        stops = tuple(
+            registration.RegistrationClaim(
+                Finding("authority", "incomplete", code),
+                "stop",
+                "any",
+                frozenset({Disposition.INCOMPLETE}),
+            )
+            for code in ("dns-timeout", "network-io-unavailable")
+        )
+        prior = registration.RegistrationClaim(
+            Finding("authority", "failure", "lease-invalid"),
+            "denial",
+            "managed",
+            frozenset({Disposition.INCOMPLETE, Disposition.FAILURE}),
+        )
+        cohort = (*stops, prior)
+        patterns = Counter({frozenset(cohort): 2})
+        for pending in (1, 2, 3):
+            with self.subTest(pending=pending):
+                result = registration._receiptless_residual(
+                    cohort,
+                    patterns,
+                    registration._Budget(3, pending),
+                    repeat(True, 4),
+                )
+                # Both stops need separate queries, but the prior failure can
+                # share either. A third attempt cannot replace a pending slot.
+                self.assertEqual(
+                    result,
+                    registration._IMPOSSIBLE_BUDGET
+                    if pending == 1
+                    else registration._Budget(1, pending - 2),
+                )
 
     def test_opaque_pending_conflict_keeps_separate_aggregate_support_under_exhaustion(
         self,
@@ -1809,6 +1883,96 @@ class TerminalFindingsTests(unittest.TestCase):
                 self.assertEqual(
                     assess_report(report, None).terminal_problem is not None, attempted == 1
                 )
+
+    def test_unbound_zero_subset_budget_preserves_independent_denial(
+        self,
+    ) -> None:
+        denial = _finding("authority", "lease-invalid", "8.8.8.0/24")
+        deadline = _finding("authority", "deadline-exceeded", severity="incomplete")
+        for count, reverse in product((2, 9), (False, True)):
+            notes = tuple(
+                _finding(
+                    "authority", "plaintext-whois-url-binding", f"11.{i}.0.0/24", severity="info"
+                )
+                for i in range(count)
+            )
+            rows = (denial, deadline, *notes)
+            doc = _frame("publication", (1, 3, 2), ((2,),), (0,), rows[::-1] if reverse else rows)
+            stages = object_fields(doc["stages"])
+            stages["authority"] = wire.execution("incomplete", "work-incomplete", 3, 3, 2)
+            stages["publication"] = wire.execution("skipped", "authority-blocked", None, 0, 0)
+            object_fields(doc["receipts"])["absent_sha256"] = sha256(pack("!HH", 1, 0)).hexdigest()
+            with (
+                self.subTest(count=count, reverse=reverse),
+                patch.object(registration, "_REGISTRATION_SUBSETS", 0),
+            ):
+                report = decode_report(wire.encode(doc), "publication", wire.REVISION)
+                assessment = assess_report(report, None)
+                self.assertEqual(
+                    assessment.terminal_problem,
+                    # Nine different labels exceed the total of three attempts
+                    # without even needing a search over their eligible slots.
+                    None if count == 2 else "terminal-finding-contradiction",
+                )
+                self.assertCountEqual(
+                    [finding.document() for finding in assessment.findings],
+                    rows if count == 2 else (denial, deadline),
+                )
+
+    def test_projected_opaque_covering_lease_roles_share_only_eligible_queries(self) -> None:
+        denial = Finding("authority", "failure", "lease-invalid")
+        missing = Finding("authority", "failure", "leased-reference-missing")
+        irr = Finding("authority", "info", "lease-supported-by-apnic-irr")
+        for second_managed, reverse in product((False, True), repeat=2):
+            failed = AuthoritySlot(Disposition.FAILURE, False)
+            scope = AuthorityQueries(
+                {},
+                (
+                    AuthorityQuery(Span.of(network("10.0.0.0/24")), True, False, False, failed),
+                    AuthorityQuery(
+                        Span.of(network("10.0.1.0/24")),
+                        second_managed,
+                        not second_managed,
+                        False,
+                        failed,
+                    ),
+                ),
+                projected=True,
+            )
+            rows = (denial, missing, irr)
+            with self.subTest(second_managed=second_managed, reverse=reverse):
+                result = disputed_authority_operations(
+                    rows[::-1] if reverse else rows,
+                    Work(2, 2, 2),
+                    scope,
+                    lambda _: True,
+                    aggregate=None,
+                )
+                self.assertEqual(result.incompatible, frozenset() if second_managed else set(rows))
+                self.assertFalse(result.unverified)
+
+    def test_receiptless_compatible_lease_answers_share_one_residual_attempt(self) -> None:
+        support = (
+            Finding("authority", "failure", "leased-reference-missing"),
+            Finding("authority", "info", "lease-supported-by-apnic-irr"),
+        )
+        stops = (
+            Finding("authority", "incomplete", "dns-timeout", "8.8.8.0/24"),
+            Finding("authority", "incomplete", "network-io-unavailable", "9.9.9.0/24"),
+        )
+        for attempted, competing, reverse in product((1, 2, 3), (False, True), (False, True)):
+            rows = (*support, *(stops if competing else stops[:1]))
+            with self.subTest(attempted=attempted, competing=competing, reverse=reverse):
+                result = disputed_authority_operations(
+                    rows[::-1] if reverse else rows,
+                    Work(5, attempted, attempted - 1),
+                    None,
+                    lambda _: True,
+                    aggregate=None,
+                )
+                expected = set(rows) if attempted == 1 else set(stops) if competing else set()
+                self.assertEqual(result.incompatible, expected)
+                self.assertFalse(result.unverified)
 
     def test_opaque_covering_lease_claims_need_distinct_eligible_queries(self) -> None:
         labels = ("8.8.8.0/24", "10.0.0.0/24", "10.0.1.0/24")

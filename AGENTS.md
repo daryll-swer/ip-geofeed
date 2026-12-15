@@ -256,6 +256,14 @@ correlated omissions in both modes and equal-sized substitutions in the
 producer. Keep recovery independent of rendered text and never import
 geography data into the site-free publisher.
 
+Start with the [cross-layer checks](docs/evidence-contract.md#cross-layer-checks).
+Trace each new diagnostic back to its actual source, including parser
+prefixes and exceptions. Update the independent [rule table](tests/reference/diagnostics.py)
+from the requirement, never by copying the receiver's answer. Test an
+allowed case, a forbidden placement and a plausible context with the
+required work missing. For a changed guard, verify that a test reaches
+it and fails for the intended reason when the guard is disabled.
+
 Read [ADR 0014](docs/adr/0014-verification-strategy.md) before changing
 the runner, coverage or architecture inventory. Use the shared strict
 walker for Python sources. A failed traversal is not an empty subtree.

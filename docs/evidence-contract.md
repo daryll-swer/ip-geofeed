@@ -744,6 +744,43 @@ or both reports. Compare the exact adapter output, retained details,
 issue body and proposed mutation. Verify a later stale revision still
 stops the write. Check that rendering does not repeat corroboration.
 
+## Cross-layer checks
+
+The [independent inventory](../tests/reference/diagnostics.py) describes
+known v4 findings. It does not prohibit unknown extension codes. For a
+new or changed path, compare these distinct questions:
+
+| Boundary | Control | Discriminator |
+| --- | --- | --- |
+| [Candidate and policy](../tests/integration/test_cli.py) | Aggregate containing a delegated child | Explicit row inside that child; no network work |
+| [Execution and finalisation](../tests/properties/test_receipt_consistency.py) | Complete work with diagnoses attached to the right identities | Exchange two identities without changing counts |
+| [Wire and adapter](../tests/properties/test_guard_sensitivity.py) | Current invocation and matching exit | Change the evaluation timestamp or run binding |
+| [Receiver and trusted inputs](../tests/properties/test_terminal_findings.py) | Eligible query for a redacted note | All queries publicly identified or none attempted |
+| [Recovery and issue writer](../tests/properties/test_model_recovery.py) | Two complete passes in the current attempt | Reuse a prior output or lose currency before mutation |
+| [Rediscovery](../tests/properties/test_receipt_compaction.py) | Fresh complete sweep and final confirmation | Reuse an earlier body or checkpoint |
+
+Test code, severity, stage and subject together. Then test eligibility
+against actual work. For example, an unlabelled binding note can be
+consistent with a hidden registration. Redaction cannot introduce a
+new registration to explain a note when none of the queries is hidden.
+Check the same change in either mode and both together. Verify which
+details survive and what the simulated writer would do. A blanket
+refusal must fail the control.
+
+Distinguish one unfinished attempt from several. With two attempted
+registration queries and neither evaluated, an interruption can still
+describe one query. In contrast, `rpki-evidence-missing` requires
+positive observed scope and **no** attempted route, whereas
+`rpki-finding-contradiction` requires at least one attempt.
+Exercise both the general work predicate and these special cases.
+An unfamiliar code is not reserved by a `managed-` or `fetched-`
+prefix alone.
+
+For admission regressions, run the offline validator through the
+launcher. Exercise audit admission in the guarded test process with
+transport construction blocked. An admitted sibling must reach that
+boundary; a conflicting candidate must stop before it.
+
 ## Recovery and tests
 
 Corroborate publication against the [parent's replies](adr/0021-execution-receipts.md#revision-checkpoints).

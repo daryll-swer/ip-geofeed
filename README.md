@@ -91,7 +91,9 @@ not an interoperability warning.
 
 The [publisher checks the evidence again](docs/evidence-contract.md#receiver-assessment)
 before it can act. Rerunning it alone cannot reuse a previous attempt's
-reports. See the [verification strategy](docs/adr/0014-verification-strategy.md)
+reports. The [offline tests](docs/evidence-contract.md#cross-layer-checks)
+check both accepted and rejected examples. See the
+[verification strategy](docs/adr/0014-verification-strategy.md)
 for what the automated checks can and cannot establish.
 
 This repository publishes CRLF line endings. Independent feeds using LF remain readable with a warning. [Publication verification](docs/adr/0016-publication-integrity.md) checks the CSV and policy against the same accepted revision. It compares full response bodies with the accepted CSV, allowing up to two hours for convergence. Superseded revisions do not replace newer findings.
