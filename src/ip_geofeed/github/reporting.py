@@ -4,7 +4,11 @@ from ip_geofeed.domain.obligations import InputObligations
 from ip_geofeed.domain.reports import SEVERITY, STAGES, ReportOutcome, ReportStage, StageState
 from ip_geofeed.evidence.validation import DecodedReport as DecodedReport
 from ip_geofeed.evidence.validation import EvidenceProblem as EvidenceProblem
-from ip_geofeed.evidence.validation import RouteFindingProblem, verified_findings
+from ip_geofeed.evidence.validation import (
+    RouteFindingProblem,
+    TerminalFindingProblem,
+    verified_findings,
+)
 from ip_geofeed.evidence.validation import ScopeProblem as ScopeProblem
 from ip_geofeed.evidence.validation import authority_scope_problem as authority_scope_problem
 from ip_geofeed.evidence.validation import decode_report as decode_report
@@ -17,6 +21,7 @@ def render_issue_lines(
     *,
     problem: EvidenceProblem | None = None,
     route_problem: RouteFindingProblem | None = None,
+    terminal_problem: TerminalFindingProblem | None = None,
     obligations: InputObligations | None = None,
 ) -> list[str]:
     """Render already validated evidence, or a fixed safe message when unavailable."""
@@ -31,6 +36,8 @@ def render_issue_lines(
         return lines
     if route_problem is not None:
         lines.append(f"- `{mode}/rpki`: **incomplete** (`{route_problem}`)")
+    if terminal_problem is not None:
+        lines.append(f"- `{mode}`: **incomplete** (`{terminal_problem}`)")
     return [*lines, *_render_lines(report, obligations)]
 
 
@@ -45,8 +52,7 @@ def _render_lines(report: DecodedReport, obligations: InputObligations | None) -
             lines.append(f"- `{mode}/{stage}`: **skipped** (`{execution.reason}`)")
     for finding in findings:
         if finding.severity != "info":
-            # Negative reports can have partial discovery. Qualify impossible
-            # detail using static cells only, not live URL counts.
+            # Reported severity does not establish that the detail is supported.
             if finding not in verified:
                 lines.append(
                     f"- `{mode}/{finding.stage}`: **unverified detail** (reported {finding.severity})"

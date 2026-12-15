@@ -72,6 +72,10 @@ Only two passing reports from the same current workflow attempt can close
 the tracking issue. Both must account for the [prefixes required by that
 revision](docs/adr/0018-policy-obligations.md). The reported URL totals
 must fit that policy, but cannot prove which reference served each range.
+Check [competing diagnoses](docs/evidence-contract.md#terminal-diagnostic-compatibility)
+before acting on them: a shared feed is downloaded once per sweep, even
+if several prefixes refer to it. A status error and a byte mismatch
+cannot both describe that one response.
 Rerunning the publisher alone cannot reuse older
 evidence. See the [verification strategy](docs/adr/0014-verification-strategy.md)
 for what the automated checks can and cannot establish.

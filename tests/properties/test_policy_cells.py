@@ -265,39 +265,47 @@ class RevisionScopeTests(RevisionScopeFixture):
                 self.assertEqual("`audit/feeds`: **failure**" in body, has_cell)
                 self.assertEqual("**unverified detail** (reported failure)" in body, not has_cell)
 
-        # Two codes at one label need not identify two different missing cells.
-        inputs = self.load_obligations(
-            b"8.8.9.0/32,,,,\r\n",
-            b'{"version":1,"delegations":["8.8.8.8/31"],"https_ports":[]}',
-        )
         raw = wire.document("audit", observations=wire.OBSERVED, authority=2, selected=2, managed=1)
-        findings = [
-            {"stage": stage, "severity": "failure", "code": code, "prefix": parent}
-            for stage, code in (
-                ("authority", "delegated-reference-missing"),
-                ("authority", "delegation-inherits-external-reference"),
-                ("feeds", "feed-http-status"),
-            )
-        ]
-        limited = decode_report(
-            wire.encode(
-                raw
-                | {
-                    "outcome": "incomplete",
-                    "findings": [
-                        *findings,
-                        {"stage": "feeds", "severity": "incomplete", "code": "finding-limit"},
-                    ],
-                },
-                scope=accepted_inputs(inputs.feed_bytes, inputs.policy_bytes),
-            ),
-            "audit",
-            wire.REVISION,
-        )
-        body = "\n".join(render_issue_lines(limited, "audit", obligations=inputs))
-        self.assertIn("feed-http-status", body)
-        self.assertIn("finding-limit", body)
-        self.assertNotIn("unverified detail", body)
+        # Both terminal denials fit only when at least two delegated cells remain.
+        for prefix, fits in (("8.8.8.8/31", False), ("8.8.8.8/30", True)):
+            with self.subTest(delegated=prefix):
+                policy = f'{{"version":1,"delegations":["{prefix}"],"https_ports":[]}}'.encode(
+                    "ascii"
+                )
+                inputs = self.load_obligations(b"8.8.9.0/32,,,,\r\n", policy)
+                findings = [
+                    {"stage": stage, "severity": "failure", "code": code, "prefix": prefix}
+                    for stage, code in (
+                        ("authority", "delegated-reference-missing"),
+                        ("authority", "delegation-inherits-external-reference"),
+                        ("feeds", "feed-http-status"),
+                    )
+                ]
+                limited = decode_report(
+                    wire.encode(
+                        raw
+                        | {
+                            "outcome": "incomplete",
+                            "findings": [
+                                *findings,
+                                {
+                                    "stage": "feeds",
+                                    "severity": "incomplete",
+                                    "code": "finding-limit",
+                                },
+                            ],
+                        },
+                        scope=accepted_inputs(inputs.feed_bytes, inputs.policy_bytes),
+                    ),
+                    "audit",
+                    wire.REVISION,
+                )
+                body = "\n".join(render_issue_lines(limited, "audit", obligations=inputs))
+                self.assertIn("feed-http-status", body)
+                self.assertIn("finding-limit", body)
+                self.assertEqual("unverified detail" in body, not fits)
+                for finding in findings[:2]:
+                    self.assertEqual(finding["code"] in body, fits)
 
     def test_partial_discovery_can_supply_real_diagnostics_without_committing_a_selection(
         self,

@@ -39,6 +39,31 @@ from tools import live_checks
 
 
 class LiveChecksTests(LiveChecksFixture):
+    def test_incompatible_terminal_failures_are_handed_off_but_not_logged_as_facts(self) -> None:
+        codes = ("feed-http-status", "fetched-invalid-prefix")
+        audit = line(
+            report_fields()
+            | {
+                "outcome": "failure",
+                "findings": [
+                    {"stage": "feeds", "severity": "failure", "code": code} for code in codes
+                ],
+            }
+        )
+        publication = line(report_fields("publication"))
+        self.reply("audit", audit, status=1)
+        self.reply("verify-publication", publication)
+        result = self.adapter(TRUSTED_AUTH)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"terminal-finding-contradiction", result.stdout)
+        self.assertIn(b"unverified detail", result.stderr)
+        for code in codes:
+            self.assertNotIn(code.encode("ascii"), result.stdout + result.stderr)
+        self.assertEqual(
+            self.output.read_bytes(),
+            b"audit=" + forwarded(audit) + b"publication=" + forwarded(publication),
+        )
+
     def test_disputed_audit_is_handed_off_without_logging_raw_claims(self) -> None:
         first, sibling = "11.0.0.0/32", "11.0.0.1/32"
         audit = line(

@@ -51,6 +51,13 @@ from ip_geofeed.evidence.encoding import (
 )
 from ip_geofeed.evidence.receipts import Receipts
 from ip_geofeed.evidence.route_findings import disputed_route_findings
+from ip_geofeed.evidence.terminal_findings import (
+    TerminalDisputes,
+    disputed_group_findings,
+    disputed_input_findings,
+    feed_stage_finding,
+    input_stops,
+)
 
 _REPORT_FIELDS = {
     "version",
@@ -102,6 +109,26 @@ _REVISION_INPUT_CODES = {
     "accepted-policy-unavailable",
     "candidate-not-accepted-revision",
     "policy-not-accepted-revision",
+}
+_INPUT_FAILURES = {
+    CANDIDATE_DELEGATION_CONFLICT,
+    "bare-cr",
+    "candidate-not-accepted-revision",
+    "control-character",
+    "duplicate-prefix",
+    "empty-feed",
+    "inconsistent-subdivision",
+    "invalid-country",
+    "invalid-csv",
+    "invalid-policy",
+    "invalid-prefix",
+    "invalid-subdivision",
+    "invalid-utf8",
+    "policy-not-accepted-revision",
+    "publication-requires-crlf",
+    "unknown-country",
+    "unknown-subdivision",
+    "utf8-bom",
 }
 _RESERVED_FINDINGS: dict[str, tuple[ReportStage, ReportSeverity]] = {
     OWNED_UNDISCOVERABLE: ("authority", "warning"),
@@ -309,6 +336,8 @@ def _finding_code_fits(finding: Finding, mode: ReportMode) -> bool:
         return False
     if code in _UNREADABLE:
         return (finding.stage, finding.severity, finding.prefix) == ("input", "incomplete", None)
+    if code in _INPUT_FAILURES:
+        return (finding.stage, finding.severity, finding.prefix) == ("input", "failure", None)
     expected = _RESERVED_FINDINGS.get(code)
     return expected is None or (finding.stage, finding.severity) == expected
 
@@ -365,35 +394,29 @@ def _report_findings(
     rpki = {finding.code for finding in findings.get("rpki", [])}
     if RPKI_EVIDENCE_MISSING in rpki and rpki - {RPKI_EVIDENCE_MISSING, FINDING_LIMIT}:
         raise ValueError
-    _check_candidate_refusal(findings["input"], stages)
+    _check_input_refusal(findings["input"], stages)
     return findings
 
 
-def _check_candidate_refusal(
-    findings: list[Finding], stages: Mapping[ReportStage, Execution]
-) -> None:
-    # Admission runs only after earlier input checks succeed and returns one
-    # stop cause. Report-retention markers are not input decisions.
-    stops = [
-        finding.code
-        for finding in findings
-        if finding.severity in {"failure", "incomplete"}
-        and finding.code not in {FINDING_LIMIT, SIZE_LIMIT}
-    ]
-    if not {CANDIDATE_DELEGATION_CONFLICT, CANDIDATE_SCOPE_LIMIT}.intersection(stops):
-        return
-    if len(stops) != 1:
-        raise ValueError
-    if stops[0] == CANDIDATE_DELEGATION_CONFLICT:
-        expected = Execution(StageState.COMPLETE, None, Work(1, 1, 1))
-        skip = StageReason.INVALID_INPUT
-    else:
-        expected = Execution(StageState.INCOMPLETE, StageReason.WORK_INCOMPLETE, Work(1, 1, 0))
-        skip = StageReason.UNREADABLE_INPUT
-    if stages["input"] != expected or not all(
-        _skip(execution, skip) for stage, execution in stages.items() if stage != "input"
+def _check_input_refusal(findings: list[Finding], stages: Mapping[ReportStage, Execution]) -> None:
+    stops = input_stops(findings)
+    if len(stops) > 1 and any(
+        f.code in {CANDIDATE_DELEGATION_CONFLICT, CANDIDATE_SCOPE_LIMIT} for f in stops
     ):
         raise ValueError
+    for finding in stops:
+        if finding.code in _INPUT_FAILURES:
+            expected = Execution(StageState.COMPLETE, None, Work(1, 1, 1))
+            skip = StageReason.INVALID_INPUT
+        elif finding.code in _UNREADABLE:
+            expected = Execution(StageState.INCOMPLETE, StageReason.WORK_INCOMPLETE, Work(1, 1, 0))
+            skip = StageReason.UNREADABLE_INPUT
+        else:
+            continue  # An interruption need not have an input refusal's skips.
+        if stages["input"] != expected or not all(
+            _skip(execution, skip) for stage, execution in stages.items() if stage != "input"
+        ):
+            raise ValueError
 
 
 def _observations(value: object) -> ObservationEvidence | None:
@@ -838,19 +861,56 @@ def validate_report(
 ) -> ReportOutcome:
     """Return the independently verified outcome or reject inconsistent evidence."""
     report = decode_report(raw, mode, revision, run=run)
-    if route_finding_problem(report) is not None:
+    if (
+        route_finding_problem(report) is not None
+        or terminal_finding_problem(report, None) is not None
+    ):
         raise ValueError("missing or invalid report")
     return report.outcome
 
 
 type ScopeProblem = Literal["authority-scope-unavailable", "authority-scope-mismatch"]
 type RouteFindingProblem = Literal["rpki-finding-contradiction"]
+type TerminalFindingProblem = Literal[
+    "terminal-finding-contradiction", "terminal-finding-unverified"
+]
 type EvidenceProblem = ScopeProblem | Literal["missing-or-invalid-report"]
 
 
 def route_finding_problem(report: DecodedReport) -> RouteFindingProblem | None:
     """Identify disputed RPKI evidence independently of rendering and Git scope."""
     return "rpki-finding-contradiction" if report.disputed_routes else None
+
+
+def terminal_finding_problem(
+    report: DecodedReport, obligations: InputObligations | None
+) -> TerminalFindingProblem | None:
+    """Check sequential input stops and final URL dispositions, not diagnostic text."""
+    disputes = _terminal_disputes(report, obligations)
+    if disputes.incompatible:
+        return "terminal-finding-contradiction"
+    return "terminal-finding-unverified" if disputes.unverified else None
+
+
+def _terminal_disputes(
+    report: DecodedReport, obligations: InputObligations | None
+) -> TerminalDisputes:
+    inputs = disputed_input_findings(report.findings)
+    feeds = report.mode == "audit"
+    stage: ReportStage = "feeds" if feeds else "publication"
+    labels: dict[str | None, int] | None = None
+    receipts = report.receipts
+    if receipts is not None and obligations is not None:
+        partitions = _bound_partitions(receipts, obligations)
+        if partitions is not None:
+            _, invalid = _receipt_selection_counts(receipts, partitions)
+            labels = {
+                label: i for label, i in _scope_labels(obligations).items() if i not in invalid
+            }
+    groups = disputed_group_findings(
+        report.findings, report.stages[stage].work, receipts, labels, feeds=feeds
+    )
+    return TerminalDisputes(inputs | groups.incompatible, groups.unverified)
 
 
 def _prefix_label(prefix: Network) -> str | None:
@@ -861,7 +921,7 @@ def _prefix_label(prefix: Network) -> str | None:
 
 def _needs_selection(finding: Finding) -> bool:
     return finding.code in _SELECTION_FINDINGS or (
-        finding.stage == "feeds" and finding.code != FINDING_LIMIT
+        finding.stage == "feeds" and not feed_stage_finding(finding)
     )
 
 
@@ -1007,7 +1067,10 @@ def authority_scope_problem(
     if any(not _input_claim_fits(finding, obligations) for finding in report.findings):
         return "authority-scope-mismatch"
     if report.receipts is None:
-        return "authority-scope-mismatch" if positive else None
+        limits = _static_cell_limits(_PolicyScope.derive(obligations))
+        if positive or _disputed_missing_cells(report.findings, limits):
+            return "authority-scope-mismatch"
+        return None
     if not _receipt_scope_fits(report, obligations):
         return "authority-scope-mismatch"
     if not positive:
@@ -1037,24 +1100,33 @@ def _receipt_scope_fits(report: DecodedReport, obligations: InputObligations) ->
         return False
     if not receipts.authority:
         return report.stages["authority"].work.expected is None
-    if (
-        len(receipts.authority) != len(obligations.required_prefixes)
-        or tuple(part.prefix for part in obligations.partitions) != obligations.required_prefixes
-    ):
+    partitions = _bound_partitions(receipts, obligations)
+    if partitions is None:
         return False
-    partitions = tuple(part.ordered() for part in obligations.partitions)
     selected, invalid = _receipt_selection_counts(receipts, partitions)
     if invalid:
         return False
     labels = _scope_labels(obligations)
     return _selection_findings_fit(report.findings, labels, receipts) and _receipt_absence_fits(
-        report, receipts, obligations, partitions, selected, labels
+        report, receipts, obligations, partitions, selected
     )
+
+
+type _Partitions = tuple[tuple[tuple[Span, bool], ...], ...]
+
+
+def _bound_partitions(receipts: Receipts, obligations: InputObligations) -> _Partitions | None:
+    if (
+        len(receipts.authority) != len(obligations.required_prefixes)
+        or tuple(part.prefix for part in obligations.partitions) != obligations.required_prefixes
+    ):
+        return None
+    return tuple(part.ordered() for part in obligations.partitions)
 
 
 def _receipt_selection_counts(
     receipts: Receipts,
-    partitions: tuple[tuple[tuple[Span, bool], ...], ...],
+    partitions: _Partitions,
 ) -> tuple[dict[tuple[int, int], int], set[int]]:
     selected: dict[tuple[int, int], int] = {}
     invalid: set[int] = set()
@@ -1114,20 +1186,21 @@ def verified_findings(
     report: DecodedReport, obligations: InputObligations | None
 ) -> frozenset[Finding]:
     """Qualify unsupported details without discarding other negative evidence."""
-    findings = tuple(f for f in report.findings if f not in report.disputed_routes)
+    terminal = _terminal_disputes(report, obligations)
+    disputed = report.disputed_routes | terminal.incompatible | terminal.unverified
+    findings = tuple(f for f in report.findings if f not in disputed)
     if obligations is None:
         # Missing obligations do not prove the union was bounded. Preserve
         # resource refusals but do not assert a conflict that admission might not reach.
         return frozenset(f for f in findings if f.code != CANDIDATE_DELEGATION_CONFLICT)
     scope = _PolicyScope.derive(obligations)
+    limits = _static_cell_limits(scope)
     labels = _scope_labels(obligations)
     receipts = report.receipts
     if (
         receipts is not None
-        and len(receipts.authority) == len(obligations.required_prefixes)
-        and tuple(part.prefix for part in obligations.partitions) == obligations.required_prefixes
+        and (partitions := _bound_partitions(receipts, obligations)) is not None
     ):
-        partitions = tuple(part.ordered() for part in obligations.partitions)
         selected, invalid = _receipt_selection_counts(receipts, partitions)
         findings = tuple(
             finding
@@ -1137,8 +1210,10 @@ def verified_findings(
                 finding.stage in {"authority", "feeds", "publication"}
                 and labels.get(finding.prefix) in invalid
             )
-            and _missing_reference_fits(finding, partitions, selected, labels)
         )
+        limits.update(_receipt_cell_limits(receipts, obligations, partitions, selected, invalid))
+    missing_conflicts = _disputed_missing_cells(findings, limits)
+    findings = tuple(f for f in findings if f not in missing_conflicts)
     # A contradicted absence cannot disqualify a sibling that used that cell's reference.
     missing = _MissingCells.from_findings(findings)
     return frozenset(
@@ -1148,31 +1223,76 @@ def verified_findings(
     )
 
 
-def _missing_reference_fits(
-    finding: Finding,
-    partitions: tuple[tuple[tuple[Span, bool], ...], ...],
+type _CellLimits = dict[tuple[str | None, bool], tuple[int, int]]
+
+
+def _static_cell_limits(scope: _PolicyScope) -> _CellLimits:
+    # No selection or disposition can be inferred when receipts are unavailable.
+    return {
+        (label, delegated): (capacity, capacity)
+        for label, cells in scope.cells.items()
+        for delegated, capacity in zip((False, True), cells, strict=True)
+    }
+
+
+def _receipt_cell_limits(
+    receipts: Receipts,
+    obligations: InputObligations,
+    partitions: _Partitions,
     selected: Mapping[tuple[int, int], int],
-    labels: Mapping[str | None, int],
-) -> bool:
-    if finding.prefix is None or finding.code not in _MANAGED_MISSES | _DELEGATED_MISSES:
-        return True  # No unique cell can be consumed by an opaque label.
-    index = labels.get(finding.prefix)
-    if index is None:
-        return False
-    delegated = finding.code in _DELEGATED_MISSES
-    return any(
-        kind == delegated and selected.get((index, j), 0) < span.last - span.first + 1
-        for j, (span, kind) in enumerate(partitions[index])
-    )
+    invalid: set[int],
+) -> _CellLimits:
+    limits: _CellLimits = {}
+    invalid_labels = {_prefix_label(obligations.required_prefixes[i]) for i in invalid}
+    for i, (prefix, state) in enumerate(
+        zip(obligations.required_prefixes, receipts.authority, strict=True)
+    ):
+        label = _prefix_label(prefix)
+        if label in invalid_labels:
+            continue  # Keep the static bound if any contributing query is unbound.
+        for j, (span, delegated) in enumerate(partitions[i]):
+            key = (label, delegated)
+            total, failed = limits.get(key, (0, 0))
+            if state not in {Disposition.INCOMPLETE, Disposition.FAILURE, Disposition.WARNING}:
+                limits[key] = total, failed
+                continue
+            # Each selection record consumes at least one address, not an exact cell count.
+            spare = span.last - span.first + 1 - selected.get((i, j), 0)
+            limits[key] = total + spare, failed + (spare if state != Disposition.WARNING else 0)
+    return limits
+
+
+def _disputed_missing_cells(
+    findings: tuple[Finding, ...], limits: _CellLimits
+) -> frozenset[Finding]:
+    cohorts: dict[tuple[str | None, bool], set[Finding]] = {}
+    for finding in findings:
+        if finding.stage == "authority" and finding.code in _MANAGED_MISSES | _DELEGATED_MISSES:
+            cohorts.setdefault((finding.prefix, finding.code in _DELEGATED_MISSES), set()).add(
+                finding
+            )
+    disputed: set[Finding] = set()
+    for key, claims in cohorts.items():
+        spare, failure_spare = limits.get(key, (0, 0))
+        failures = {f for f in claims if f.severity == "failure"}
+        if len(failures) > failure_spare:
+            disputed.update(failures)
+        other = claims - failures
+        # Ineligible failures cannot occupy capacity needed by supported warnings.
+        eligible_failures = min(len(failures), failure_spare)
+        if len(other) + eligible_failures > spare:
+            disputed.update(other)
+            if eligible_failures:
+                disputed.update(failures)
+    return frozenset(disputed)
 
 
 def _receipt_absence_fits(
     report: DecodedReport,
     receipts: Receipts,
     obligations: InputObligations,
-    partitions: tuple[tuple[tuple[Span, bool], ...], ...],
+    partitions: _Partitions,
     selected: Mapping[tuple[int, int], int],
-    labels: Mapping[str | None, int],
 ) -> bool:
     absent: list[tuple[int, int]] = []
     conclusive = {
@@ -1186,10 +1306,8 @@ def _receipt_absence_fits(
         for finding in report.findings
     )
     conflicts = obligations.explicit_delegation_conflicts
-    if not all(
-        _missing_reference_fits(finding, partitions, selected, labels)
-        for finding in report.findings
-    ):
+    limits = _receipt_cell_limits(receipts, obligations, partitions, selected, set())
+    if _disputed_missing_cells(report.findings, limits):
         return False
     for i, state in enumerate(receipts.authority):
         if not state.evaluated:

@@ -228,6 +228,108 @@ counts, JSON, the CSV or a copy of the other set. On complete RPKI
 work both commitments must match. A missing snapshot is different
 from the digest of an empty set.
 
+## Terminal diagnostic compatibility
+
+A terminal claim describes how a particular operation ended. Check
+the retained claims together, using only this report's generation.
+Do not treat a second diagnostic as a second attempt. Deduplicate
+identical rows first. None of these checks permits a new skip.
+
+| Operation and evidence | Positive control | Impossible claim |
+| --- | --- | --- |
+| One input evaluation, including both accepted blobs in publication mode | One decisive input stop with the required downstream skips | Two different parse or revision stops from a path that exits at the first decisive exception |
+| One prefix query and policy class | One selection and one managed miss in a /31 | One selection and two mutually exclusive managed denials in that /31 |
+| One fetch per selected group in the audit | Two failures supported by different eligible groups | HTTP failure and a parse failure that both require the same single group |
+| One managed group per final publication sweep | Byte mismatch plus a warning if subsequent diagnostics were interrupted | A non-200 status and a 200 body mismatch for the only failed group |
+
+For recognised unreadable inputs, require one attempted input and
+zero evaluations. Verify explicit unreadable-input skips, not merely
+missing downstream work. A separate deadline interruption need not
+be an input refusal. Neither a limit marker nor a repeated identical
+finding is a second input decision. A recognised fatal parser error
+cannot be a warning on a successful input. Local CSV warnings are
+emitted only after parsing, revision checks and admission all return.
+If the input stopped earlier, do not present a parser warning as fact.
+
+For registration, a cell that stops at authorisation cannot reach
+reference selection. Charge distinct exclusive stops against the
+addresses remaining after selections, separately for managed and
+delegated partitions. Count each query independently, even for
+overlapping prefixes. A selection can carry several supplementary
+notes. Spare addresses are an upper bound, not proof of cell layout.
+The prefix still bounds the number of cells if projection failed.
+Do not spend that capacity on a denial already excluded by the
+prefix disposition, or let it displace a supported warning.
+
+For URLs, a single reference can serve several prefixes. Each
+distinct terminal failure needs its own eligible failed group, but
+not every failed group needs a different retained message. When a
+public prefix is known, use the accepted order and the selection
+records to constrain eligibility. Three failed groups are insufficient
+for two claims restricted to the same one, even if the other two
+groups are unused. Do not guess hidden identities or transfer work
+from an earlier sweep. Qualify disputed details without erasing an
+independently supported sibling. A shared feed can have multiple
+delegated scope warnings: each reference has its own in-scope check
+after parsing the common body. Diagnostics never authorise recovery.
+An interrupted fetch requires an attempted, unevaluated group.
+An interruption on B cannot explain a timeout attributed to A if
+only A returned an HTTP error. Do not charge a stage-wide interruption
+or a retention marker as another fetch.
+Classify by operation, not a list of known transport errors. A
+DNS or TLS failure stops before parsing; a deadline can also occur
+after the parse, during a delegated scope check. Test both with the
+same warning, then supply a spare eligible group. Distinguish a
+stage-wide selection error from a finding about one public prefix.
+The selection guard runs **before** the first fetch. Its failure
+cannot explain a partial set of attempted downloads.
+
+Use a single assignment for claims about the same set of URLs.
+For example, if two delegated warnings each need a different body,
+a DNS timeout cannot use either of those two attempts. A third
+eligible attempt could explain it. Conversely, several delegated
+warnings can share one parsed body. A named deadline and an ordinary
+parse warning can share a fetch only when their owner labels agree.
+Sharing is optional. A separate warning-bearing group can support
+the warning even if two interruptions compete for the only pending
+group. Check this in both finding orders.
+When testing whether a warning has separate support, use the
+**original** demands. Hiding a disputed timeout must not release a
+slot for a second warning. Cross two warning owners with a pending
+and a warning-bearing group, including independent timeouts.
+Check which claims survive as well as the overall decision. If the
+available evidence cannot resolve attribution, withhold the detail
+rather than reporting a guessed assignment.
+The shared-body search is bounded. It can leave an ambiguous set
+unverified without establishing that all assignments are impossible.
+Divide the search allowance before inspecting disconnected sets of
+claims. A difficult assignment must not consume the allowance for
+an unrelated set. Test both input orders at the exhaustion boundary.
+For small mixed conflicts, ask whether adding a claim makes some
+otherwise feasible subset impossible. This identifies every party
+to an overlapping contradiction, not just the first conflict found.
+Do not blame a delegated warning merely because it uses a group
+that another claim also needs. One parsed body can support both.
+
+For publication, assign all the claims to the **same** final sweep.
+Suppose group A mismatched, B has a diagnostic parse warning, and
+one anonymous HTTP error is reported. With no third group this is
+impossible: the HTTP error cannot move from B to A between checks.
+An anonymous warning or one on A can share A's mismatch. A warning
+label that cannot identify one failed group is unverified; do not
+pick a convenient group. When receipts are unavailable, use only
+provable bounds such as the number of conclusive evaluations.
+The producer records proven divergence before reporting problems
+with diagnostic parsing. Without a mismatch or a publication detail
+loss marker, capacity for another failed response is not evidence
+of that prerequisite. A marker never establishes a byte mismatch.
+
+The [assignment oracle](../tests/reference/terminal_findings.py) tries
+every assignment in small examples. The
+[handoff tests](../tests/properties/test_terminal_findings.py) check
+the adapter, publisher decision and exact simulated issue details.
+Test feasible alternatives too: a blanket refusal is not a fix.
+
 ## Routing snapshot
 
 Use the [RIPEstat BGP state](https://stat.ripe.net/docs/data-api/api-endpoints/bgp-state)
