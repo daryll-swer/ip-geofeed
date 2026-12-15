@@ -474,8 +474,11 @@ class RevisionScopeTests(RevisionScopeFixture):
     def test_publisher_omits_impossible_negative_detail_only_when_policy_is_known(self) -> None:
         feed = b"11.0.0.0/31,,,,\r\n"
         scope = accepted_inputs(feed, _EMPTY_POLICY)
+        # Give both reported failures a failed receipt slot when the accepted
+        # scope is unknown. Only the accepted policy can exclude the label.
+        reported_scope = accepted_inputs(b"9.9.9.9/32,,,,\r\n" + feed, _EMPTY_POLICY)
         audit = wire.document(
-            "audit", observations=wire.OBSERVED, authority=1, selected=1, managed=1
+            "audit", observations=wire.OBSERVED, authority=2, selected=1, managed=1
         ) | {
             "outcome": "failure",
             "findings": [
@@ -512,7 +515,7 @@ class RevisionScopeTests(RevisionScopeFixture):
                     issues.update(
                         client,
                         lambda: wire.ATTEMPT,
-                        wire.forwarded(audit, scope=scope),
+                        wire.forwarded(audit, scope=reported_scope),
                         wire.forwarded(publication, scope=scope),
                         wire.REVISION,
                         run=wire.BINDING,

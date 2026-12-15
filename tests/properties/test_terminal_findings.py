@@ -2,8 +2,9 @@
 
 import unittest
 from base64 import b64encode
+from collections.abc import Iterator
 from hashlib import sha256
-from itertools import combinations_with_replacement, permutations, product
+from itertools import combinations, combinations_with_replacement, permutations, product
 from struct import pack
 from unittest.mock import Mock, patch
 
@@ -12,6 +13,7 @@ from ip_geofeed.domain.execution import Disposition, Work
 from ip_geofeed.domain.findings import Finding
 from ip_geofeed.domain.networks import network
 from ip_geofeed.domain.obligations import InputObligations
+from ip_geofeed.evidence import operation_findings
 from ip_geofeed.evidence.receipts import GroupSelection, Receipts
 from ip_geofeed.evidence.terminal_findings import disputed_group_findings
 from ip_geofeed.evidence.validation import (
@@ -27,6 +29,8 @@ from tests.reference.terminal_findings import (
     disputed,
     feed_disputed,
     joint_disputed,
+    named_registration_disputed,
+    registration_disputed,
 )
 from tests.support import wire
 from tests.support.scope import _EMPTY_POLICY, _OPEN
@@ -123,12 +127,2295 @@ def _input_stop(
     return document
 
 
+def _parser_class_frame(
+    mode: wire.Mode,
+    links: tuple[tuple[int, ...], ...],
+    states: tuple[int, ...],
+    findings: tuple[dict[str, str], ...] = (),
+) -> wire.Object:
+    # Prefix 1 is delegated; links can attach it to a managed URL.
+    doc = _frame(mode, (2, 2, 2), links, states, findings)
+    managed = sum(any(i != 1 for i in members) for members in links)
+    object_fields(doc["discovery"])["managed_urls"] = managed
+    object_fields(doc["receipts"])["selections"] = _b64(
+        b"".join(
+            sorted(
+                pack("!I", i << 22 | g << 1 | int(i == 1))
+                for g, group in enumerate(links)
+                for i in group
+            )
+        )
+    )
+    if mode == "publication":
+        object_fields(doc["stages"])["publication"] = wire.complete(managed)
+    return doc
+
+
+def _lookup_frame(mode: wire.Mode, stage: str, rows: tuple[dict[str, str], ...]) -> wire.Object:
+    if stage == "authority":
+        attempted = int(any("prefix" in row for row in rows))
+        doc = _frame(mode, (attempted,), (), (), rows)
+        doc["discovery"] = None
+        object_fields(doc["stages"])["feeds" if mode == "audit" else "publication"] = (
+            wire.execution("incomplete", "work-unknown", None, 0, 0)
+        )
+    else:
+        attempted = 1
+        doc = _frame(mode, (2,), ((0,),), (0 if stage == "currency" else 2,), rows)
+    stages = object_fields(doc["stages"])
+    receipts = object_fields(doc["receipts"])
+    stages[stage] = wire.execution("incomplete", "work-incomplete", 1, attempted, 0)
+    if stage == "currency":
+        stages["publication"] = wire.execution("incomplete", "work-incomplete", 1, 0, 0)
+    if stage == "bgp":
+        doc["observations"] = {}
+        stages["rpki"] = wire.execution("skipped", "bgp-unavailable", None, 0, 0)
+        receipts.update(observed_sha256=None, rpki_sha256=None)
+    if stage == "rpki":
+        receipts["rpki_sha256"] = sha256(b"").hexdigest()
+    return doc
+
+
 class TerminalFindingsTests(unittest.TestCase):
+    def assert_rejected_handoff(
+        self, mode: wire.Mode, document: wire.Object, inputs: InputObligations
+    ) -> None:
+        status = {"pass": 0, "warning": 0, "failure": 1, "incomplete": 2}[str(document["outcome"])]
+        with self.assertRaises(ValueError):
+            live_checks._report(
+                wire.child_output(wire.encode(document)),
+                mode,
+                wire.REVISION,
+                status,
+                obligations=inputs,
+                audit_window=wire.ATTEMPT,
+                run=wire.BINDING,
+            )
+        rejected = wire.forwarded(document)
+        self.assertIsNone(issues._decode(rejected, mode, wire.REVISION, wire.BINDING))
+        other_mode: wire.Mode = "publication" if mode == "audit" else "audit"
+        other = wire.forwarded(_frame(other_mode, (2,), ((0,),), (2,)))
+        pair = (rejected, other) if mode == "audit" else (other, rejected)
+        client = Mock()
+        client.find.return_value = _OPEN
+        with patch.object(issues, "revision_obligations", return_value=inputs):
+            self.assertEqual(
+                issues.update(client, lambda: wire.ATTEMPT, *pair, wire.REVISION, run=wire.BINDING),
+                "updated",
+            )
+        client.write.assert_called_once()
+        self.assertEqual(client.write.call_args.args[1]["state"], "open")
+
+    def test_parser_findings_have_exact_stage_and_severity(self) -> None:
+        fatal = (
+            "bare-cr",
+            "utf8-bom",
+            "invalid-utf8",
+            "publication-requires-crlf",
+            "control-character",
+            "invalid-csv",
+            "empty-feed",
+            "invalid-prefix",
+            "duplicate-prefix",
+            "invalid-country",
+            "invalid-subdivision",
+            "unknown-country",
+            "unknown-subdivision",
+            "inconsistent-subdivision",
+        )
+        limits = ("input-size-limit", "row-count-limit", "record-size-limit")
+        modes: tuple[wire.Mode, ...] = ("audit", "publication")
+        for mode, cause, severity in product(
+            modes, (*fatal, *limits), ("warning", "failure", "incomplete")
+        ):
+            stage = "feeds" if mode == "audit" else "publication"
+            stem = "fetched-" if mode == "audit" else "managed-"
+            row = _finding(
+                stage, stem + cause, "8.8.8.0/24" if mode == "audit" else None, severity=severity
+            )
+            rows: tuple[dict[str, str], ...] = (row,)
+            if mode == "publication" and severity == "warning":
+                rows += (_finding(stage, "publication-byte-mismatch"),)
+            state = (
+                1
+                if severity == "incomplete"
+                else 3
+                if mode == "publication" or severity == "failure"
+                else 4
+            )
+            document = _frame(mode, (2,), ((0,),), (state,), rows)
+            if severity == "incomplete":
+                object_fields(document["stages"])[stage] = wire.execution(
+                    "incomplete", "work-incomplete", 1, 1, 0
+                )
+            expected = (
+                "failure" if cause in fatal else "incomplete" if mode == "audit" else "warning"
+            )
+            with self.subTest(mode=mode, code=row["code"], severity=severity):
+                if severity == expected:
+                    self.assert_handoff(
+                        mode, document, wire.MANAGED_OBLIGATIONS, rows, invalid=False
+                    )
+                else:
+                    self.assert_rejected_handoff(mode, document, wire.MANAGED_OBLIGATIONS)
+
+    def test_signature_note_is_optional_and_has_no_prefix(self) -> None:
+        for mode in ("audit", "publication"):
+            note = _finding("authority", "geofeed-signature-not-verified", severity="info")
+            for prefix in (None, "8.8.8.0/24", "9.9.9.0/24", "no-note"):
+                row = note if prefix is None else dict(note, prefix=prefix)
+                document = _frame(mode, (2,), ((0,),), (2,), () if prefix == "no-note" else (row,))
+                with self.subTest(mode=mode, prefix=prefix):
+                    if prefix in (None, "no-note"):
+                        self.assertEqual(
+                            live_checks._report(
+                                wire.child_output(wire.encode(document)),
+                                mode,
+                                wire.REVISION,
+                                0,
+                                obligations=wire.MANAGED_OBLIGATIONS,
+                                audit_window=wire.ATTEMPT,
+                                run=wire.BINDING,
+                            ),
+                            wire.forwarded(document),
+                        )
+                        pair = {
+                            m: wire.forwarded(
+                                document if m == mode else _frame(m, (2,), ((0,),), (2,))
+                            )
+                            for m in ("audit", "publication")
+                        }
+                        client = Mock()
+                        client.find.return_value = _OPEN
+                        with patch.object(
+                            issues, "revision_obligations", return_value=wire.MANAGED_OBLIGATIONS
+                        ):
+                            self.assertEqual(
+                                issues.update(
+                                    client,
+                                    lambda: wire.ATTEMPT,
+                                    pair["audit"],
+                                    pair["publication"],
+                                    wire.REVISION,
+                                    run=wire.BINDING,
+                                ),
+                                "closed",
+                            )
+                        client.write.assert_called_once()
+                        self.assertEqual(client.write.call_args.args[1]["state"], "closed")
+                    else:
+                        self.assert_rejected_handoff(mode, document, wire.MANAGED_OBLIGATIONS)
+
+    def test_transport_and_parser_codes_cannot_cross_operations_as_warnings(self) -> None:
+        recognisable = (
+            "dns-timeout",
+            "tls-verification-failed",
+            "network-io-unavailable",
+            "malformed-api-response",
+            "malformed-rdap-autnum",
+            "malformed-whois-route",
+            "malformed-rpki-evidence",
+            "stale-bgp-observation",
+            "authority-selection-mismatch",
+            "main-reference-ipc-timeout",
+            "publication-final-check-unavailable",
+            "fetched-invalid-prefix",
+            "managed-invalid-prefix",
+        )
+        modes: tuple[wire.Mode, ...] = ("audit", "publication")
+        for mode, operation in product(modes, ("input", "authority", "url")):
+            stage = (
+                ("feeds" if mode == "audit" else "publication") if operation == "url" else operation
+            )
+            authority = (4,) if stage == "authority" else (2,)
+            states = (4,) if operation == "url" and mode == "audit" else (2,)
+            rows: tuple[dict[str, str], ...]
+            for code in (
+                *recognisable,
+                "future-diagnostic",
+                "fetched-future-advisory",
+                "managed-future-advisory",
+            ):
+                if stage == "publication":
+                    # Publication warnings cannot satisfy a WARNING receipt; use a failure sibling.
+                    rows = (
+                        _finding(stage, code, severity="warning"),
+                        _finding(stage, "publication-byte-mismatch"),
+                    )
+                    doc = _frame(mode, authority, ((0,),), (3,), rows)
+                else:
+                    rows = (
+                        _finding(
+                            stage,
+                            code,
+                            "8.8.8.0/24" if stage == "feeds" else None,
+                            severity="warning",
+                        ),
+                    )
+                    doc = _frame(mode, authority, ((0,),), states, rows)
+                with self.subTest(mode=mode, stage=stage, code=code):
+                    if code in recognisable:
+                        self.assert_rejected_handoff(mode, doc, wire.MANAGED_OBLIGATIONS)
+                    else:
+                        self.assert_handoff(
+                            mode, doc, wire.MANAGED_OBLIGATIONS, rows, invalid=False
+                        )
+
+    def test_redacted_parser_diagnostics_do_not_require_public_prefixes(self) -> None:
+        inputs = _inputs(("10.0.0.0/24",))
+        row = _finding("feeds", "fetched-invalid-prefix")
+        self.assert_handoff(
+            "audit", _frame("audit", (2,), ((0,),), (3,), (row,)), inputs, (row,), invalid=False
+        )
+
+    def test_fixed_api_redirects_and_registry_reference_validation_differ(self) -> None:
+        prefix = "8.8.8.0/24"
+        for code in (
+            "dns-timeout",
+            "redirect-not-allowed",
+            "redirect-cycle",
+            "unsafe-https-url",
+            "unapproved-https-port",
+        ):
+            fixed_ok = code in {"dns-timeout", "redirect-not-allowed"}
+            for mode in ("audit", "publication"):
+                fixed_stage = "rpki" if mode == "audit" else "currency"
+                row = _finding(fixed_stage, code, severity="incomplete")
+                doc = _frame(mode, (2,), ((0,),), (2 if mode == "audit" else 0,), (row,))
+                stages = object_fields(doc["stages"])
+                stages[fixed_stage] = wire.execution("incomplete", "work-incomplete", 1, 1, 0)
+                if mode == "audit":
+                    object_fields(doc["receipts"])["rpki_sha256"] = sha256(b"").hexdigest()
+                else:
+                    stages["publication"] = wire.execution("incomplete", "work-incomplete", 1, 0, 0)
+                with self.subTest(mode=mode, fixed_stage=fixed_stage, code=code):
+                    if fixed_ok:
+                        self.assert_handoff(
+                            mode, doc, wire.MANAGED_OBLIGATIONS, (row,), invalid=False
+                        )
+                    else:
+                        self.assert_rejected_handoff(mode, doc, wire.MANAGED_OBLIGATIONS)
+                for attempted in (False, True):
+                    row = _finding(
+                        "authority", code, prefix if attempted else None, severity="incomplete"
+                    )
+                    doc = _frame(mode, (1 if attempted else 0,), (), (), (row,))
+                    doc["discovery"] = None
+                    stages = object_fields(doc["stages"])
+                    stages["authority"] = wire.execution(
+                        "incomplete", "work-incomplete", 1, int(attempted), 0
+                    )
+                    stages["feeds" if mode == "audit" else "publication"] = wire.execution(
+                        "incomplete", "work-unknown", None, 0, 0
+                    )
+                    support = fixed_ok or (attempted and code != "redirect-cycle")
+                    with self.subTest(mode=mode, authority_attempted=attempted, code=code):
+                        if code == "redirect-cycle":
+                            self.assert_rejected_handoff(mode, doc, wire.MANAGED_OBLIGATIONS)
+                        else:
+                            self.assert_handoff(
+                                mode,
+                                doc,
+                                wire.MANAGED_OBLIGATIONS,
+                                (row,) if support else (),
+                                invalid=not support,
+                            )
+
+    def test_single_lookup_cannot_report_two_recognised_transport_stops(self) -> None:
+        operations: tuple[tuple[wire.Mode, str, str | None], ...] = (
+            ("audit", "authority", None),
+            ("publication", "authority", None),
+            ("audit", "authority", "8.8.8.0/24"),
+            ("publication", "authority", "8.8.8.0/24"),
+            ("audit", "bgp", None),
+            ("publication", "currency", None),
+            ("audit", "rpki", "11.0.0.0/24"),
+            ("audit", "rpki", None),
+        )
+        for (mode, stage, label), code in product(
+            operations, ("dns-timeout", "tls-verification-failed", "network-io-unavailable")
+        ):
+            first = _finding(stage, code, label, severity="incomplete")
+            for second_code in (code, "malformed-api-response", "future-transport-error"):
+                second = _finding(stage, second_code, label, severity="incomplete")
+                conflict = second_code == "malformed-api-response"
+                expected = () if conflict else (first,) if first == second else (first, second)
+                for rows in ((first, second), (second, first)):
+                    with self.subTest(
+                        mode=mode, stage=stage, label=label, code=code, second=second_code
+                    ):
+                        self.assert_handoff(
+                            mode,
+                            _lookup_frame(mode, stage, rows),
+                            wire.MANAGED_OBLIGATIONS,
+                            expected,
+                            invalid=conflict,
+                        )
+
+    def test_invalid_whois_query_requires_an_attempted_registry_query(self) -> None:
+        for mode in ("audit", "publication"):
+            for prefix in (None, "8.8.8.0/24"):
+                row = _finding("authority", "invalid-whois-query", prefix, severity="incomplete")
+                with self.subTest(mode=mode, prefix=prefix):
+                    self.assert_handoff(
+                        mode,
+                        _lookup_frame(mode, "authority", (row,)),
+                        wire.MANAGED_OBLIGATIONS,
+                        (row,) if prefix else (),
+                        invalid=prefix is None,
+                    )
+
+    def test_registry_deadline_cannot_borrow_another_prefix_pending_receipt(self) -> None:
+        a, b = "8.8.8.0/24", "9.9.9.0/24"
+        sibling = _finding("feeds", "feed-http-status", a)
+        for label in (a, b, None):
+            deadline = _finding("authority", "deadline-exceeded", label, severity="incomplete")
+            doc = _frame("audit", (2, 1), ((0,),), (3,), (deadline, sibling))
+            object_fields(doc["stages"])["authority"] = wire.execution(
+                "incomplete", "work-incomplete", 2, 2, 1
+            )
+            with self.subTest(label=label):
+                self.assert_handoff(
+                    "audit",
+                    doc,
+                    _inputs((a, b)),
+                    (sibling,) if label == a else (deadline, sibling),
+                    invalid=label == a,
+                )
+
+    def test_impossible_lease_denial_does_not_erase_a_completed_irr_note(self) -> None:
+        label = "8.8.8.0/24"
+        irr = _finding("authority", "lease-supported-by-apnic-irr", label, severity="info")
+        denial = _finding("authority", "lease-invalid", label)
+        sibling = _finding("feeds", "feed-http-status", label)
+        for invalid in (False, True):
+            rows = (irr, sibling, denial) if invalid else (irr, sibling)
+            for order in (rows, rows[::-1]):
+                doc = _frame("audit", (2,), ((0,),), (3,), order)
+                self.assert_handoff(
+                    "audit", doc, wire.MANAGED_OBLIGATIONS, (irr, sibling), invalid=invalid
+                )
+
+    def test_registration_notes_need_attempted_work_but_not_conclusive_work(self) -> None:
+        labels = ("8.8.8.0/24", "9.9.9.0/24", "11.0.0.0/24")
+        inputs = _inputs(labels)
+        modes: tuple[wire.Mode, ...] = ("audit", "publication")
+        for mode, code, index in product(
+            modes, ("lease-supported-by-apnic-irr", "plaintext-whois-url-binding"), range(3)
+        ):
+            note = _finding("authority", code, labels[index], severity="info")
+            deadline = _finding("authority", "deadline-exceeded", labels[1], severity="incomplete")
+            doc = _frame(mode, (2, 1, 0), ((0,),), (2 if mode == "audit" else 0,), (note, deadline))
+            stages = object_fields(doc["stages"])
+            stages["authority"] = wire.execution("incomplete", "work-incomplete", 3, 2, 1)
+            if mode == "publication":
+                stages["publication"] = wire.execution("skipped", "authority-blocked", None, 0, 0)
+            with self.subTest(
+                mode=mode, code=code, disposition=("complete", "interrupted", "unattempted")[index]
+            ):
+                self.assert_handoff(
+                    mode,
+                    doc,
+                    inputs,
+                    (note, deadline) if index != 2 else (deadline,),
+                    invalid=index == 2,
+                )
+
+    def test_receiptless_registration_notes_still_need_attempted_work(self) -> None:
+        missing = _finding("authority", "receipt-evidence-unavailable", severity="incomplete")
+        for code, attempted, opaque in product(
+            (
+                "lease-supported-by-apnic-irr",
+                "plaintext-whois-url-binding",
+                "geofeed-signature-not-verified",
+            ),
+            (0, 1),
+            (False, True),
+        ):
+            signature = code == "geofeed-signature-not-verified"
+            prefix = "10.0.0.0/24" if opaque else "8.8.8.0/24"
+            note = _finding(
+                "authority", code, None if opaque or signature else prefix, severity="info"
+            )
+            doc = _lookup_frame("publication", "authority", (note,))
+            object_fields(doc["stages"])["authority"] = wire.execution(
+                "incomplete", "work-incomplete", 1, attempted, 0
+            )
+            doc = object_fields(load_json(wire.unprojectable(doc)))
+            invalid = not signature and not attempted
+            with self.subTest(code=code, attempted=attempted, opaque=opaque):
+                self.assert_handoff(
+                    "publication",
+                    doc,
+                    _inputs((prefix,)),
+                    (missing,) if invalid else (missing, note),
+                    invalid=invalid,
+                )
+
+    def test_completed_selection_notes_need_incidence_on_their_own_query(self) -> None:
+        modes: tuple[wire.Mode, ...] = ("audit", "publication")
+        for mode, opaque, reverse, attached, state, code in product(
+            modes,
+            (False, True),
+            (False, True),
+            (False, True),
+            (1, 3),
+            ("plaintext-whois-url-binding", "rdap-geofeed-media-type-missing"),
+        ):
+            if state == 1 and attached:
+                continue  # An interrupted query cannot have a committed selection.
+            subject = None if opaque else "8.8.8.0/24"
+            inputs = _inputs((subject or "10.0.0.0/24", "11.0.0.0/24"))
+            note = _finding(
+                "authority",
+                code,
+                subject,
+                severity="info" if code.startswith("plain") else "warning",
+            )
+            denial = _finding("authority", "lease-invalid", subject)
+            deadline = _finding("authority", "deadline-exceeded", severity="incomplete")
+            rows = (denial, note, *((deadline,) if state == 1 else ()))
+            links = ((0, 1),) if attached else ((1,),)
+            doc = _frame(
+                mode,
+                (state, 2),
+                links,
+                (2 if mode == "audit" else 0,),
+                rows[::-1] if reverse else rows,
+            )
+            if not attached and state == 3:
+                object_fields(doc["receipts"])["absent_sha256"] = sha256(
+                    pack("!HH", 0, 0)
+                ).hexdigest()
+            stages = object_fields(doc["stages"])
+            if state == 1:
+                stages["authority"] = wire.execution("incomplete", "work-incomplete", 2, 2, 1)
+            if mode == "publication":
+                stages["publication"] = wire.execution("skipped", "authority-blocked", None, 0, 0)
+            with self.subTest(
+                mode=mode, opaque=opaque, attached=attached, state=state, code=code, reverse=reverse
+            ):
+                invalid = not attached and state == 3
+                self.assert_handoff(
+                    mode, doc, inputs, (denial,) if invalid else rows, invalid=invalid
+                )
+                if invalid and opaque and not reverse:
+                    missing = _finding(
+                        "authority", "receipt-evidence-unavailable", severity="incomplete"
+                    )
+                    unprojected = object_fields(load_json(wire.unprojectable(doc)))
+                    self.assert_handoff(mode, unprojected, inputs, (*rows, missing), invalid=False)
+
+    def test_redacted_selection_can_use_another_hidden_query_but_irr_is_not_incidence(self) -> None:
+        denial = _finding("authority", "leased-reference-missing")
+        irr = _finding("authority", "lease-supported-by-apnic-irr", severity="info")
+        note = _finding("authority", "plaintext-whois-url-binding", severity="info")
+        rows = (denial, irr, note)
+        for another_hidden in (False, True):
+            inputs = _inputs(("10.0.0.0/24", "10.0.1.0/24" if another_hidden else "11.0.0.0/24"))
+            doc = _frame("publication", (3, 2), ((1,),), (0,), rows)
+            object_fields(doc["stages"])["publication"] = wire.execution(
+                "skipped", "authority-blocked", None, 0, 0
+            )
+            # The lease query had no reference; only the other query committed a selection.
+            object_fields(doc["receipts"])["absent_sha256"] = sha256(pack("!HH", 0, 0)).hexdigest()
+            with self.subTest(another_hidden=another_hidden):
+                self.assert_handoff(
+                    "publication",
+                    doc,
+                    inputs,
+                    rows if another_hidden else (denial, irr),
+                    invalid=not another_hidden,
+                )
+
+    def test_named_lease_conflict_does_not_exhaust_an_independent_opaque_component(self) -> None:
+        for count, delta, reverse in product((7, 8), (-1, 0, 1), (False, True)):
+            labels = tuple(f"11.{i}.0.0/24" for i in range(count - 1))
+            scope = _inputs((*labels, "10.0.0.0/24", "12.0.0.0/24"))
+            named = tuple(_finding("authority", "lease-invalid", label) for label in labels)
+            opaque = _finding("authority", "lease-invalid")
+            local = _finding("authority", "lease-no-route", labels[0])
+            signature = _finding("authority", "geofeed-signature-not-verified", severity="info")
+            missing = _finding("authority", "receipt-evidence-unavailable", severity="incomplete")
+            rows = (*named, opaque, local, signature)
+            doc = _lookup_frame("publication", "authority", rows[::-1] if reverse else rows)
+            object_fields(doc["stages"])["authority"] = wire.execution(
+                "incomplete", "work-incomplete", count + 1, count + delta, 0
+            )
+            doc = object_fields(load_json(wire.unprojectable(doc)))
+            with self.subTest(count=count, delta=delta, reverse=reverse):
+                kept = (
+                    (signature, missing) if delta < 0 else (*named[1:], opaque, signature, missing)
+                )
+                self.assert_handoff("publication", doc, scope, kept, invalid=True)
+
+    def test_opaque_stop_conflict_preserves_twenty_four_named_denials(self) -> None:
+        labels = tuple(f"11.{i}.0.0/24" for i in range(24))
+        scope = _inputs((*labels, "10.0.0.0/24", "12.0.0.0/24"))
+        named = tuple(_finding("authority", "lease-invalid", label) for label in labels)
+        dns = _finding("authority", "dns-timeout", severity="incomplete")
+        network_error = _finding("authority", "network-io-unavailable", severity="incomplete")
+        missing = _finding("authority", "receipt-evidence-unavailable", severity="incomplete")
+        for conflict, reverse, attempted in product((False, True), (False, True), (24, 25, 26)):
+            rows = (*named, dns, *((network_error,) if conflict else ()))
+            doc = _lookup_frame("publication", "authority", rows[::-1] if reverse else rows)
+            object_fields(doc["stages"])["authority"] = wire.execution(
+                "incomplete", "work-incomplete", 26, attempted, attempted - 2
+            )
+            doc = object_fields(load_json(wire.unprojectable(doc)))
+            kept = (
+                (missing,)
+                if attempted == 24
+                else (*named, missing)
+                if conflict
+                else (*rows, missing)
+            )
+            with self.subTest(conflict=conflict, reverse=reverse, attempted=attempted):
+                self.assert_handoff(
+                    "publication", doc, scope, kept, invalid=conflict or attempted == 24
+                )
+
+    def test_receiptless_stop_multiplicity_does_not_create_attempt_pressure(self) -> None:
+        names = tuple(f"11.{i}.0.0/24" for i in range(24))
+        inputs = _inputs((*names, "10.0.0.0/24", "10.0.1.0/24"))
+        named = tuple(_finding("authority", "lease-invalid", label) for label in names)
+        codes = (
+            "dns-timeout",
+            "network-io-unavailable",
+            "api-http-status",
+            "tls-protocol-error",
+            "invalid-whois-query",
+            "malformed-rdap-network",
+            "malformed-whois-response",
+            "registry-selection-limit",
+            "whois-body-limit",
+            "dns-invalid-answer",
+            "missing-whois-coverage",
+            "whois-unavailable",
+        )
+        loss = _finding("authority", "receipt-evidence-unavailable", severity="incomplete")
+        lease_pair = (
+            _finding("authority", "leased-reference-missing"),
+            _finding("authority", "lease-supported-by-apnic-irr", severity="info"),
+        )
+        for count, pending, attempted, reverse, support in product(
+            (8, 9, 12), (1, 2), (24, 25), (False, True), ((), lease_pair)
+        ):
+            stops = tuple(_finding("authority", c, severity="incomplete") for c in codes[:count])
+            rows = (*named, *stops, *support)
+            doc = _lookup_frame("publication", "authority", rows[::-1] if reverse else rows)
+            object_fields(doc["stages"])["authority"] = wire.execution(
+                "incomplete", "work-incomplete", 26, attempted, attempted - pending
+            )
+            doc = object_fields(load_json(wire.unprojectable(doc)))
+            with self.subTest(
+                count=count,
+                pending=pending,
+                attempted=attempted,
+                reverse=reverse,
+                compatible=bool(support),
+            ):
+                kept = (
+                    (loss,)
+                    if attempted == 24
+                    else (*named, *support, loss)
+                    if pending == 1
+                    else (*support, loss)
+                )
+                self.assert_handoff("publication", doc, inputs, kept, invalid=True)
+
+    def test_receiptless_probe_or_subset_exhaustion_preserves_independent_named_denials(
+        self,
+    ) -> None:
+        names = tuple(f"11.{i}.0.0/24" for i in range(24))
+        managed = (*names, "10.0.0.0/24")
+        inputs = InputObligations.derive(
+            frozenset(map(network, managed)),
+            frozenset({network("10.0.1.0/24")}),
+            "".join(f"{p},,,,\r\n" for p in managed).encode("ascii"),
+            b'{"version":1,"delegations":["10.0.1.0/24"],"https_ports":[]}',
+        )
+        named = tuple(_finding("authority", "lease-invalid", label) for label in names)
+        opaque = (
+            _finding("authority", "leased-reference-missing"),
+            _finding("authority", "lease-supported-by-apnic-irr", severity="info"),
+            _finding("authority", "delegated-reference-missing"),
+        )
+        stops = tuple(
+            _finding("authority", c, severity="incomplete")
+            for c in ("dns-timeout", "network-io-unavailable")
+        )
+        loss = _finding("authority", "receipt-evidence-unavailable", severity="incomplete")
+        rows = (*named, *opaque, *stops)
+        for reverse in (False, True):
+            doc = _lookup_frame("publication", "authority", rows[::-1] if reverse else rows)
+            object_fields(doc["stages"])["authority"] = wire.execution(
+                "incomplete", "work-incomplete", 26, 26, 25
+            )
+            doc = object_fields(load_json(wire.unprojectable(doc)))
+            self.assert_handoff("publication", doc, inputs, (*named, *opaque, loss), invalid=True)
+            # One class-count probe proves the stop conflict without testing
+            # the two interchangeable interruptions separately.
+            with patch.object(operation_findings, "_REGISTRATION_SUBSETS", 1):
+                self.assert_handoff(
+                    "publication", doc, inputs, (*named, *opaque, loss), invalid=True
+                )
+            for limit in ("_REGISTRATION_SUBSETS", "_REGISTRATION_PROBES"):
+                with (
+                    self.subTest(limit=limit, reverse=reverse),
+                    patch.object(operation_findings, limit, 0),
+                ):
+                    self.assert_handoff(
+                        "publication", doc, inputs, (*named, *opaque, loss), invalid=True
+                    )
+                    fewer = doc | {
+                        "stages": object_fields(doc["stages"])
+                        | {"authority": wire.execution("incomplete", "work-incomplete", 26, 25, 24)}
+                    }
+                    self.assert_handoff("publication", fewer, inputs, (loss,), invalid=True)
+
+    def test_conflict_directed_search_agrees_with_exhaustive_downward_closed_domains(self) -> None:
+        limits = (2, 2, 1)
+        vectors = tuple(product(*(range(limit + 1) for limit in limits)))
+        for left, right in combinations_with_replacement(vectors[1:], 2):
+
+            def fits(
+                vector: tuple[int, ...], rules: tuple[tuple[int, ...], ...] = (left, right)
+            ) -> bool:
+                return not any(
+                    all(n >= bound for n, bound in zip(vector, rule, strict=True)) for rule in rules
+                )
+
+            # Exhaust all vectors, including binary thresholds and overlapping
+            # conflicts. A strict subset can only reduce a coordinate.
+            expected = frozenset(
+                i
+                for vector in vectors
+                if not fits(vector)
+                and all(
+                    fits((*vector[:j], value - 1, *vector[j + 1 :]))
+                    for j, value in enumerate(vector)
+                    if value
+                )
+                for i, n in enumerate(vector)
+                if n
+            )
+            for order in ((0, 1, 2), (2, 1, 0)):
+                with self.subTest(left=left, right=right, order=order):
+                    self.assertEqual(
+                        operation_findings._conflict_regions(limits, order, fits, 256),
+                        (expected, frozenset()),
+                    )
+                    proved, pending = operation_findings._conflict_regions(limits, order, fits, 3)
+                    self.assertLessEqual(proved, expected)
+                    self.assertLessEqual(expected - proved, pending)
+
+    def test_conflict_directed_search_distinguishes_unfinished_and_proven_conflicts(self) -> None:
+        limits = (1, 1, 1)
+        order = (2, 0, 1)
+
+        def fits(vector: tuple[int, ...]) -> bool:
+            return not (vector[0] and vector[1])
+
+        for calls, expected in (
+            (2, (frozenset(), frozenset({0, 1, 2}))),
+            (4, (frozenset({0, 1}), frozenset({2}))),
+            (6, (frozenset({0, 1}), frozenset())),
+        ):
+            quota = iter((True,) * calls)
+
+            def bounded(vector: tuple[int, ...], quota: Iterator[bool] = quota) -> bool | None:
+                return fits(vector) if next(quota, False) else None
+
+            with self.subTest(calls=calls):
+                self.assertEqual(
+                    operation_findings._conflict_regions(limits, order, bounded, 256), expected
+                )
+
+    def test_conflict_directed_search_discards_covered_pending_regions(self) -> None:
+        limits = (1,) * 5
+        order = (4, 3, 2, 1, 0)
+        conflicts = ((0, 1), (0, 2), (1, 3))
+        calls: list[tuple[int, ...]] = []
+
+        def fits(vector: tuple[int, ...]) -> bool:
+            calls.append(vector)
+            return not any(vector[a] and vector[b] for a, b in conflicts)
+
+        # Six visits leave both a covered duplicate and an open sibling.
+        # By visit seven only the already-covered duplicate remains.
+        for visits, unresolved, checks in ((6, {4}, 18), (7, set(), 19), (8, set(), 19)):
+            with self.subTest(visits=visits):
+                calls.clear()
+                self.assertEqual(
+                    operation_findings._conflict_regions(limits, order, fits, visits),
+                    (frozenset(range(4)), frozenset(unresolved)),
+                )
+                self.assertEqual(len(calls), checks)
+
+        # The reproducer isolates region bookkeeping; with both ceilings
+        # at seven, there really are unexamined alternatives.
+        calls.clear()
+        cached = operation_findings._cached_probe(fits, iter((True,) * 7), {(0,) * 5: True})
+        self.assertEqual(
+            operation_findings._conflict_regions(limits, order, cached, 7),
+            (frozenset({0, 1}), frozenset({2, 3, 4})),
+        )
+        self.assertEqual(len(calls), 7)
+
+    def test_mismatched_scope_registration_claims_need_one_joint_witness(self) -> None:
+        earlier = _finding("input", "omitted-fields", severity="warning")
+        delegated = _finding("authority", "delegated-reference-missing")
+        modes: tuple[wire.Mode, ...] = ("audit", "publication")
+        for mode, count, failures, shape, reverse in product(
+            modes, (2, 4), (1, 2), ("disjoint", "shared", "named"), (False, True)
+        ):
+            managed = {"disjoint": "10.0.0.0/24", "shared": "10.0.0.0/23", "named": "8.8.8.0/24"}[
+                shape
+            ]
+            scope = InputObligations.derive(
+                frozenset({network(managed)}),
+                frozenset(map(network, ("10.0.1.0/24", "10.0.2.0/24"))),
+                b"",
+                b"",
+            )
+            denial = _finding("authority", "lease-invalid", managed if shape == "named" else None)
+            rows = (denial, delegated, earlier)
+            doc = _frame(
+                mode,
+                (*((3,) * failures), *((2,) * (count - failures))),
+                (tuple(range(count)),),
+                (2 if mode == "audit" else 0,),
+                rows[::-1] if reverse else rows,
+            )
+            if mode == "publication":
+                object_fields(doc["stages"])["publication"] = wire.execution(
+                    "skipped", "authority-blocked", None, 0, 0
+                )
+            conflict = failures == 1 and shape != "shared"
+            with self.subTest(
+                mode=mode, count=count, failures=failures, shape=shape, reverse=reverse
+            ):
+                self.assert_handoff(
+                    mode, doc, scope, (earlier,) if conflict else rows, invalid=True
+                )
+                report = decode_report(wire.encode(doc), mode, wire.REVISION)
+                self.assertEqual(
+                    terminal_finding_problem(report, scope),
+                    "terminal-finding-contradiction" if conflict else None,
+                )
+
+    def test_mismatched_scope_joint_assignment_preserves_independent_selection_under_limits(
+        self,
+    ) -> None:
+        scope = InputObligations.derive(
+            frozenset(map(network, ("8.8.8.0/24", "10.0.0.0/24"))),
+            frozenset({network("10.0.1.0/24")}),
+            b"",
+            b"",
+        )
+        note = _finding("authority", "plaintext-whois-url-binding", "8.8.8.0/24", severity="info")
+        rows = (
+            _finding("authority", "lease-invalid"),
+            _finding("authority", "delegated-reference-missing"),
+            note,
+            _finding("input", "omitted-fields", severity="warning"),
+        )
+        for reverse, budget in product(
+            (False, True), ("_REGISTRATION_SUBSETS", "_REGISTRATION_PROBES")
+        ):
+            doc = _frame("publication", (3, 2), ((1,),), (0,), rows[::-1] if reverse else rows)
+            object_fields(doc["stages"])["publication"] = wire.execution(
+                "skipped", "authority-blocked", None, 0, 0
+            )
+            with (
+                self.subTest(reverse=reverse, budget=budget),
+                patch.object(operation_findings, budget, 0),
+            ):
+                self.assert_handoff("publication", doc, scope, rows[2:], invalid=True)
+                report = decode_report(wire.encode(doc), "publication", wire.REVISION)
+                self.assertEqual(
+                    terminal_finding_problem(report, scope), "terminal-finding-unverified"
+                )
+
+    def test_mismatched_scope_joins_eligibility_and_receipt_incidence_against_oracle(self) -> None:
+        slots = (
+            ((3, False), (2, True)),
+            ((3, False), (3, True)),
+            ((1, False), (3, True)),
+            ((1, False), (2, True), (3, False), (3, True)),
+        )
+        for shared, classes, reverse in product((False, True), slots, (False, True)):
+            scope = InputObligations.derive(
+                frozenset(
+                    map(network, ("10.0.0.0/23" if shared else "10.0.0.0/24", "10.0.2.0/24"))
+                ),
+                frozenset({network("10.0.1.0/24")}),
+                b"",
+                b"",
+            )
+            managed, delegated, all_queries = (
+                frozenset({0, 2}),
+                frozenset({0, 1} if shared else {1}),
+                frozenset({0, 1, 2}),
+            )
+            negative = frozenset(i for i, (state, _) in enumerate(classes) if state in (1, 3))
+            pending = frozenset(i for i, (state, _) in enumerate(classes) if state == 1)
+            selected = frozenset(i for i, (_, choice) in enumerate(classes) if choice)
+            kinds = (
+                ("lease-invalid", "failure", managed, "invalid", negative),
+                ("delegated-reference-missing", "failure", delegated, None, negative),
+                (
+                    "lease-supported-by-apnic-irr",
+                    "info",
+                    managed,
+                    "irr",
+                    frozenset(range(len(classes))),
+                ),
+                ("lease-evidence-unavailable", "incomplete", managed, "unavailable", pending),
+                ("plaintext-whois-url-binding", "info", all_queries, None, pending | selected),
+                (
+                    "rdap-geofeed-media-type-missing",
+                    "warning",
+                    all_queries,
+                    None,
+                    pending | (selected & negative),
+                ),
+            )
+            for size in (2, 3, 5):
+                for extras in combinations(kinds[1:], size - 1):
+                    cohort = (kinds[0], *extras)
+                    if not pending and any(
+                        severity == "incomplete" for _, severity, _, _, _ in cohort
+                    ):
+                        continue
+                    rows = tuple(
+                        _finding("authority", code, severity=severity)
+                        for code, severity, _, _, _ in cohort
+                    )
+                    expected = registration_disputed(
+                        tuple(
+                            (queries, role, severity == "incomplete")
+                            for _, severity, queries, role, _ in cohort
+                        ),
+                        len(classes),
+                        len(pending),
+                        receipts=tuple(eligible for _, _, _, _, eligible in cohort),
+                    )
+                    doc = _frame(
+                        "publication",
+                        tuple(state for state, _ in classes),
+                        (tuple(sorted(selected)),),
+                        (0,),
+                        rows[::-1] if reverse else rows,
+                    )
+                    stages = object_fields(doc["stages"])
+                    if pending:
+                        doc["outcome"] = "incomplete"
+                        stages["authority"] = wire.execution(
+                            "incomplete",
+                            "work-incomplete",
+                            len(classes),
+                            len(classes),
+                            len(classes) - len(pending),
+                        )
+                    stages["publication"] = wire.execution(
+                        "skipped", "authority-blocked", None, 0, 0
+                    )
+                    report = decode_report(wire.encode(doc), "publication", wire.REVISION)
+                    with self.subTest(shared=shared, classes=classes, reverse=reverse, rows=rows):
+                        self.assertCountEqual(
+                            [f.document() for f in verified_findings(report, scope)],
+                            [row for i, row in enumerate(rows) if i not in expected],
+                        )
+
+    def test_mismatched_scope_joint_assignment_respects_covering_route_eligibility(self) -> None:
+        scope = InputObligations.derive(
+            frozenset(map(network, ("100.64.0.0/24", "10.0.0.0/24"))),
+            frozenset({network("10.0.1.0/24")}),
+            b"",
+            b"",
+        )
+        denial = _finding("authority", "lease-no-irr")
+        delegated = _finding("authority", "delegated-reference-missing")
+        for covering, failures, reverse in product((False, True), (1, 2), (False, True)):
+            route = "100.0.0.0/8" if covering else "11.0.0.0/24"
+            observed = _finding("rpki", "rpki-not-found", route)
+            rows = (denial, delegated, observed)
+            doc = _frame(
+                "audit", (3, failures + 1), ((0, 1),), (2,), rows[::-1] if reverse else rows
+            )
+            digest = sha256(f"{route}\n".encode("ascii")).hexdigest()
+            object_fields(doc["receipts"]).update(observed_sha256=digest, rpki_sha256=digest)
+            kept = (delegated, observed) if not covering else rows if failures == 2 else (observed,)
+            with self.subTest(covering=covering, failures=failures, reverse=reverse):
+                self.assert_handoff("audit", doc, scope, kept, invalid=True)
+
+    def test_unbound_opaque_stop_multiplicity_preserves_earlier_findings(self) -> None:
+        codes = (
+            "dns-timeout",
+            "network-io-unavailable",
+            "api-http-status",
+            "tls-protocol-error",
+            "invalid-whois-query",
+            "malformed-rdap-network",
+            "malformed-whois-response",
+            "registry-selection-limit",
+            "whois-body-limit",
+            "dns-invalid-answer",
+            "missing-whois-coverage",
+            "whois-unavailable",
+        )
+        controls = (
+            ("lease-invalid", "failure"),
+            ("lease-supported-by-apnic-irr", "info"),
+            ("rdap-geofeed-media-type-missing", "warning"),
+            ("leased-reference-missing", "failure"),
+        )
+        for count, reverse, (code, severity) in product(
+            (1, 2, 6, 7, 8, 9, 12), (False, True), controls
+        ):
+            earlier = (
+                (_finding("authority", code, severity=severity),)
+                if severity == "failure"
+                else (
+                    _finding("authority", code, severity=severity),
+                    _finding("authority", "lease-does-not-cover-row"),
+                )
+            )
+            stops = tuple(
+                _finding("authority", reason, severity="incomplete") for reason in codes[:count]
+            )
+            rows = (*earlier, *stops)
+            doc = _frame("publication", (1, 3), ((1,),), (0,), rows[::-1] if reverse else rows)
+            stages = object_fields(doc["stages"])
+            stages["authority"] = wire.execution("incomplete", "work-incomplete", 2, 2, 1)
+            stages["publication"] = wire.execution("skipped", "authority-blocked", None, 0, 0)
+            with self.subTest(count=count, reverse=reverse, code=code):
+                self.assert_handoff(
+                    "publication", doc, None, earlier if count > 1 else rows, invalid=count > 1
+                )
+                if count == 8:
+                    for limit in ("_REGISTRATION_SUBSETS", "_REGISTRATION_PROBES"):
+                        with patch.object(operation_findings, limit, 0):
+                            self.assert_handoff("publication", doc, None, earlier, invalid=True)
+
+    def test_bound_opaque_stops_survive_independent_covering_lease_conflicts(self) -> None:
+        codes = (
+            "dns-timeout",
+            "network-io-unavailable",
+            "api-http-status",
+            "tls-protocol-error",
+            "invalid-whois-query",
+            "malformed-rdap-network",
+            "malformed-whois-response",
+            "registry-selection-limit",
+            "whois-body-limit",
+            "dns-invalid-answer",
+            "missing-whois-coverage",
+            "whois-unavailable",
+            "ambiguous-http-header",
+            "dns-worker-unavailable",
+            "http-header-limit",
+            "tls-verification-failed",
+            "invalid-gzip",
+            "invalid-http-chunk",
+            "invalid-http-framing",
+            "invalid-http-header",
+            "invalid-http-line",
+            "invalid-http-status",
+        )
+        alternatives = (
+            _finding("authority", "leased-reference-missing"),
+            _finding("authority", "lease-supported-by-apnic-irr", severity="info"),
+        )
+        earlier = (
+            _finding("authority", "lease-does-not-cover-row"),
+            _finding("authority", "delegated-reference-missing"),
+        )
+        invalid = _finding("authority", "lease-invalid")
+        modes: tuple[wire.Mode, ...] = ("audit", "publication")
+        layouts = (
+            *((count, 0) for count in (4, 8, 10, 12, 14, 15, 16, 17, 19)),
+            *((count, 1) for count in (1, 4, 8, 10, 11, 12, 14, 15, 16, 17, 19, 22)),
+            *((count, -1) for count in (4, 12, 16, 22)),
+        )
+        for mode, (count, mismatch), reverse, conflict in product(
+            modes, layouts, (False, True), (False, True)
+        ):
+            delegates = count + int(mismatch < 0)
+            prefixes = tuple(network(f"10.0.{i}.0/24") for i in range(delegates + 1))
+            scope = InputObligations.derive(
+                frozenset({prefixes[-1]}), frozenset(prefixes[:-1]), b"", b""
+            )
+            stops = tuple(
+                _finding("authority", code, severity="incomplete") for code in codes[:count]
+            )
+            rows = (*stops, *alternatives, *earlier, *((invalid,) if conflict else ()))
+            doc = _frame(
+                mode,
+                (*((1,) * count), 3, *((0,) if mismatch > 0 else ())),
+                ((count,),),
+                (2 if mode == "audit" else 0,),
+                rows[::-1] if reverse else rows,
+            )
+            stages = object_fields(doc["stages"])
+            stages["authority"] = wire.execution(
+                "incomplete", "work-incomplete", count + 1 + int(mismatch > 0), count + 1, 1
+            )
+            if mode == "publication":
+                stages["publication"] = wire.execution("skipped", "authority-blocked", None, 0, 0)
+            other: wire.Mode = "publication" if mode == "audit" else "audit"
+            sibling = _frame(
+                other,
+                (2,) * (delegates + 1),
+                (tuple(range(delegates)), (delegates,)),
+                (5, 2) if other == "publication" else (2, 2),
+            )
+            sibling["discovery"] = {"selected_urls": 2, "managed_urls": 1}
+            object_fields(sibling["receipts"])["selections"] = _b64(
+                b"".join(pack("!I", i << 22 | 1) for i in range(delegates))
+                + pack("!I", delegates << 22 | 2)
+            )
+            if other == "publication":
+                object_fields(sibling["stages"])["publication"] = wire.complete(1)
+            with self.subTest(
+                mode=mode, count=count, mismatch=mismatch, reverse=reverse, conflict=conflict
+            ):
+                self.assert_handoff(
+                    mode,
+                    doc,
+                    scope,
+                    (*stops, *earlier) if conflict else rows,
+                    invalid=conflict or mismatch != 0,
+                    sibling=sibling,
+                )
+
+    def test_receiptless_opaque_stops_reuse_attempts_without_hiding_earlier_diagnoses(self) -> None:
+        codes = (
+            "dns-timeout",
+            "network-io-unavailable",
+            "api-http-status",
+            "tls-protocol-error",
+            "invalid-whois-query",
+            "malformed-rdap-network",
+            "malformed-whois-response",
+            "registry-selection-limit",
+            "whois-body-limit",
+            "dns-invalid-answer",
+            "missing-whois-coverage",
+            "whois-unavailable",
+            "ambiguous-http-header",
+            "dns-worker-unavailable",
+            "http-header-limit",
+            "tls-verification-failed",
+        )
+        delegated = frozenset(network(f"10.0.{i}.0/24") for i in range(len(codes)))
+        scope = InputObligations.derive(frozenset({network("10.0.16.0/24")}), delegated, b"", b"")
+        stops = tuple(_finding("authority", code, severity="incomplete") for code in codes)
+        earlier = (
+            _finding("authority", "lease-does-not-cover-row"),
+            _finding("authority", "delegated-reference-missing"),
+        )
+        lease = (
+            _finding("authority", "lease-invalid"),
+            _finding("authority", "leased-reference-missing"),
+            _finding("authority", "lease-supported-by-apnic-irr", severity="info"),
+        )
+        loss = _finding("authority", "receipt-evidence-unavailable", severity="incomplete")
+        rows = (*stops, *earlier, *lease)
+        modes: tuple[wire.Mode, ...] = ("audit", "publication")
+        for mode, attempted, reverse, budget in product(
+            modes,
+            (15, 16, 17),
+            (False, True),
+            (None, "_REGISTRATION_SUBSETS", "_REGISTRATION_PROBES"),
+        ):
+            doc = _lookup_frame(mode, "authority", rows[::-1] if reverse else rows)
+            pending = min(attempted, len(stops))
+            object_fields(doc["stages"])["authority"] = wire.execution(
+                "incomplete", "work-incomplete", len(codes) + 1, attempted, attempted - pending
+            )
+            doc = object_fields(load_json(wire.unprojectable(doc)))
+            kept = (*earlier, *(stops if pending == len(stops) else ()), loss)
+            with self.subTest(mode=mode, attempted=attempted, reverse=reverse, budget=budget):
+                if budget is None:
+                    self.assert_handoff(mode, doc, scope, kept, invalid=True)
+                else:
+                    with patch.object(operation_findings, budget, 0):
+                        self.assert_handoff(mode, doc, scope, kept, invalid=True)
+
+    def test_receiptless_stop_reuse_agrees_with_shared_partition_assignments(self) -> None:
+        scope = InputObligations.derive(
+            frozenset(map(network, ("10.0.0.0/24", "10.0.1.0/24"))),
+            frozenset({network("10.0.0.128/25")}),
+            b"",
+            b"",
+        )
+        all_queries, managed, delegated = frozenset({0, 1, 2}), frozenset({0, 2}), frozenset({0, 1})
+        kinds = (
+            ("dns-timeout", "incomplete", all_queries, None),
+            ("network-io-unavailable", "incomplete", all_queries, None),
+            ("lease-evidence-unavailable", "incomplete", managed, "unavailable"),
+            ("lease-invalid", "failure", managed, "invalid"),
+            ("lease-does-not-cover-row", "failure", managed, None),
+            ("delegated-reference-missing", "failure", delegated, None),
+        )
+        cohorts = tuple(cohort for size in (2, 3, 4, 6) for cohort in combinations(kinds, size))
+        for attempted, pending, reverse, cohort in product(
+            (1, 2, 3), (1, 2, 3), (False, True), cohorts
+        ):
+            if pending > attempted:
+                continue
+            rows = tuple(
+                _finding("authority", code, severity=severity) for code, severity, _, _ in cohort
+            )
+            expected = registration_disputed(
+                tuple(
+                    (domain, lease, severity == "incomplete")
+                    for _, severity, domain, lease in cohort
+                ),
+                attempted,
+                pending,
+            )
+            doc = _lookup_frame("publication", "authority", rows[::-1] if reverse else rows)
+            object_fields(doc["stages"])["authority"] = wire.execution(
+                "incomplete", "work-incomplete", 3, attempted, attempted - pending
+            )
+            report = decode_report(wire.unprojectable(doc), "publication", wire.REVISION)
+            with self.subTest(attempted=attempted, pending=pending, reverse=reverse, rows=rows):
+                self.assertCountEqual(
+                    [
+                        f.document()
+                        for f in verified_findings(report, scope)
+                        if f.code != "receipt-evidence-unavailable"
+                    ],
+                    [row for i, row in enumerate(rows) if i not in expected],
+                )
+
+    def test_opaque_delegated_diagnosis_requires_attempt_headroom_under_exhaustion(self) -> None:
+        scope = InputObligations.derive(
+            frozenset({network("10.0.0.0/24")}), frozenset({network("10.0.1.0/24")}), b"", b""
+        )
+        denial = _finding("authority", "delegated-reference-missing")
+        absent = _finding("authority", "receipt-evidence-unavailable", severity="incomplete")
+        rows = (
+            _finding("authority", "lease-invalid"),
+            _finding("authority", "lease-no-route"),
+            denial,
+        )
+        for projected, attempted, reverse, budget in product(
+            (False, True),
+            (1, 2),
+            (False, True),
+            (None, "_REGISTRATION_SUBSETS", "_REGISTRATION_PROBES"),
+        ):
+            findings = rows[::-1] if reverse else rows
+            if projected:
+                doc = _frame(
+                    "publication", (3, 3) if attempted == 2 else (3, 0), ((0,),), (0,), findings
+                )
+                object_fields(doc["receipts"])["absent_sha256"] = sha256(
+                    pack("!HH", 1, 0) if attempted == 2 else b""
+                ).hexdigest()
+                if attempted == 1:
+                    doc["outcome"] = "incomplete"
+                    object_fields(doc["stages"])["authority"] = wire.execution(
+                        "incomplete", "work-incomplete", 2, 1, 1
+                    )
+            else:
+                doc = _lookup_frame("publication", "authority", findings)
+                object_fields(doc["stages"])["authority"] = wire.execution(
+                    "incomplete", "work-incomplete", 2, attempted, 0
+                )
+                doc = object_fields(load_json(wire.unprojectable(doc)))
+            object_fields(doc["stages"])["publication"] = wire.execution(
+                "skipped", "authority-blocked", None, 0, 0
+            )
+            kept = (*((denial,) if attempted == 2 else ()), *((absent,) if not projected else ()))
+            with self.subTest(
+                projected=projected, attempted=attempted, reverse=reverse, budget=budget
+            ):
+                if budget is None:
+                    self.assert_handoff("publication", doc, scope, kept, invalid=True)
+                else:
+                    with patch.object(operation_findings, budget, 0):
+                        self.assert_handoff("publication", doc, scope, kept, invalid=True)
+
+    def test_receiptless_opaque_stop_slack_requires_pending_work(self) -> None:
+        scope = InputObligations.derive(
+            frozenset({network("10.0.0.0/24")}), frozenset({network("10.0.1.0/24")}), b"", b""
+        )
+        codes = ("dns-timeout", "lease-evidence-unavailable")
+        rows = tuple(_finding("authority", code, severity="incomplete") for code in codes)
+        for pending, reverse, exhausted in product((1, 2), (False, True), (False, True)):
+            doc = _lookup_frame("publication", "authority", rows[::-1] if reverse else rows)
+            object_fields(doc["stages"])["authority"] = wire.execution(
+                "incomplete", "work-incomplete", 2, 2, 2 - pending
+            )
+            report = decode_report(wire.unprojectable(doc), "publication", wire.REVISION)
+            with (
+                self.subTest(pending=pending, reverse=reverse, exhausted=exhausted),
+                patch.object(operation_findings, "_REGISTRATION_SUBSETS", 0 if exhausted else 256),
+            ):
+                problem = (
+                    None
+                    if pending == 2
+                    else "terminal-finding-unverified"
+                    if exhausted
+                    else "terminal-finding-contradiction"
+                )
+                self.assertEqual(terminal_finding_problem(report, scope), problem)
+                kept = {finding.code for finding in verified_findings(report, scope)}
+                self.assertEqual(kept.intersection(codes), set(codes) if pending == 2 else set())
+
+    def test_opaque_pending_conflict_keeps_separate_aggregate_support_under_exhaustion(
+        self,
+    ) -> None:
+        named = _finding("authority", "lease-invalid", "11.0.0.0/24")
+        earlier = (
+            named,
+            _finding("authority", "lease-supported-by-apnic-irr", severity="info"),
+            _finding("authority", "rdap-geofeed-media-type-missing", severity="warning"),
+        )
+        stops = tuple(
+            _finding("authority", code, severity="incomplete")
+            for code in (
+                "dns-timeout",
+                "network-io-unavailable",
+                "invalid-whois-query",
+                "malformed-rdap-network",
+            )
+        )
+        lease_stop = _finding("authority", "lease-evidence-unavailable", severity="incomplete")
+        for pending, reverse, forced in product((1, 2), (False, True), (False, True)):
+            # Each ordinary stop can use any pending slot. The lease
+            # interruption competes for one, while the failed and warning
+            # slots independently support the retained contributors.
+            rows = (*earlier, *stops, lease_stop)
+            states = (*((1,) * pending), 3, 4)
+            doc = _frame(
+                "publication", states, ((pending + 1,),), (0,), rows[::-1] if reverse else rows
+            )
+            stages = object_fields(doc["stages"])
+            stages["authority"] = wire.execution(
+                "incomplete", "work-incomplete", len(states), len(states), 2
+            )
+            stages["publication"] = wire.execution("skipped", "authority-blocked", None, 0, 0)
+            with (
+                self.subTest(pending=pending, reverse=reverse, forced=forced),
+                patch.object(operation_findings, "_REGISTRATION_PROBES", 0 if forced else 4096),
+            ):
+                self.assert_handoff("publication", doc, None, earlier, invalid=True)
+
+    def test_unbound_authority_receipts_still_constrain_joint_registration_evidence(self) -> None:
+        a, b, c = "8.8.8.0/24", "9.9.9.0/24", "11.0.0.0/24"
+        # Raw receipt slots have no known prefix ownership. Enumerate legal
+        # assignments to the actual disposition/selection pairs independently.
+        slot_types = ((1, False), (2, True), (3, False), (3, True))
+        kinds = (
+            ("lease-invalid", "failure"),
+            ("plaintext-whois-url-binding", "info"),
+            ("rdap-geofeed-media-type-missing", "warning"),
+            ("dns-timeout", "incomplete"),
+        )
+        shapes = (
+            ((0, 0), (1, 1)),
+            ((0, 0), (0, 1)),
+            ((0, 0), (1, 2)),
+            ((0, 0), (0, 2)),
+            ((0, 0), (1, 2), (2, 1)),
+            ((0, 0), (1, 1), (1, 2)),
+            ((0, 0), (0, 1), (1, 2)),
+            ((0, 0), (1, 3)),
+            ((0, 0), (0, 3), (1, 1)),
+            ((0, 0), (1, 3), (2, 2)),
+            ((0, 0), (1, 0)),
+            ((0, 0), (1, 0), (2, 0)),
+        )
+        loss = _finding("authority", "deadline-exceeded", severity="incomplete")
+        for count, reverse in product((2, 3), (False, True)):
+            for slots, shape in product(combinations_with_replacement(slot_types, count), shapes):
+                states = tuple(state for state, _ in slots)
+                if 3 not in states or (any(kind == 3 for _, kind in shape) and 1 not in states):
+                    continue
+                rows = tuple(
+                    _finding("authority", kinds[kind][0], (a, b, c)[owner], severity=kinds[kind][1])
+                    for owner, kind in shape
+                )
+                records = tuple(i for i, (_, selected) in enumerate(slots) if selected)
+                findings = (*rows, *((loss,) if 1 in states else ()))
+                doc = _frame(
+                    "publication",
+                    states,
+                    (records,) if records else (),
+                    (0,) if records else (),
+                    findings[::-1] if reverse else findings,
+                )
+                object_fields(doc["receipts"])["absent_sha256"] = sha256(
+                    b"".join(
+                        pack("!HH", i, 0) for i, slot in enumerate(slots) if slot == (3, False)
+                    )
+                ).hexdigest()
+                stages = object_fields(doc["stages"])
+                if 1 in states:
+                    stages["authority"] = wire.execution(
+                        "incomplete", "work-incomplete", count, count, count - states.count(1)
+                    )
+                if not records and 1 in states:
+                    doc["discovery"] = None
+                stages["publication"] = wire.execution("skipped", "authority-blocked", None, 0, 0)
+
+                def allows(kind: int, slot: tuple[int, bool]) -> bool:
+                    state, selected = slot
+                    return state == 1 or (
+                        state == 3
+                        if kind == 0
+                        else kind in (1, 2) and selected and (kind == 1 or state == 3)
+                    )
+
+                eligible = tuple(
+                    frozenset(i for i, slot in enumerate(slots) if allows(kind, slot))
+                    for _, kind in shape
+                )
+                conflicts = named_registration_disputed(
+                    tuple(owner for owner, _ in shape), eligible
+                )
+                expected = (
+                    *[row for i, row in enumerate(rows) if i not in conflicts],
+                    *((loss,) if 1 in states else ()),
+                )
+                with self.subTest(slots=slots, shape=shape, reverse=reverse):
+                    report = decode_report(wire.encode(doc), "publication", wire.REVISION)
+                    self.assertCountEqual(
+                        [f.document() for f in verified_findings(report, None)], expected
+                    )
+
+    def test_unbound_mixed_registration_classes_agree_with_assignment_oracle(self) -> None:
+        a, b = "8.8.8.0/24", "9.9.9.0/24"
+        for states, stops, lease, owner, reverse in product(
+            ((1, 3), (1, 1, 3), (1, 2, 3), (1, 3, 4)),
+            (1, 2),
+            ("lease-invalid", "leased-reference-missing"),
+            (None, a, b),
+            (False, True),
+        ):
+            slots = frozenset(range(len(states)))
+            pending = frozenset(i for i, state in enumerate(states) if state == 1)
+            negative = pending | {states.index(3)}
+            tail = ("dns-timeout", "network-io-unavailable")[:stops]
+            rows = (
+                _finding("authority", "lease-does-not-cover-row", b),
+                _finding("authority", lease),
+                _finding("authority", "lease-supported-by-apnic-irr", severity="info"),
+                _finding("authority", "lease-evidence-unavailable", severity="incomplete"),
+                _finding("authority", "rdap-geofeed-media-type-missing", owner, severity="warning"),
+                *(_finding("authority", code, severity="incomplete") for code in tail),
+            )
+            conflict = registration_disputed(
+                (
+                    (negative, None, False),
+                    (
+                        negative,
+                        "missing" if lease == "leased-reference-missing" else "invalid",
+                        False,
+                    ),
+                    (slots, "irr", False),
+                    (pending, "unavailable", True),
+                    (slots - {i for i, state in enumerate(states) if state == 2}, None, False),
+                    *((pending, None, True) for _ in tail),
+                ),
+                len(states),
+                len(pending),
+                owners=tuple(row.get("prefix") for row in rows),
+            )
+            selected = tuple(sorted(slots - pending))
+            doc = _frame("publication", states, (selected,), (0,), rows[::-1] if reverse else rows)
+            stages = object_fields(doc["stages"])
+            stages["authority"] = wire.execution(
+                "incomplete", "work-incomplete", len(slots), len(slots), len(selected)
+            )
+            stages["publication"] = wire.execution("skipped", "authority-blocked", None, 0, 0)
+            with self.subTest(
+                states=states, stops=stops, lease=lease, owner=owner, reverse=reverse
+            ):
+                report = decode_report(wire.encode(doc), "publication", wire.REVISION)
+                self.assertCountEqual(
+                    [f.document() for f in verified_findings(report, None)],
+                    [row for i, row in enumerate(rows) if i not in conflict],
+                )
+
+    def test_unbound_pending_pressure_does_not_displace_an_independent_denial(self) -> None:
+        codes = (
+            "dns-timeout",
+            "network-io-unavailable",
+            "api-http-status",
+            "tls-protocol-error",
+            "invalid-whois-query",
+            "malformed-rdap-network",
+            "malformed-whois-response",
+            "registry-selection-limit",
+            "whois-body-limit",
+            "dns-invalid-answer",
+            "missing-whois-coverage",
+            "whois-unavailable",
+            "ambiguous-http-header",
+            "dns-worker-unavailable",
+            "http-header-limit",
+            "tls-verification-failed",
+            "invalid-gzip",
+            "invalid-http-chunk",
+            "invalid-http-framing",
+            "invalid-http-header",
+            "invalid-http-line",
+        )
+        for shape, count, reverse in product(
+            ("double", "mixed", "many"), (3, 4, 5, 6, 12, 15, 16, 17, 21), (False, True)
+        ):
+            pending = count - int(shape == "double")
+            named_codes = ("deadline-exceeded",) if shape == "mixed" else codes[:2]
+            named = tuple(
+                _finding("authority", code, f"11.{i}.0.0/24", severity="incomplete")
+                for i in range(count)
+                for code in named_codes
+            )
+            opaque = (
+                ()
+                if shape == "double"
+                else tuple(
+                    _finding("authority", code, severity="incomplete") for code in codes[:count]
+                )
+            )
+            denial = _finding(
+                "authority", "lease-invalid", "12.0.0.0/24" if shape == "double" else None
+            )
+            rows = (*named, *opaque, denial)
+            states = (*((1,) * pending), 3, *((0,) * (count - pending)))
+            doc = _frame(
+                "publication", states, ((pending,),), (0,), rows[::-1] if reverse else rows
+            )
+            stages = object_fields(doc["stages"])
+            stages["authority"] = wire.execution(
+                "incomplete", "work-incomplete", len(states), pending + 1, 1
+            )
+            stages["publication"] = wire.execution("skipped", "authority-blocked", None, 0, 0)
+            with self.subTest(shape=shape, count=count, reverse=reverse):
+                self.assert_handoff("publication", doc, None, (denial,), invalid=True)
+                report = decode_report(wire.encode(doc), "publication", wire.REVISION)
+                self.assertEqual(
+                    terminal_finding_problem(report, None), "terminal-finding-contradiction"
+                )
+
+    def test_unbound_stop_pressure_respects_spare_slots_and_earlier_cell_sharing(self) -> None:
+        for kind, spare, reverse, forced in product(
+            ("named", "opaque", "lease"), (None, 2, 3), (False, True), (False, True)
+        ):
+            stop_a = _finding(
+                "authority",
+                "dns-timeout",
+                "8.8.8.0/24" if kind == "named" else None,
+                severity="incomplete",
+            )
+            stop_b = _finding(
+                "authority",
+                "lease-evidence-unavailable" if kind == "lease" else "network-io-unavailable",
+                "9.9.9.0/24" if kind == "named" else None,
+                severity="incomplete",
+            )
+            denial = _finding("authority", "lease-invalid")
+            rows = (stop_a, stop_b, denial)
+            states = (1,) if spare is None else (1, spare)
+            records = () if spare is None else ((1,),)
+            doc = _frame(
+                "publication",
+                states,
+                records,
+                (0,) if records else (),
+                rows[::-1] if reverse else rows,
+            )
+            if not records:
+                doc["discovery"] = None
+            stages = object_fields(doc["stages"])
+            stages["authority"] = wire.execution(
+                "incomplete", "work-incomplete", len(states), len(states), len(records)
+            )
+            stages["publication"] = wire.execution("skipped", "authority-blocked", None, 0, 0)
+            with (
+                self.subTest(kind=kind, spare=spare, reverse=reverse, forced=forced),
+                patch.object(operation_findings, "_REGISTRATION_SUBSETS", 0 if forced else 256),
+                patch.object(operation_findings, "_REGISTRATION_PROBES", 0 if forced else 4096),
+            ):
+                self.assert_handoff(
+                    "publication",
+                    doc,
+                    None,
+                    (denial,) if spare == 3 or kind == "opaque" else (),
+                    invalid=True,
+                )
+
+    def test_unbound_receipt_pools_do_not_charge_local_conflicts_to_other_queries(self) -> None:
+        for count, related, reverse in product((7, 8, 9, 24, 64, 98), (False, True), (False, True)):
+            labels = tuple(f"11.{i}.0.0/24" for i in range(count))
+            denials = tuple(_finding("authority", "lease-invalid", p) for p in labels)
+            conflict = _finding("authority", "lease-no-route", labels[0])
+            rows = (*denials, conflict) if related else denials
+            doc = _frame(
+                "publication",
+                (3,) * count,
+                (tuple(range(count)),),
+                (0,),
+                rows[::-1] if reverse else rows,
+            )
+            object_fields(doc["stages"])["publication"] = wire.execution(
+                "skipped", "authority-blocked", None, 0, 0
+            )
+            with self.subTest(count=count, related=related, reverse=reverse):
+                self.assert_handoff(
+                    "publication", doc, None, denials[1:] if related else denials, invalid=related
+                )
+                if count == 8 and related:
+                    for limit in ("_REGISTRATION_SUBSETS", "_REGISTRATION_PROBES"):
+                        with patch.object(operation_findings, limit, 0):
+                            self.assert_handoff("publication", doc, None, denials[1:], invalid=True)
+
+    def test_unbound_heterogeneous_receipt_pool_retains_its_independent_note(self) -> None:
+        count = 8
+        denials = tuple(
+            _finding("authority", "lease-invalid", f"11.{i}.0.0/24") for i in range(count)
+        )
+        conflict = _finding("authority", "lease-no-route", "11.0.0.0/24")
+        note = _finding("authority", "plaintext-whois-url-binding", "12.0.0.0/24", severity="info")
+        for deficit, reverse in product((0, 1), (False, True)):
+            states = (3,) * (count - deficit) + (2,) * (1 + deficit)
+            rows = (*denials, conflict, note)
+            doc = _frame(
+                "publication",
+                states,
+                (tuple(range(len(states))),),
+                (0,),
+                rows[::-1] if reverse else rows,
+            )
+            object_fields(doc["stages"])["publication"] = wire.execution(
+                "skipped", "authority-blocked", None, 0, 0
+            )
+            with self.subTest(deficit=deficit, reverse=reverse):
+                kept = (note,) if deficit else (*denials[1:], note)
+                self.assert_handoff("publication", doc, None, kept, invalid=True)
+
+    def test_unbound_selection_needs_one_slot_with_both_disposition_and_incidence(self) -> None:
+        denial = _finding("authority", "lease-invalid", "11.0.0.0/24")
+        for subject, code in product(
+            (None, "12.0.0.0/24"),
+            ("rdap-geofeed-media-type-missing", "plaintext-whois-url-binding"),
+        ):
+            note = _finding(
+                "authority",
+                code,
+                subject,
+                severity="warning" if code.startswith("rdap") else "info",
+            )
+            doc = _frame("publication", (3, 2), ((1,),), (0,), (denial, note))
+            object_fields(doc["receipts"])["absent_sha256"] = sha256(pack("!HH", 0, 0)).hexdigest()
+            object_fields(doc["stages"])["publication"] = wire.execution(
+                "skipped", "authority-blocked", None, 0, 0
+            )
+            invalid = note["severity"] == "warning"
+            with self.subTest(subject=subject, code=code):
+                self.assert_handoff(
+                    "publication",
+                    doc,
+                    None,
+                    (denial,) if invalid else (denial, note),
+                    invalid=invalid,
+                )
+
+    def test_named_pending_conflicts_leave_an_earlier_independent_denial(self) -> None:
+        labels = tuple(f"11.{i}.0.0/24" for i in range(5))
+        inputs = _inputs(labels)
+        first = _finding("authority", "lease-invalid", labels[1])
+        other = _finding("authority", "lease-no-route", labels[3])
+        stops = (
+            _finding("authority", "dns-timeout", labels[0], severity="incomplete"),
+            _finding("authority", "network-io-unavailable", labels[2], severity="incomplete"),
+        )
+        loss = _finding("authority", "receipt-evidence-unavailable", severity="incomplete")
+        for extra, reverse in product((False, True), repeat=2):
+            rows = (first, *stops, *((other,) if extra else ()))
+            doc = _lookup_frame("publication", "authority", rows[::-1] if reverse else rows)
+            object_fields(doc["stages"])["authority"] = wire.execution(
+                "incomplete", "work-incomplete", 5, 2, 1
+            )
+            doc = object_fields(load_json(wire.unprojectable(doc)))
+            with self.subTest(extra=extra, reverse=reverse):
+                self.assert_handoff(
+                    "publication", doc, inputs, (loss,) if extra else (first, loss), invalid=True
+                )
+
+    def test_registration_budget_exhaustion_qualifies_only_the_binding_dimension(self) -> None:
+        a, b = "8.8.8.0/24", "9.9.9.0/24"
+        scope = _inputs((a, b, "10.0.0.0/24", "10.0.1.0/24"))
+        early = (
+            _finding("authority", "lease-invalid", a),
+            _finding("authority", "lease-no-route", b),
+        )
+        stops = (
+            _finding("authority", "deadline-exceeded", b, severity="incomplete"),
+            _finding("authority", "dns-timeout", severity="incomplete"),
+            _finding("authority", "network-io-unavailable", severity="incomplete"),
+        )
+        missing = _finding("authority", "receipt-evidence-unavailable", severity="incomplete")
+        doc = _lookup_frame("publication", "authority", (*early, *stops))
+        object_fields(doc["stages"])["authority"] = wire.execution(
+            "incomplete", "work-incomplete", 4, 4, 2
+        )
+        doc = object_fields(load_json(wire.unprojectable(doc)))
+        for exhausted in (False, True):
+            with (
+                self.subTest(exhausted=exhausted),
+                patch.object(operation_findings, "_REGISTRATION_SUBSETS", 1 if exhausted else 256),
+            ):
+                report = decode_report(wire.encode(doc), "publication", wire.REVISION)
+                self.assertEqual(
+                    terminal_finding_problem(report, scope),
+                    "terminal-finding-unverified"
+                    if exhausted
+                    else "terminal-finding-contradiction",
+                )
+                self.assert_handoff("publication", doc, scope, (*early, missing), invalid=True)
+
+    def test_missing_authority_scope_does_not_remove_demonstrable_work_bounds(self) -> None:
+        note = _finding("authority", "plaintext-whois-url-binding", severity="info")
+        for attempted in (0, 1):
+            doc = _lookup_frame("publication", "authority", (note,))
+            object_fields(doc["stages"])["authority"] = wire.execution(
+                "incomplete", "work-incomplete", 1, attempted, 0
+            )
+            report = decode_report(wire.unprojectable(doc), "publication", wire.REVISION)
+            with self.subTest(attempted=attempted):
+                self.assertEqual(terminal_finding_problem(report, None) is not None, attempted == 0)
+                self.assertEqual(
+                    any(f.code == note["code"] for f in verified_findings(report, None)),
+                    bool(attempted),
+                )
+        rows = (
+            _finding("authority", "delegated-reference-missing", "8.8.8.0/24"),
+            _finding("authority", "plaintext-whois-url-binding", "9.9.9.0/24", severity="info"),
+        )
+        for attempted in (1, 2):
+            doc = _lookup_frame("publication", "authority", rows)
+            object_fields(doc["stages"])["authority"] = wire.execution(
+                "incomplete", "work-incomplete", 2, attempted, 0
+            )
+            report = decode_report(wire.unprojectable(doc), "publication", wire.REVISION)
+            with self.subTest(attempted=attempted):
+                self.assertEqual(terminal_finding_problem(report, None) is not None, attempted == 1)
+
+    def test_opaque_covering_lease_claims_need_distinct_eligible_queries(self) -> None:
+        labels = ("8.8.8.0/24", "10.0.0.0/24", "10.0.1.0/24")
+        sibling = _finding("authority", "lease-does-not-cover-row", labels[0])
+        # The exhaustive small-fixture matcher shares only the two support roles.
+        claims: tuple[tuple[Role, str, str, frozenset[int]], ...] = (
+            ("exclusive", "lease-invalid", "failure", frozenset({1, 3})),
+            ("exclusive", "lease-no-route", "failure", frozenset({1, 3})),
+            ("exclusive", "lease-evidence-unavailable", "incomplete", frozenset({1})),
+            ("mismatch", "leased-reference-missing", "failure", frozenset({1, 3})),
+            ("warning", "lease-supported-by-apnic-irr", "info", frozenset({1, 2, 3, 4})),
+        )
+        inputs = _inputs(labels)
+        for states in combinations_with_replacement(range(5), 2):
+            evaluated = tuple(i for i, state in enumerate((3, *states)) if state in {2, 3, 4})
+            warning = (
+                (_finding("authority", "owned-reference-undiscoverable", severity="warning"),)
+                if 4 in states
+                else ()
+            )
+            for cohort in (
+                c for size in range(1, len(claims) + 1) for c in combinations(claims, size)
+            ):
+                rows = tuple(
+                    _finding("authority", code, severity=severity)
+                    for _, code, severity, _ in cohort
+                )
+                if len(evaluated) == 3 and any(row["severity"] == "incomplete" for row in rows):
+                    continue  # The wire decoder already disallows this on a complete stage.
+                positions = tuple(
+                    (role, frozenset(i for i, state in enumerate(states) if state in eligible))
+                    for role, _, _, eligible in cohort
+                )
+                disputed_indices = joint_disputed(positions)
+                kept = tuple(row for i, row in enumerate(rows) if i not in disputed_indices)
+                doc = _frame(
+                    "publication", (3, *states), (evaluated,), (0,), (sibling, *warning, *rows)
+                )
+                stages = object_fields(doc["stages"])
+                stages["publication"] = wire.execution("skipped", "authority-blocked", None, 0, 0)
+                if 0 in states or 1 in states:
+                    stages["authority"] = wire.execution(
+                        "incomplete", "work-incomplete", 3, 3 - states.count(0), len(evaluated)
+                    )
+                    doc["outcome"] = "incomplete"
+                with self.subTest(states=states, codes=tuple(row["code"] for row in rows)):
+                    report = decode_report(wire.encode(doc), "publication", wire.REVISION)
+                    codes = {row["code"] for row in rows}
+                    self.assertCountEqual(
+                        [
+                            f.document()
+                            for f in verified_findings(report, inputs)
+                            if f.code in codes
+                        ],
+                        kept,
+                    )
+                    if (
+                        states in {(2, 3), (3, 3)}
+                        and len(rows) == 2
+                        and all(row["code"] in {"lease-invalid", "lease-no-route"} for row in rows)
+                    ):
+                        self.assert_handoff(
+                            "publication",
+                            doc,
+                            inputs,
+                            (sibling, *kept),
+                            invalid=bool(disputed_indices),
+                        )
+
+    def test_opaque_no_irr_cannot_use_an_all_invalid_observation_set(self) -> None:
+        inputs = _inputs(("100.64.0.0/24",))
+        observed = "100.0.0.0/8"
+        denial = _finding("authority", "lease-no-irr")
+        lost = _finding("rpki", "finding-limit", severity="incomplete")
+        missing = _finding("authority", "receipt-evidence-unavailable", severity="incomplete")
+        for code, projected in product(("rpki-not-found", "rpki-invalid-length"), (False, True)):
+            route = _finding("rpki", code, observed)
+            doc = _frame("audit", (3,), ((0,),), (2,), (denial, route, lost))
+            digest = sha256(f"{observed}\n".encode("ascii")).hexdigest()
+            object_fields(doc["receipts"]).update(observed_sha256=digest, rpki_sha256=digest)
+            invalid = projected and code != "rpki-not-found"
+            kept: tuple[dict[str, str], ...] = (route, lost) if invalid else (denial, route, lost)
+            if not projected:
+                doc = object_fields(load_json(wire.unprojectable(doc)))
+                kept += (missing,)
+            with self.subTest(code=code, projected=projected):
+                self.assert_handoff("audit", doc, inputs, kept, invalid=invalid)
+
+    def test_named_registration_diagnoses_cannot_borrow_attempts_without_receipts(self) -> None:
+        a, b = "8.8.8.0/24", "9.9.9.0/24"
+        inputs = _inputs((a, b))
+        missing = _finding("authority", "receipt-evidence-unavailable", severity="incomplete")
+        extension = _finding("authority", "future-registration-advisory", b, severity="warning")
+        first = _finding("authority", "lease-invalid", a)
+        second = _finding("authority", "lease-no-route", b)
+        for attempted, reverse in product((1, 2), (False, True)):
+            rows = (first, second, extension)
+            doc = _frame("publication", (1, 1), (), (), rows[::-1] if reverse else rows)
+            doc["discovery"] = None
+            stages = object_fields(doc["stages"])
+            stages["authority"] = wire.execution("incomplete", "work-incomplete", 2, attempted, 0)
+            stages["publication"] = wire.execution("skipped", "authority-blocked", None, 0, 0)
+            doc = object_fields(load_json(wire.unprojectable(doc)))
+            with self.subTest(attempted=attempted, reverse=reverse):
+                kept = (missing, extension) if attempted == 1 else (*rows, missing)
+                self.assert_handoff("publication", doc, inputs, kept, invalid=attempted == 1)
+
+    def test_opaque_no_irr_requires_a_covering_route_on_an_eligible_hidden_query(self) -> None:
+        inputs = _inputs(("100.64.0.0/24", "198.18.0.0/24", "210.0.0.0/24"))
+        denial = _finding("authority", "lease-no-irr")
+        loss = _finding("rpki", "report-size-limit", severity="incomplete")
+        deadline = _finding("authority", "deadline-exceeded", severity="incomplete")
+        routes = ("100.0.0.0/8", "198.16.0.0/12", "11.0.0.0/24", "2001:4860::/32")
+        for states, route, lost, reverse in product(
+            ((2, 3), (3, 2), (3, 3), (1, 3), (3, 1), (1, 1)), routes, (False, True), (False, True)
+        ):
+            rpki = _finding("rpki", "rpki-not-found", route)
+            sibling = (rpki, *((loss,) if lost else ()), *((deadline,) if 1 in states else ()))
+            rows = (denial, *sibling)
+            selected = tuple(i for i, state in enumerate((*states, 2)) if state in {2, 3})
+            doc = _frame("audit", (*states, 2), (selected,), (2,), rows[::-1] if reverse else rows)
+            if 1 in states:
+                object_fields(doc["stages"])["authority"] = wire.execution(
+                    "incomplete", "work-incomplete", 3, 3, 3 - states.count(1)
+                )
+            digest = sha256(f"{route}\n".encode("ascii")).hexdigest()
+            object_fields(doc["receipts"]).update(observed_sha256=digest, rpki_sha256=digest)
+            expected = any(
+                route == covering and state in {1, 3}
+                for covering, state in zip(routes[:2], states, strict=True)
+            )
+            with self.subTest(states=states, route=route, lost=lost, reverse=reverse):
+                self.assert_handoff(
+                    "audit", doc, inputs, rows if expected else sibling, invalid=not expected
+                )
+                if states == (3, 3) and route == "11.0.0.0/24" and lost and not reverse:
+                    missing = _finding(
+                        "authority", "receipt-evidence-unavailable", severity="incomplete"
+                    )
+                    unprojected = object_fields(load_json(wire.unprojectable(doc)))
+                    self.assert_handoff(
+                        "audit", unprojected, inputs, (*rows, missing), invalid=False
+                    )
+
+    def test_registration_roles_share_only_compatible_query_attempts(self) -> None:
+        a, b, hidden = "8.8.8.0/24", "9.9.9.0/24", "100.64.0.0/24"
+        inputs = InputObligations.derive(
+            frozenset(map(network, (a, hidden))),
+            frozenset({network(b)}),
+            f"{a},,,,\r\n{hidden},,,,\r\n".encode("ascii"),
+            b'{"version":1,"delegations":["9.9.9.0/24"],"https_ports":[]}',
+        )
+        missing = _finding("authority", "receipt-evidence-unavailable", severity="incomplete")
+        roles: tuple[tuple[dict[str, str], tuple[frozenset[int], str | None, bool]], ...] = (
+            (
+                _finding("authority", "owned-reference-undiscoverable", a, severity="warning"),
+                (frozenset({0}), None, False),
+            ),
+            (
+                _finding("authority", "deadline-exceeded", a, severity="incomplete"),
+                (frozenset({0}), None, True),
+            ),
+            (
+                _finding("authority", "plaintext-whois-url-binding", b, severity="info"),
+                (frozenset({1}), None, False),
+            ),
+            (_finding("authority", "lease-invalid"), (frozenset({2}), "invalid", False)),
+            (
+                _finding("authority", "lease-supported-by-apnic-irr", severity="info"),
+                (frozenset({2}), "irr", False),
+            ),
+            (
+                _finding("authority", "dns-timeout", severity="incomplete"),
+                (frozenset({2}), None, True),
+            ),
+            (
+                _finding("authority", "delegated-reference-missing", b),
+                (frozenset({1}), None, False),
+            ),
+        )
+        modes: tuple[wire.Mode, ...] = ("audit", "publication")
+        samples = (
+            *(c for size in (2, 3, 4) for c in combinations(roles[:-1], size)),
+            (*roles[:3], roles[-1]),
+        )
+        for mode, attempted, pending, reverse, cohort in product(
+            modes, (1, 2, 3), (1, 2), (False, True), samples
+        ):
+            if pending > attempted:
+                continue
+            rows = tuple(row for row, _ in cohort)
+            # If the only pending slot is already attributable to a compatible
+            # named cohort, no opaque interruption can use it.
+            named = {row["prefix"] for row in rows if "prefix" in row}
+            eligible = tuple(
+                (frozenset(), lease, stop)
+                if row["code"] == "dns-timeout"
+                and pending == 1
+                and roles[1][0] in rows
+                and len(named) <= attempted
+                else (choices, lease, stop)
+                for row, (choices, lease, stop) in cohort
+            )
+            expected = registration_disputed(eligible, attempted, pending)
+            kept = tuple(row for i, row in enumerate(rows) if i not in expected)
+            doc = _frame(mode, (1, 1, 1), (), (), rows[::-1] if reverse else rows)
+            doc["discovery"] = None
+            stages = object_fields(doc["stages"])
+            stages["authority"] = wire.execution(
+                "incomplete", "work-incomplete", 3, attempted, attempted - pending
+            )
+            stages["feeds" if mode == "audit" else "publication"] = wire.execution(
+                "skipped", "authority-blocked", None, 0, 0
+            )
+            raw = wire.unprojectable(doc)
+            with self.subTest(
+                mode=mode,
+                attempted=attempted,
+                pending=pending,
+                reverse=reverse,
+                codes=tuple(row["code"] for row in rows),
+            ):
+                report = decode_report(raw, mode, wire.REVISION)
+                self.assertCountEqual(
+                    [f.document() for f in verified_findings(report, inputs)], (*kept, missing)
+                )
+                if cohort == roles[:3]:
+                    other: wire.Mode = "audit" if mode == "publication" else "publication"
+                    sibling = _parser_class_frame(
+                        other, ((0, 2), (1,)), (2, 2 if other == "audit" else 5)
+                    )
+                    self.assert_handoff(
+                        mode,
+                        object_fields(load_json(raw)),
+                        inputs,
+                        (*kept, missing),
+                        invalid=bool(expected),
+                        sibling=sibling,
+                    )
+
+    def test_opaque_covering_route_restriction_applies_during_joint_assignment(self) -> None:
+        inputs = _inputs(("100.64.0.0/24", "198.18.0.0/24"))
+        support = _finding("authority", "plaintext-whois-url-binding", severity="info")
+        no_irr = _finding("authority", "lease-no-irr")
+        unavailable = _finding("authority", "lease-evidence-unavailable", severity="incomplete")
+        for route, reverse in product(("100.0.0.0/8", "198.16.0.0/12"), (False, True)):
+            route_row = _finding("rpki", "rpki-not-found", route)
+            rows = (no_irr, unavailable, support, route_row)
+            doc = _frame("audit", (1, 3), ((1,),), (2,), rows[::-1] if reverse else rows)
+            object_fields(doc["stages"])["authority"] = wire.execution(
+                "incomplete", "work-incomplete", 2, 2, 1
+            )
+            digest = sha256(f"{route}\n".encode("ascii")).hexdigest()
+            object_fields(doc["receipts"]).update(observed_sha256=digest, rpki_sha256=digest)
+            invalid = route == "100.0.0.0/8"
+            with self.subTest(route=route, reverse=reverse):
+                self.assert_handoff(
+                    "audit", doc, inputs, (support, route_row) if invalid else rows, invalid=invalid
+                )
+
+    def test_opaque_lease_uses_pending_queries_without_borrowing_named_work(self) -> None:
+        missing = _finding("authority", "receipt-evidence-unavailable", severity="incomplete")
+        unavailable = _finding("authority", "lease-evidence-unavailable", severity="incomplete")
+        irr = _finding("authority", "lease-supported-by-apnic-irr", severity="info")
+        for projected, occupied in product((False, True), (False, True)):
+            label = "8.8.8.0/24" if occupied else "10.0.0.0/24"
+            inputs = _inputs((label, "10.0.1.0/24"))
+            deadline = _finding("authority", "deadline-exceeded", label, severity="incomplete")
+            rows = (deadline, unavailable, irr) if occupied else (unavailable, irr)
+            doc = _frame("publication", (1, 2), ((1,),), (0,), rows)
+            stages = object_fields(doc["stages"])
+            stages["authority"] = wire.execution("incomplete", "work-incomplete", 2, 2, 1)
+            stages["publication"] = wire.execution("skipped", "authority-blocked", None, 0, 0)
+            kept: tuple[dict[str, str], ...] = (deadline, irr) if occupied else rows
+            if not projected:
+                doc = object_fields(load_json(wire.unprojectable(doc)))
+                kept += (missing,)
+            with self.subTest(projected=projected, occupied=occupied):
+                self.assert_handoff("publication", doc, inputs, kept, invalid=occupied)
+
+    def test_opaque_lease_denial_can_precede_an_interruption_of_the_same_query(self) -> None:
+        label = "10.0.0.0/24"
+        denial = _finding("authority", "lease-invalid")
+        timeout = _finding("authority", "dns-timeout", severity="incomplete")
+        missing = _finding("authority", "receipt-evidence-unavailable", severity="incomplete")
+        for projected in (False, True):
+            doc = _lookup_frame("publication", "authority", (denial, timeout))
+            object_fields(doc["stages"])["authority"] = wire.execution(
+                "incomplete", "work-incomplete", 1, 1, 0
+            )
+            object_fields(doc["receipts"])["authority"] = _b64(b"\x01")
+            kept: tuple[dict[str, str], ...] = (
+                (denial, timeout) if projected else (denial, timeout, missing)
+            )
+            if not projected:
+                doc = object_fields(load_json(wire.unprojectable(doc)))
+            with self.subTest(projected=projected):
+                self.assert_handoff("publication", doc, _inputs((label,)), kept, invalid=False)
+
+    def test_one_covering_lease_cannot_report_competing_denials(self) -> None:
+        causes = (
+            "lease-invalid",
+            "lease-no-route",
+            "lease-no-irr",
+            "lease-evidence-unavailable",
+            "leased-reference-missing",
+            "lease-supported-by-apnic-irr",
+        )
+        modes: tuple[wire.Mode, ...] = ("audit", "publication")
+        for mode, prefix, projected, first, second in product(
+            modes,
+            ("8.8.8.0/24", "2400:7060:101::/48"),
+            (False, True),
+            (0, 1, 2, 3),
+            (0, 1, 2, 3, 4, 5),
+        ):
+            # A separate narrower foreign registration can fail coverage even
+            # when the one covering lease has a different result.
+            narrow = _finding("authority", "lease-does-not-cover-row", prefix)
+            covering = "8.8.8.0/23" if ":" not in prefix else "2400:7060:100::/47"
+            rpki = (_finding("rpki", "rpki-not-found", covering),) if mode == "audit" else ()
+            kinds = ("failure", "failure", "failure", "incomplete", "failure", "info")
+            left = _finding("authority", causes[first], prefix, severity=kinds[first])
+            right = _finding("authority", causes[second], prefix, severity=kinds[second])
+            interrupted = 3 in {first, second}
+            rows = (*rpki, narrow, left, right)
+            doc = _frame(
+                mode,
+                (1 if interrupted else 3,),
+                () if interrupted else ((0,),),
+                () if interrupted else (2 if mode == "audit" else 0,),
+                rows,
+            )
+            stages = object_fields(doc["stages"])
+            if mode == "audit":
+                digest = sha256(f"{covering}\n".encode("ascii")).hexdigest()
+                object_fields(doc["receipts"]).update(observed_sha256=digest, rpki_sha256=digest)
+            if interrupted:
+                doc["discovery"] = None
+                stages["authority"] = wire.execution("incomplete", "work-incomplete", 1, 1, 0)
+            if mode == "publication" or interrupted:
+                stages["feeds" if mode == "audit" else "publication"] = wire.execution(
+                    "skipped", "authority-blocked", None, 0, 0
+                )
+            if not projected:
+                doc = object_fields(load_json(wire.unprojectable(doc)))
+            conflict = first != second
+            kept = (*rpki, narrow, *((left,) if not conflict else ()))
+            if not projected:
+                kept += (
+                    _finding("authority", "receipt-evidence-unavailable", severity="incomplete"),
+                )
+            # Only the direct receipt assertion is repeated for all combinations;
+            # issue writes are sampled in each mode/family below.
+            inputs = _inputs((prefix,))
+            with self.subTest(
+                mode=mode, prefix=prefix, projected=projected, first=first, second=second
+            ):
+                decoded = decode_report(wire.encode(doc), mode, wire.REVISION)
+                self.assertCountEqual(
+                    [f.document() for f in verified_findings(decoded, inputs)], kept
+                )
+                if first == 0 and second in (0, 1):
+                    self.assert_handoff(mode, doc, inputs, kept, invalid=conflict)
+
+    def test_no_irr_requires_not_found_only_after_a_complete_bound_route_audit(self) -> None:
+        prefix = "8.8.8.0/24"
+        denial = _finding("authority", "lease-no-irr", prefix)
+        other_route = _finding("rpki", "rpki-invalid-length", "12.0.0.0/24")
+        for context in (
+            "not-found",
+            "interrupted",
+            "stripped",
+            "route-loss",
+            "unrelated-loss",
+            "no-receipts",
+            "disjoint",
+            "disjoint-interrupted",
+            "disjoint-route-loss",
+            "invalid-cover-route-loss",
+            "not-found-cover-route-loss",
+        ):
+            with self.subTest(context=context):
+                first_route = "11.0.0.0/24" if context.startswith("disjoint") else "8.8.8.0/23"
+                contexts: dict[str, tuple[dict[str, str], ...]] = {
+                    "not-found": (_finding("rpki", "rpki-not-found", first_route),),
+                    "disjoint": (_finding("rpki", "rpki-not-found", first_route),),
+                    "interrupted": (
+                        _finding("rpki", "dns-timeout", first_route, severity="incomplete"),
+                    ),
+                    "disjoint-interrupted": (
+                        _finding("rpki", "dns-timeout", first_route, severity="incomplete"),
+                    ),
+                    "route-loss": (_finding("rpki", "finding-limit", severity="incomplete"),),
+                    "disjoint-route-loss": (
+                        _finding("rpki", "rpki-invalid-asn", first_route),
+                        _finding("rpki", "finding-limit", severity="incomplete"),
+                    ),
+                    "invalid-cover-route-loss": (
+                        _finding("rpki", "rpki-invalid-asn", first_route),
+                        _finding("rpki", "report-size-limit", severity="incomplete"),
+                    ),
+                    "not-found-cover-route-loss": (
+                        _finding("rpki", "rpki-not-found", first_route),
+                        _finding("rpki", "report-size-limit", severity="incomplete"),
+                    ),
+                    "unrelated-loss": (
+                        _finding("authority", "report-size-limit", severity="incomplete"),
+                    ),
+                }
+                extra = contexts.get(context, ())
+                doc = _frame("audit", (3,), ((0,),), (2,), (denial, other_route, *extra))
+                object_fields(doc["observations"])["prefixes"] = 2
+                receipts = object_fields(doc["receipts"])
+                receipts["observed_sha256"] = sha256(
+                    f"{first_route}\n12.0.0.0/24\n".encode("ascii")
+                ).hexdigest()
+                if context.endswith("interrupted"):
+                    object_fields(doc["stages"])["rpki"] = wire.execution(
+                        "incomplete", "work-incomplete", 2, 2, 1
+                    )
+                    receipts["rpki_sha256"] = sha256(b"12.0.0.0/24\n").hexdigest()
+                else:
+                    object_fields(doc["stages"])["rpki"] = wire.complete(2)
+                    receipts["rpki_sha256"] = receipts["observed_sha256"]
+                if context == "no-receipts":
+                    doc = object_fields(load_json(wire.unprojectable(doc)))
+                    extra += (
+                        _finding(
+                            "authority", "receipt-evidence-unavailable", severity="incomplete"
+                        ),
+                    )
+                contradiction = context in {
+                    "stripped",
+                    "unrelated-loss",
+                    "invalid-cover-route-loss",
+                } or context.startswith("disjoint")
+                kept = (other_route, *extra, *((denial,) if not contradiction else ()))
+                self.assert_handoff(
+                    "audit", doc, wire.MANAGED_OBLIGATIONS, kept, invalid=contradiction
+                )
+
+    def test_cached_exact_route_diagnoses_qualify_indirect_lease_claims(self) -> None:
+        prefix = "8.8.8.0/24"
+        covering = _finding("rpki", "rpki-not-found", "8.8.8.0/23")
+        narrow = _finding("authority", "lease-does-not-cover-row", prefix)
+        for exact, keep_case, projected in product(
+            ("rpki-not-found", "rpki-invalid-asn"),
+            ("lease-no-route", "lease-no-irr", "lease-invalid", "lease-supported-by-apnic-irr"),
+            (False, True),
+        ):
+            cause = _finding("rpki", exact, prefix)
+            lease = _finding(
+                "authority",
+                keep_case,
+                prefix,
+                severity="info" if keep_case == "lease-supported-by-apnic-irr" else "failure",
+            )
+            doc = _frame("audit", (3,), ((0,),), (2,), (cause, covering, narrow, lease))
+            object_fields(doc["observations"])["prefixes"] = 2
+            object_fields(doc["stages"])["rpki"] = wire.complete(2)
+            digest = sha256(b"8.8.8.0/23\n8.8.8.0/24\n").hexdigest()
+            object_fields(doc["receipts"]).update(observed_sha256=digest, rpki_sha256=digest)
+            contradiction = projected and (
+                keep_case == "lease-no-route"
+                or (
+                    exact == "rpki-invalid-asn"
+                    and keep_case in {"lease-no-irr", "lease-supported-by-apnic-irr"}
+                )
+            )
+            kept = (cause, covering, narrow, *((lease,) if not contradiction else ()))
+            if not projected:
+                doc = object_fields(load_json(wire.unprojectable(doc)))
+                kept += (
+                    _finding("authority", "receipt-evidence-unavailable", severity="incomplete"),
+                )
+            with self.subTest(exact=exact, keep_case=keep_case, projected=projected):
+                self.assert_handoff(
+                    "audit", doc, wire.MANAGED_OBLIGATIONS, kept, invalid=contradiction
+                )
+
+    def test_observed_exact_route_excludes_no_route_even_after_rpki_timeout(self) -> None:
+        for (prefix, covering), projected, exact in product(
+            (("8.8.8.0/24", "8.8.8.0/23"), ("2400:7060:101::/48", "2400:7060:100::/47")),
+            (False, True),
+            (False, True),
+        ):
+            origin = prefix if exact else covering
+            timeout = _finding("rpki", "dns-timeout", origin, severity="incomplete")
+            denial = _finding("authority", "lease-no-route", prefix)
+            sibling = _finding("authority", "lease-does-not-cover-row", prefix)
+            for order in ((timeout, denial, sibling), (sibling, denial, timeout)):
+                doc = _frame("audit", (3,), ((0,),), (2,), order)
+                object_fields(doc["stages"])["rpki"] = wire.execution(
+                    "incomplete", "work-incomplete", 1, 1, 0
+                )
+                object_fields(doc["receipts"]).update(
+                    observed_sha256=sha256(f"{origin}\n".encode("ascii")).hexdigest(),
+                    rpki_sha256=sha256(b"").hexdigest(),
+                )
+                contradiction = exact and projected
+                kept = (timeout, sibling, *((denial,) if not contradiction else ()))
+                if not projected:
+                    doc = object_fields(load_json(wire.unprojectable(doc)))
+                    kept += (
+                        _finding(
+                            "authority", "receipt-evidence-unavailable", severity="incomplete"
+                        ),
+                    )
+                with self.subTest(origin=origin, exact=exact, projected=projected):
+                    self.assert_handoff(
+                        "audit", doc, _inputs((prefix,)), kept, invalid=contradiction
+                    )
+
+    def test_line_endings_use_url_class_and_keep_unrelated_diagnostics(self) -> None:
+        a, b, c = "8.8.8.0/24", "9.9.9.0/24", "11.0.0.0/24"
+        inputs = InputObligations.derive(
+            frozenset(map(network, (a, c))),
+            frozenset({network(b)}),
+            f"{a},,,,\r\n{c},,,,\r\n".encode("ascii"),
+            b'{"version":1,"delegations":["9.9.9.0/24"],"https_ports":[]}',
+        )
+        separate = ((0,), (1,), (2,))
+        sibling = _parser_class_frame("publication", separate, (2, 5, 2))
+        status = _finding("feeds", "feed-http-status", c)
+        collision = _finding("authority", "managed-and-delegated-reference-collision")
+        absent = _finding("authority", "receipt-evidence-unavailable", severity="incomplete")
+        for collides, receipt, label, severity in product(
+            (False, True), (False, True), (a, b), ("warning", "failure")
+        ):
+            rows: tuple[dict[str, str], ...] = (
+                status,
+                _finding(
+                    "feeds",
+                    "lf-line-ending"
+                    if severity == "warning"
+                    else "fetched-publication-requires-crlf",
+                    label,
+                    severity=severity,
+                ),
+            )
+            state = 4 if severity == "warning" else 3
+            if collides:
+                rows = (*rows, collision)
+            links = ((0, 1), (2,)) if collides else separate
+            states = (state, 3) if collides else (state, state, 3)
+            document = _parser_class_frame("audit", links, states, rows)
+            if not receipt:
+                document = object_fields(load_json(wire.unprojectable(document)))
+            unsupported = (severity == "warning" and (collides or (receipt and label == a))) or (
+                severity == "failure" and receipt and not collides and label == b
+            )
+            kept = (rows[0], *rows[2:]) if unsupported else rows
+            if not receipt:
+                kept = (*kept, absent)
+            with self.subTest(collides=collides, receipt=receipt, label=label, severity=severity):
+                self.assert_handoff(
+                    "audit", document, inputs, kept, invalid=unsupported, sibling=sibling
+                )
+
+    def test_line_ending_warning_and_deadline_need_a_compatible_parser_owner(self) -> None:
+        a, b = "8.8.8.0/24", "9.9.9.0/24"
+        lf = Finding("feeds", "warning", "lf-line-ending", a)
+        for other, states, eligible in product(
+            (a, b), ((1,), (1, 1), (1, 4), (4, 1)), (False, True)
+        ):
+            deadline = Finding("feeds", "incomplete", "deadline-exceeded", other)
+            # Group 0 is exclusively delegated, group 1 (when present) managed.
+            links: tuple[GroupSelection, ...] = (
+                GroupSelection(0, 0, 0, True),
+                GroupSelection(1, 0, 0, True),
+            )
+            if len(states) > 1:
+                links += (
+                    GroupSelection(int(other == b) if eligible else int(other == a), 0, 1, False),
+                )
+            receipts = Receipts(
+                1, (Disposition.COMPLETE,) * 2, links, tuple(map(Disposition, states)), "0" * 64
+            )
+            roles: tuple[tuple[FeedRole, str | None, frozenset[int]], ...] = (
+                ("ordinary", a, frozenset({0})),
+                (
+                    "deadline",
+                    other,
+                    frozenset(
+                        i for i, state in enumerate(states) if state == 1 and (i == 0 or eligible)
+                    ),
+                ),
+            )
+            expected = frozenset((lf, deadline)[i] for i in feed_disputed(roles))
+            for order in ((lf, deadline), (deadline, lf)):
+                with self.subTest(other=other, states=states, eligible=eligible, order=order):
+                    result = disputed_group_findings(
+                        order,
+                        Work(len(states), len(states), states.count(4)),
+                        receipts,
+                        {a: 0, b: 1},
+                        feeds=True,
+                    )
+                    self.assertEqual(result.incompatible, expected)
+                    self.assertFalse(result.unverified)
+
     def assert_handoff(
         self,
         mode: wire.Mode,
         document: wire.Object,
-        inputs: InputObligations,
+        inputs: InputObligations | None,
         kept: tuple[dict[str, str], ...],
         *,
         invalid: bool,
@@ -152,7 +2439,14 @@ class TerminalFindingsTests(unittest.TestCase):
             [finding.document() for finding in verified_findings(received, inputs)], kept
         )
         other_mode: wire.Mode = "publication" if mode == "audit" else "audit"
-        count = len(inputs.required_prefixes)
+        count = len(inputs.required_prefixes) if inputs is not None else 1
+        if sibling is None and inputs is None:
+            stage, code = (
+                ("feeds", "feed-http-status")
+                if other_mode == "audit"
+                else ("publication", "publication-http-status")
+            )
+            sibling = _frame(other_mode, (2,), ((0,),), (3,), (_finding(stage, code),))
         other_doc = (
             sibling
             if sibling is not None
@@ -177,6 +2471,7 @@ class TerminalFindingsTests(unittest.TestCase):
             + (f" (`{row['prefix']}`)" if "prefix" in row else "")
             + f" ({row['severity']})"
             for row in kept
+            if row["severity"] != "info"  # Informational evidence is not rendered in issues.
         }
         payload = client.write.call_args.args[1]
         self.assertEqual(payload["state"], "open")
@@ -289,7 +2584,7 @@ class TerminalFindingsTests(unittest.TestCase):
                 ("authority-selection-mismatch", None, 0, False),
                 *(
                     (
-                        ("main-reference-ipc-timeout", None, 0, True),
+                        ("main-reference-ipc-timeout", None, 0, False),
                         ("publication-final-check-unavailable", None, 0, True),
                     )
                     if mode == "publication"
