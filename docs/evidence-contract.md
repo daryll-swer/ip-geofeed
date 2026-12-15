@@ -257,6 +257,92 @@ failures account for every evaluated route, recompute their commitment
 and require an exact match. A digest alone cannot prove individual
 membership when the names describe only part of the evaluated set.
 
+### Route diagnostic consistency
+
+The identity is a distinct observed origin prefix in one audit of one
+origin, not an address, path, candidate row, adjacent range or earlier
+observation. An attempt starts a lookup. Only a conclusive, corroborated
+result counts towards evaluated work. Unavailability is not NotFound.
+The [routing table](adr/0002-independent-validation-and-publication.md#clarification-corroborating-route-evidence)
+explains the underlying payload checks.
+
+| Evidence for one route | Treatment |
+| --- | --- |
+| NotFound alone | One negative evaluation: no covering payload |
+| Invalid ASN, invalid length, or both | One negative evaluation: covering payloads, no match. Keep each supported reason once. |
+| NotFound plus either invalidity | Contradiction. Do not select a winner, assert both or permit recovery. |
+| Repeated identical reason | No additional evidence, work or public detail |
+| Different routes | Assess separately. Do not discard a supported sibling because another route is disputed. |
+| Missing public label | Apply only provable bounds. Absence of a label is not a common identity. |
+
+**What can be corroborated.** A finding never advances work.
+When named failures and distinct named interruptions together account
+for the whole observed set, check the observation commitment too. For
+example, failing A and timing out on C cannot describe a complete
+two-route observation committed to A and B. A conclusive commitment
+to A can still support that sibling. Conversely, if the named set
+matches the **entire evaluated set** in both size and digest, none
+of those routes can also be interrupted. A partial set does not
+establish membership. Do not search for unreported identities.
+
+Assess the original claims, not a list edited as conflicts are found.
+For each commitment check complete cohorts of names, singletons and
+a cohort one name short completed by one other reported name. Include
+the confirmed evaluated set plus one candidate for the observation.
+A match establishes that set. A mismatch disproves an individual only
+if every other required member is established. Observed does not mean
+attempted. Use a linear number of probes in the bounded list of names;
+do not enumerate arbitrary subsets. Larger partial sets can hide
+substitutions.
+
+Disputing an evaluated route does not free its slot for another
+diagnosis. A hidden failure may share a compatible, undisputed result
+or use remaining capacity. Charge pending work separately, after
+excluding disproved interruptions. If A and B are proven evaluated
+and one other lookup was interrupted, timeouts naming A and B are
+disputed. An unlabelled timeout can still be supported.
+If every named evaluation reports NotFound and an unlabelled
+invalidity fits nowhere, every named result is a possible party to
+the conflict. Qualify the competing claims together. Do not simply
+prefer named claims. Conversely, when A alone is disputed, exclude
+its capacity and retain a compatible diagnosis independently
+supported by B.
+
+**Producer.** Check compatibility before retention. An incompatible
+initial diagnosis leaves only an attempt. Replaying an unchanged
+disposition with no new reasons must not change output. This includes
+either original batch after two compatible batches were combined.
+The live loop records one interruption code per lookup. If several
+distinct interruption codes are supplied for one route, the producer
+cannot retain exact replay membership in that one-code budget. Mark
+receipts unavailable at that point, not on a subsequent replay.
+After finalisation a new diagnosis cannot augment or rewrite
+execution. Preserve counts, withhold incompatible claims and use
+the unavailable-receipts fallback if prior work is disputed. The
+producer emits `rpki-finding-contradiction` as an incomplete marker.
+
+**Receivers.** For otherwise well-formed negative reports the adapter
+forwards the checked record, flags disputed detail and retains valid
+siblings. It withholds disputed route JSON from its own stdout. This
+does not make the machine handoff confidential.
+The publisher must repeat the check itself, including when Git
+obligations are unavailable. Disputed labels are not public facts.
+Keep a simultaneous authority mismatch visible. A route-specific
+interruption needs an attempted but unevaluated lookup, even if its
+label was redacted. A stage deadline can stop scheduling before an
+attempt. Do not count limit markers or a stage stop as route claims.
+
+**Checks.** Exercise the [route controls](../tests/properties/test_route_findings.py)
+against the [independent assignment model](../tests/reference/route_findings.py).
+Use a mixed ASN/length failure as a positive control and add NotFound
+to that same route as the negative. Check both the adapter's diagnostic
+and the mock publisher payload, including a second supported route.
+
+No diagnostic combination permits skipping a lookup. A consistent
+report does not prove the external lookup occurred.
+
+### Attempt timing
+
 The adapter allows two seconds of clock skew around the child invocation.
 The publisher independently requires evaluation between `run_started_at`
 and its current check, inclusive. Reject a start more than two seconds

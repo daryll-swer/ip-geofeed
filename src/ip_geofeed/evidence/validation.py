@@ -7,7 +7,11 @@ from typing import Literal, Self, cast
 
 from ip_geofeed.domain.common import load_json, object_fields
 from ip_geofeed.domain.execution import Disposition
-from ip_geofeed.domain.findings import CANDIDATE_DELEGATION_CONFLICT, CANDIDATE_SCOPE_LIMIT
+from ip_geofeed.domain.findings import (
+    CANDIDATE_DELEGATION_CONFLICT,
+    CANDIDATE_SCOPE_LIMIT,
+    RPKI_FINDING_CONTRADICTION,
+)
 from ip_geofeed.domain.networks import Network, Span, network, public_ip
 from ip_geofeed.domain.obligations import InputObligations
 from ip_geofeed.domain.observations import ObservationEvidence
@@ -46,6 +50,7 @@ from ip_geofeed.evidence.encoding import (
     prefix_commitment,
 )
 from ip_geofeed.evidence.receipts import Receipts
+from ip_geofeed.evidence.route_findings import disputed_route_findings
 
 _REPORT_FIELDS = {
     "version",
@@ -331,12 +336,13 @@ def _check_finding(finding: Finding, mode: ReportMode, execution: Execution) -> 
             and work.expected > 0
             and work.attempted == 0
         )
-    elif code == SIZE_LIMIT:
+    elif code == RPKI_FINDING_CONTRADICTION:
+        # A late contradiction does not turn a completed evaluation into a timeout.
+        valid = identity == ("rpki", "incomplete", None) and work.attempted > 0
+    elif code in {SIZE_LIMIT, FINDING_LIMIT}:
         valid = severity == "incomplete" and prefix is None
     elif code == _RECEIPTS_UNAVAILABLE:
         valid = stage in {"authority", "bgp"} and severity == "incomplete" and prefix is None
-    elif code == FINDING_LIMIT:
-        valid = severity == "incomplete" and prefix is None
     else:
         valid = _ordinary_finding(finding, execution) and _finding_code_fits(finding, mode)
     if not valid:
@@ -646,6 +652,7 @@ class DecodedReport:
     observations: ObservationEvidence | None
     discovery: DiscoveryCounts | None
     receipts: Receipts | None
+    disputed_routes: frozenset[Finding]
 
 
 def _work_matches(states: tuple[Disposition, ...], work: Work) -> bool:
@@ -764,6 +771,10 @@ def _check_route_commitments(
                 and len(labels) == routing.work.evaluated
                 and value.rpki_sha256 != prefix_commitment(map(network, labels))
             )
+            or (
+                routing.work.evaluated == routing.work.attempted
+                and any(f.code == RPKI_FINDING_CONTRADICTION for f in findings)
+            )
         ):
             raise ValueError
 
@@ -804,8 +815,21 @@ def decode_report(
             raise ValueError
     except KeyError, ValueError, OverflowError, RecursionError:
         raise ValueError("missing or invalid report") from None
+    routing = stages.get("rpki")
+    disputed = (
+        disputed_route_findings(rows, routing.work, observation, receipts)
+        if routing is not None
+        else frozenset()
+    )
     return DecodedReport(
-        mode, outcome, MappingProxyType(stages), rows, observation, counts, receipts
+        mode,
+        outcome,
+        MappingProxyType(stages),
+        rows,
+        observation,
+        counts,
+        receipts,
+        disputed,
     )
 
 
@@ -813,11 +837,20 @@ def validate_report(
     raw: str, mode: str, revision: str, *, run: RunBinding | None = None
 ) -> ReportOutcome:
     """Return the independently verified outcome or reject inconsistent evidence."""
-    return decode_report(raw, mode, revision, run=run).outcome
+    report = decode_report(raw, mode, revision, run=run)
+    if route_finding_problem(report) is not None:
+        raise ValueError("missing or invalid report")
+    return report.outcome
 
 
 type ScopeProblem = Literal["authority-scope-unavailable", "authority-scope-mismatch"]
+type RouteFindingProblem = Literal["rpki-finding-contradiction"]
 type EvidenceProblem = ScopeProblem | Literal["missing-or-invalid-report"]
+
+
+def route_finding_problem(report: DecodedReport) -> RouteFindingProblem | None:
+    """Identify disputed RPKI evidence independently of rendering and Git scope."""
+    return "rpki-finding-contradiction" if report.disputed_routes else None
 
 
 def _prefix_label(prefix: Network) -> str | None:
@@ -1081,14 +1114,14 @@ def verified_findings(
     report: DecodedReport, obligations: InputObligations | None
 ) -> frozenset[Finding]:
     """Qualify unsupported details without discarding other negative evidence."""
+    findings = tuple(f for f in report.findings if f not in report.disputed_routes)
     if obligations is None:
         # Missing obligations do not prove the union was bounded. Preserve
         # resource refusals but do not assert a conflict that admission might not reach.
-        return frozenset(f for f in report.findings if f.code != CANDIDATE_DELEGATION_CONFLICT)
+        return frozenset(f for f in findings if f.code != CANDIDATE_DELEGATION_CONFLICT)
     scope = _PolicyScope.derive(obligations)
     labels = _scope_labels(obligations)
     receipts = report.receipts
-    findings = report.findings
     if (
         receipts is not None
         and len(receipts.authority) == len(obligations.required_prefixes)

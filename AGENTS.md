@@ -108,6 +108,16 @@ from missing object keys or a blank source. A less-specific IRR
 route cannot cure a NotFound observation contradicted by a covering
 VRP. Check the evidence for every route considered for fallback.
 
+Check [route findings](docs/evidence-contract.md#route-diagnostic-consistency)
+by canonical route within one audit, before retention and at each
+receiver. Test contradictory and compatible pairs with an unaffected
+sibling. Verify issue text and the mock write count, not just the exit.
+Never infer a shared route from two redacted labels.
+An unverified finding does not free a proven work slot. Inspect
+both commitments before charging interruptions, then compare **which**
+details survived. Check raw workflow outputs separately from the
+adapter's log and never quote disputed claims as established facts.
+
 For [revision checkpoints](docs/adr/0021-execution-receipts.md#revision-checkpoints),
 compare the final sweep with the correct discovery generation. A
 successful earlier sweep cannot supply later guards or bodies. A

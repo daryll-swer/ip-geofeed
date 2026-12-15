@@ -39,6 +39,35 @@ from tools import live_checks
 
 
 class LiveChecksTests(LiveChecksFixture):
+    def test_disputed_audit_is_handed_off_without_logging_raw_claims(self) -> None:
+        first, sibling = "11.0.0.0/32", "11.0.0.1/32"
+        audit = line(
+            report_fields()
+            | {
+                "outcome": "failure",
+                "findings": [
+                    {"stage": "rpki", "severity": "failure", "code": code, "prefix": prefix}
+                    for code, prefix in (
+                        ("rpki-not-found", first),
+                        ("rpki-invalid-asn", first),
+                        ("rpki-invalid-length", sibling),
+                    )
+                ],
+            }
+        )
+        publication = line(report_fields("publication"))
+        self.reply("audit", audit, status=1)
+        self.reply("verify-publication", publication)
+        result = self.adapter(TRUSTED_AUTH)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"rpki-finding-contradiction", result.stdout)
+        self.assertIn(f"`rpki-invalid-length` (`{sibling}`)".encode("ascii"), result.stderr)
+        self.assertNotIn(first.encode("ascii"), result.stdout + result.stderr)
+        self.assertEqual(
+            self.output.read_bytes(),
+            b"audit=" + forwarded(audit) + b"publication=" + forwarded(publication),
+        )
+
     def test_adapter_rejects_two_managed_urls_for_a_single_address_in_either_family(self) -> None:
         self.reference_mode("two-managed")
         modes: tuple[tuple[ReportMode, str, str], ...] = (

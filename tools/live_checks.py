@@ -31,9 +31,11 @@ from ip_geofeed.domain.reports import (
 from ip_geofeed.evidence.encoding import serialise_report
 from ip_geofeed.evidence.validation import (
     DecodedReport,
+    RouteFindingProblem,
     ScopeProblem,
     authority_scope_problem,
     decode_report,
+    route_finding_problem,
 )
 from ip_geofeed.geofeed.scope import matches_working_inputs, revision_obligations
 from ip_geofeed.github.client import ApiError, Operation, Receipt
@@ -128,7 +130,13 @@ def _cancellation() -> Iterator[_Cancellation]:
         yield cancel
 
 
-def _report(
+@dataclass(frozen=True, slots=True)
+class _Handoff:
+    line: str
+    route_problem: RouteFindingProblem | None = None
+
+
+def _validated_report(
     raw: bytes,
     mode: Mode,
     revision: str,
@@ -138,7 +146,7 @@ def _report(
     audit_window: EvaluationWindow | None = None,
     session: _ReferenceSession | None = None,
     run: RunBinding | None = None,
-) -> str:
+) -> _Handoff:
     if not 1 < len(raw) <= MAX_REPORT_CHARS + 1 or not raw.endswith(b"\n"):
         raise ValueError
     line = raw[:-1].decode("ascii")
@@ -155,14 +163,45 @@ def _report(
         raise ValueError
     if session is not None:
         session.verify(status, report)
-    if problem := authority_scope_problem(report, obligations):
-        if status == 0:
-            raise _ScopeError(problem, report)
+    scope_problem = authority_scope_problem(report, obligations)
+    if scope_problem is not None and status == 0:
+        raise _ScopeError(scope_problem, report)
+    route_problem = route_finding_problem(report)
+    if route_problem is not None or scope_problem is not None:
         # Forward structurally valid negative evidence for independent
         # qualification by the publisher; never forward a disputed success.
-        for finding in render_issue_lines(report, mode, problem=problem, obligations=obligations):
+        for finding in render_issue_lines(
+            report,
+            mode,
+            problem=scope_problem,
+            route_problem=route_problem,
+            obligations=obligations,
+        ):
             _stderr(finding)
-    return _stamp(line, run)
+    return _Handoff(_stamp(line, run), route_problem)
+
+
+def _report(
+    raw: bytes,
+    mode: Mode,
+    revision: str,
+    status: int,
+    *,
+    obligations: InputObligations | None,
+    audit_window: EvaluationWindow | None = None,
+    session: _ReferenceSession | None = None,
+    run: RunBinding | None = None,
+) -> str:
+    return _validated_report(
+        raw,
+        mode,
+        revision,
+        status,
+        obligations=obligations,
+        audit_window=audit_window,
+        session=session,
+        run=run,
+    ).line
 
 
 def _stamp(line: str, run: RunBinding | None) -> str:
@@ -398,7 +437,7 @@ def _capture_report(
     cancel: _Cancellation,
     session: _ReferenceSession | None,
     run: RunBinding,
-) -> tuple[str, int]:
+) -> tuple[_Handoff, int]:
     obligations = revision_obligations(revision)
     matched_before = obligations is not None and matches_working_inputs(obligations, ROOT)
     cancel.check()
@@ -406,12 +445,12 @@ def _capture_report(
         raw, status, window = _capture(command, CHECK_SECONDS[mode], cancel, session)
         cancel.check()
         if session is not None and session.terminal == SUPERSEDED and status != 3:
-            return _obsolete_report(revision, run), 3
+            return _Handoff(_obsolete_report(revision, run)), 3
         if status == 0 and not (
             matched_before and obligations is not None and matches_working_inputs(obligations, ROOT)
         ):
             obligations = None
-        return _report(
+        return _validated_report(
             raw,
             mode,
             revision,
@@ -423,7 +462,7 @@ def _capture_report(
         ), status
     except OSError, ValueError, RecursionError, subprocess.TimeoutExpired:
         if session is not None and session.terminal == SUPERSEDED:
-            return _obsolete_report(revision, run), 3
+            return _Handoff(_obsolete_report(revision, run)), 3
         raise
 
 
@@ -459,11 +498,14 @@ def _check(
         cancel.check()
         print(f"ERROR: {mode} returned no valid report", file=sys.stderr)
         return 2
-    print(report, flush=True)
+    if report.route_problem is None:
+        print(report.line, flush=True)
+    else:
+        print(f"{mode}: {report.route_problem}; raw findings withheld from the log", flush=True)
     cancel.check()
     try:
         with output.open("a", encoding="ascii", newline="\n") as handle:
-            handle.write(f"{mode}={report}\n")
+            handle.write(f"{mode}={report.line}\n")
     except OSError:
         cancel.check()
         print(f"ERROR: {mode} report handoff unavailable", file=sys.stderr)

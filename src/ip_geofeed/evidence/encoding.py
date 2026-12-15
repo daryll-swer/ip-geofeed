@@ -277,6 +277,8 @@ def _group_receipts(
 
 def _route_commitments(snapshot: ReportSnapshot) -> tuple[str | None, str | None]:
     source = snapshot.source
+    if not source.route_findings_projectable:
+        raise ValueError("route finding lacks reconciled execution evidence")
     observed = rpki = None
     if source.observed is not None:
         observed = prefix_commitment(source.observed)

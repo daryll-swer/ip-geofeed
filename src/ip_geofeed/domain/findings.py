@@ -18,6 +18,7 @@ SEVERITY: dict[ReportOutcome | ReportSeverity, int] = {
     "superseded": 4,
 }
 RPKI_EVIDENCE_MISSING = "rpki-evidence-missing"
+RPKI_FINDING_CONTRADICTION = "rpki-finding-contradiction"
 FINDING_LIMIT = "finding-limit"
 SIZE_LIMIT = "report-size-limit"
 EMPTY_BGP = "no-observed-origin-routes"

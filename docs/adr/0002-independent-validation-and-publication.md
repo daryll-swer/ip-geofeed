@@ -82,6 +82,13 @@ For example, consider AS64496 announcing `192.0.2.0/25`. A covering `192.0.2.0/2
 
 Missing, contradictory or malformed evidence is incomplete, never NotFound. Do not use it to justify an IRR fallback or an issue closure. The report limits in [ADR 0008](0008-live-reports.md) apply even when multiple reasons are present.
 
+**Clarification: one route, one evaluation.** Counting failed prefixes
+alone cannot detect a report claiming both no covering payloads and
+an invalid covering payload for the same route. Keep compatible reasons
+together, qualify disputes without choosing a winner and preserve other
+routes. Apply this [diagnostic rule](../evidence-contract.md#route-diagnostic-consistency)
+within one observation only. Different queries need not see the same data.
+
 A leased geographic row can be longer than the permitted route. Use its lookup to identify candidate supporting blocks, then verify each eligible block at its own length. An invalid supporting block prevents an IRR-only fallback, even if a different IRR route returns NotFound. A separately validated route covering the row within the lease can still establish authorisation. None of these checks removes a finding against an actual observed route.
 
 Before accepting IRR alone, check for conflicting evidence within the row's lease checks. A payload for a /24 contradicts NotFound for that /24 or a contained /25, irrespective of origin or maxLength. A payload for the /25 alone does not contradict NotFound for the /24. Treat a disappearing supporting payload as incomplete, not permission to rely on IRR. Separate requests may observe different snapshots; this is not a claim that the registry is at fault.
