@@ -38,6 +38,15 @@ Use RFC 9877 RDAP geofeed links when available, with WHOIS fallback and HTTPS RD
 
 Resources with the same APNIC registrant as AS149794 count as owned. They may be unannounced or leased to another ASN without an AS149794 ROA. Unknown or contradictory identity cannot be assumed owned. Owned resources without any applicable geofeed reference remain eligible, with an undiscoverable warning rather than an invented publication endpoint.
 
+Classify each registration cell by its most-specific corroborated
+registration. A covering object can supply a missing reference without
+changing the child's registrant. If no reference applies, check an
+explicit delegation first, then the cell's own registration identity.
+Lease lookups are reusable for the same span but cannot classify a
+neighbour. A cell that failed authorisation stops before reference
+selection. This clarifies the existing policy, not a new requirement
+on the registry or routing data.
+
 Third-party resources require AS149794 routing authorisation within the leased address range. Prefer validated ROA evidence; accept a corresponding APNIC route/route6 object only when the supporting route's RPKI state is NotFound. Invalid or unavailable evidence cannot be bypassed with IRR. The applicable registry geofeed reference remains a separate requirement: routing authorisation does not itself authenticate geographic publication.
 
 A geographic more-specific inside an authorised routing block does not need a separate ROA. For example, authorisation for `192.0.2.0/25` permits geographic rows inside that range, but not `192.0.2.128/25` or `192.0.2.0/24`. An authorised `2001:db8:100::/48` similarly permits contained geographic `/64` rows. ROA maxLength is evaluated for supporting and observed routes, not arbitrary geographic rows treated as hypothetical announcements.

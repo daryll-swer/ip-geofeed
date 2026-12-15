@@ -1,5 +1,6 @@
 import unittest
 from datetime import UTC, datetime
+from itertools import product
 from unittest.mock import Mock, patch
 
 from ip_geofeed.authority.authorisation import supporting_route
@@ -11,8 +12,9 @@ from ip_geofeed.authority.registration import (
     parse_rdap,
     whois_ranges,
 )
-from ip_geofeed.authority.routing import Rpki, Vrp
+from ip_geofeed.authority.routing import Rpki, RpkiState, Vrp
 from ip_geofeed.domain.common import InputError, timestamp
+from ip_geofeed.domain.execution import Disposition
 from ip_geofeed.domain.networks import Network, Span, network
 from ip_geofeed.domain.policy import Policy
 from ip_geofeed.domain.reports import Report, Work
@@ -301,6 +303,187 @@ class RegistryTests(unittest.TestCase):
         )
         self.assertEqual(report.stages["authority"].state, "complete")
         self.assertEqual(report.findings[-1]["code"], "owned-reference-undiscoverable")
+
+    def test_mixed_registrants_classify_missing_references_by_cell(self) -> None:
+        cases: tuple[tuple[str, RpkiState, bool, bool], ...] = (
+            ("valid", "valid", False, False),
+            ("irr", "not-found", False, False),
+            ("invalid", "invalid-asn", False, False),
+            ("no-route", "not-found", False, False),
+            ("no-irr", "not-found", False, False),
+            ("valid", "valid", True, False),
+            ("valid", "valid", False, True),
+            ("invalid", "invalid-asn", True, False),
+        )
+        for raw, owned_first, reverse, (lease, state, parent_ref, child_ref) in product(
+            ("8.8.8.0/24", "2400:7060:101::/48"), (True, False), (False, True), cases
+        ):
+            with self.subTest(
+                prefix=raw,
+                owned_first=owned_first,
+                reverse=reverse,
+                lease=lease,
+                parent_ref=parent_ref,
+                child_ref=child_ref,
+            ):
+                prefix = network(raw)
+                lower, upper = prefix.subnets()
+                owned, leased = (lower, upper) if owned_first else (upper, lower)
+                parent = reg(raw, (MANAGED,) if parent_ref else (), "ORG-FOREIGN")
+                child = reg(str(owned), (CHILD,) if child_ref else ())
+                evidence = fake_evidence()
+                evidence.ranges.return_value = (
+                    [parent, child] if reverse else [child, parent],
+                    parent,
+                )
+                evidence.corroborate.return_value = child
+                evidence.rpki.return_value = state
+                evidence.rpki_evidence.return_value = (
+                    Rpki("invalid-asn", (Vrp(prefix, 64000, prefix.prefixlen),))
+                    if lease == "invalid"
+                    else Rpki("not-found", ())
+                )
+                evidence.irr_routes.return_value = {prefix} if lease == "irr" else set()
+                observed = Mock(return_value=() if lease == "no-route" else (prefix,))
+                deadline = Timer().deadline
+                report = Report("audit")
+                result = discover(
+                    Feed({prefix: ("", "", "", "")}, ()),
+                    NO_POLICY,
+                    evidence,
+                    deadline,
+                    report,
+                    observed,
+                    required=frozenset({prefix}),
+                )
+
+                findings = [("info", "geofeed-signature-not-verified")]
+                selections = set()
+                if lease == "irr":
+                    findings.append(("info", "lease-supported-by-apnic-irr"))
+                if lease not in {"valid", "irr"}:
+                    findings.append(("failure", f"lease-{lease}"))
+                elif parent_ref:
+                    selections.add(Selection(prefix, Span.of(leased), parent.span, MANAGED, False))
+                else:
+                    findings.append(("failure", "leased-reference-missing"))
+                if child_ref:
+                    selections.add(Selection(prefix, Span.of(owned), child.span, CHILD, False))
+                elif parent_ref:
+                    selections.add(Selection(prefix, Span.of(owned), parent.span, MANAGED, False))
+                else:
+                    findings.append(("warning", "owned-reference-undiscoverable"))
+                self.assertCountEqual(
+                    report.findings,
+                    [
+                        {"stage": "authority", "severity": severity, "code": code}
+                        | ({"prefix": raw} if code != "geofeed-signature-not-verified" else {})
+                        for severity, code in findings
+                    ],
+                )
+                self.assertEqual(set(result.selected), selections)
+                self.assertEqual(result.managed, {selection.url for selection in selections})
+                self.assertEqual(report.execution("authority").work, Work(1, 1, 1))
+                source = report.snapshot().source
+                self.assertEqual(
+                    dict(source.authority.results),
+                    {
+                        prefix: Disposition.FAILURE
+                        if any(s == "failure" for s, _ in findings)
+                        else Disposition.COMPLETE
+                    },
+                )
+                (witness,) = source.prefixes
+                selected_by_span = {selection.cell: selection.url for selection in selections}
+                self.assertEqual(
+                    [(cell.span, cell.reference, cell.delegated) for cell in witness.cells],
+                    [
+                        (span, selected_by_span.get(span), False)
+                        for span in map(Span.of, (lower, upper))
+                    ],
+                )
+                observed.assert_called_once_with()
+                evidence.ranges.assert_called_once_with(prefix, deadline)
+                evidence.corroborate.assert_called_once_with(child.span, deadline)
+                self.assertEqual(evidence.rpki.call_count, int(lease != "no-route"))
+                self.assertEqual(evidence.rpki_evidence.call_count, int(lease != "valid"))
+                self.assertEqual(evidence.irr_routes.call_count, int(lease != "valid"))
+
+    def test_delegated_missing_reference_takes_precedence_over_the_cached_lease(self) -> None:
+        for raw, parent_ref in product(("8.8.8.0/24", "2400:7060:101::/48"), (True, False)):
+            with self.subTest(prefix=raw, parent_ref=parent_ref):
+                prefix = network(raw)
+                managed, delegated = prefix.subnets()
+                parent = reg(raw, (MANAGED,) if parent_ref else (), "ORG-FOREIGN")
+                child = reg(str(delegated))
+                evidence = fake_evidence()
+                ranges = {prefix: ([parent, child], parent), delegated: ([parent, child], child)}
+                evidence.ranges.side_effect = lambda row, _, records=ranges: records[row]
+                registrations = {parent.span: parent, child.span: child}
+                evidence.corroborate.side_effect = lambda span, _, records=registrations: records[
+                    span
+                ]
+                evidence.rpki.return_value = "valid"
+                report = Report("audit")
+                observed = Mock(return_value=(prefix,))
+                deadline = Timer().deadline
+                result = discover(
+                    Feed({prefix: ("", "", "", "")}, ()),
+                    Policy((delegated,), frozenset()),
+                    evidence,
+                    deadline,
+                    report,
+                    observed,
+                    required=frozenset({prefix, delegated}),
+                )
+                denied = (
+                    "delegation-inherits-external-reference"
+                    if parent_ref
+                    else "delegated-reference-missing"
+                )
+                expected = [
+                    {
+                        "stage": "authority",
+                        "severity": "info",
+                        "code": "geofeed-signature-not-verified",
+                    },
+                    *(
+                        {
+                            "stage": "authority",
+                            "severity": "failure",
+                            "code": denied,
+                            "prefix": str(row),
+                        }
+                        for row in (prefix, delegated)
+                    ),
+                ]
+                if not parent_ref:
+                    expected.append(
+                        {
+                            "stage": "authority",
+                            "severity": "failure",
+                            "code": "leased-reference-missing",
+                            "prefix": raw,
+                        }
+                    )
+                self.assertCountEqual(report.findings, expected)
+                self.assertEqual(
+                    result.selected,
+                    (Selection(prefix, Span.of(managed), parent.span, MANAGED, False),)
+                    if parent_ref
+                    else (),
+                )
+                self.assertEqual(report.execution("authority").work, Work(2, 2, 2))
+                self.assertEqual(
+                    dict(report.snapshot().source.authority.results),
+                    {prefix: Disposition.FAILURE, delegated: Disposition.FAILURE},
+                )
+                observed.assert_called_once_with()
+                self.assertEqual(evidence.ranges.call_count, 2)
+                self.assertEqual(evidence.corroborate.call_count, 2)
+                evidence.rpki.assert_called_once_with(prefix, deadline)
+                evidence.rpki_evidence.assert_not_called()
+                evidence.irr_routes.assert_not_called()
 
     def test_delegation_wins_inside_aggregate_and_conflicts_with_explicit_row(self) -> None:
         parent, child = reg("8.8.8.0/24", (MANAGED,)), reg("8.8.8.128/25", (CHILD,), "ORG-LESSEE")

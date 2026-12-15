@@ -118,11 +118,11 @@ class _PrefixDiscovery:
             self.report.add(_STAGE, "info", "lease-supported-by-apnic-irr", self.prefix)
         return True
 
-    def _missing_reference(self, delegated: Span | None) -> None:
+    def _missing_reference(self, delegated: Span | None, *, leased: bool) -> None:
         if delegated:
             self.report.add(_STAGE, "failure", "delegated-reference-missing", self.prefix)
             self.disposition = Disposition.FAILURE
-        elif self.leases:
+        elif leased:
             self.report.add(_STAGE, "failure", "leased-reference-missing", self.prefix)
             self.disposition = Disposition.FAILURE
         else:
@@ -155,13 +155,17 @@ class _PrefixDiscovery:
         by_span: dict[Span, list[Registration]],
     ) -> Selection | None:
         layers = _registry_layers(by_span, cell)
+        leased = False
         for index, span in enumerate(layers):
             reg, ref = self._reference(span, primary, by_span[span])
-            if index == 0 and not self._authorised(reg, delegated):
-                return None
+            if index == 0:
+                if not self._authorised(reg, delegated):
+                    return None
+                # Inheriting a covering reference does not change this cell's ownership.
+                leased = reg.registrant != self.own_registrant
             if ref is not None:
                 return self._selection(cell, delegated, reg, ref)
-        self._missing_reference(delegated)
+        self._missing_reference(delegated, leased=leased)
         return None
 
     def selections(self, delegated_spans: list[Span], *, explicit_row: bool) -> Iterator[Selection]:

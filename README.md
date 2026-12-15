@@ -17,6 +17,9 @@ The publication follows the repository's `main` branch. APNIC registration suppl
 | Publication verification | Compare managed published feeds with accepted file bytes | Post-publication, non-blocking |
 
 The live audit checks registry authority even for new prefixes that are not yet published or visible in BGP. Owned address space may be dormant or leased to another ASN. Third-party address space needs routing-authorisation evidence within the actual leased range.
+Where a prefix spans multiple registrations, each part is checked
+separately. One prefix can therefore have both a missing-reference
+warning on owned space and an authorisation failure on another range.
 
 Blank location fields are intentional for some prefixes. Postal codes and nested, more-specific location entries are preserved. Actual geographic accuracy remains the operator's responsibility.
 
