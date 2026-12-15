@@ -15,8 +15,6 @@ def render_issue_lines(assessment: ReportAssessment | None, mode: str) -> list[s
         lines.append(f"- `{mode}/authority`: **incomplete** (`{assessment.scope_problem}`)")
     if assessment.report.outcome == "superseded":
         return lines
-    if assessment.route_problem is not None:
-        lines.append(f"- `{mode}/rpki`: **incomplete** (`{assessment.route_problem}`)")
     if assessment.terminal_problem is not None:
         lines.append(f"- `{mode}`: **incomplete** (`{assessment.terminal_problem}`)")
     return [*lines, *render_report_details(assessment)]
@@ -45,9 +43,20 @@ def render_report_details(assessment: ReportAssessment) -> list[str]:
             if SEVERITY[finding.severity] > SEVERITY[statuses[finding.stage]]:
                 statuses[finding.stage] = finding.severity
             prefix = f" (`{finding.prefix}`)" if finding.prefix is not None else ""
-            lines.append(
-                f"- `{mode}/{finding.stage}`: `{finding.code}`{prefix} ({finding.severity})"
+            severity = (
+                "observed"
+                if assessment.publication_notice is not None
+                and finding.stage == "publication"
+                and finding.severity == "failure"
+                else finding.severity
             )
+            lines.append(f"- `{mode}/{finding.stage}`: `{finding.code}`{prefix} ({severity})")
+    if assessment.route_problem is not None:
+        statuses.pop("rpki")
+        lines.append(f"- `{mode}/rpki`: **incomplete** (`{assessment.route_problem}`)")
+    if assessment.publication_notice is not None:
+        statuses.pop("publication")
+        lines.append(f"- `{mode}/publication`: **incomplete** (`{assessment.publication_notice}`)")
     lines.extend(
         f"- `{mode}/{stage}`: **{status}**"
         for stage, status in statuses.items()

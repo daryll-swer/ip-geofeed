@@ -5,6 +5,7 @@ from collections.abc import Collection, Hashable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from ipaddress import IPv4Network, IPv6Network
+from itertools import chain
 from typing import Literal
 
 from ip_geofeed.domain.execution import (
@@ -49,6 +50,7 @@ from ip_geofeed.domain.retention import MAX_FINDINGS as MAX_FINDINGS
 from ip_geofeed.domain.retention import PREREQUISITES, REFERENCE_COLLISION, discard_optional
 
 type ReportMode = Literal["audit", "publication"]
+type _NetworkValue = tuple[int, int, int, int, int]
 REPORT_EXIT: dict[ReportOutcome, int] = {
     "pass": 0,
     "warning": 0,
@@ -255,6 +257,62 @@ class ReceiptSource:
     work_findings: tuple[tuple[ReportStage, WorkFindings], ...]
 
 
+def _receipt_networks(source: ReceiptSource) -> Iterable[Network]:
+    def work_ids(work: IdentityEvidence) -> Iterable[Hashable]:
+        return chain(
+            work.plan.ids if work.plan is not None else (),
+            work.attempted,
+            (identity for identity, _ in work.results),
+        )
+
+    if source.scope is not None:
+        yield from source.scope.candidate_prefixes
+        yield from source.scope.delegation_prefixes
+        yield from source.scope.required_prefixes
+        yield from (partition.prefix for partition in source.scope.partitions)
+    yield from (witness.prefix for witness in source.prefixes)
+    yield from source.observed or ()
+    stages = (
+        source.authority,
+        source.downstream,
+        source.rpki,
+        source.input,
+        source.bgp,
+        source.currency,
+    )
+    keys = chain(
+        chain.from_iterable(work_ids(work) for work in stages),
+        (
+            identity
+            for _, evidence in source.work_findings
+            for identity, _ in evidence.representatives
+        ),
+        (
+            identity
+            for _, evidence in source.work_findings
+            for _, owners in evidence.contributors
+            for identity in owners
+        ),
+    )
+    yield from (key for key in keys if isinstance(key, (IPv4Network, IPv6Network)))
+    for _, evidence in source.work_findings:
+        for _, claims in evidence.urls:
+            if claims.terminal is not None and claims.terminal[2] is not None:
+                yield claims.terminal[2]
+            if claims.warning_owner is not None and claims.warning_owner[1] is not None:
+                yield claims.warning_owner[1]
+
+
+def _network_values(source: ReceiptSource) -> frozenset[_NetworkValue]:
+    # Network equality omits the cached broadcast address. Check each
+    # instance, including distinct equal prefixes in different work sets.
+    distinct = {id(prefix): prefix for prefix in _receipt_networks(source)}
+    return frozenset(
+        (*net_key(prefix), int(prefix.netmask), int(prefix.broadcast_address))
+        for prefix in distinct.values()
+    )
+
+
 def corroborated_route_work(
     observed: frozenset[Network] | None, evidence: IdentityEvidence
 ) -> IdentityEvidence:
@@ -399,7 +457,7 @@ class _RouteProjection:
     diagnoses: tuple[tuple[Hashable, _RouteDiagnosis], ...]
     contributors: tuple[tuple[Finding, frozenset[Hashable]], ...]
     projectable: bool
-    findings: tuple[Finding, ...]
+    findings: frozenset[Finding]
 
     def matches(
         self, draft: ReportDraft, execution: Execution, findings: tuple[Finding, ...]
@@ -413,7 +471,7 @@ class _RouteProjection:
             and self.diagnoses == source.route_diagnoses
             and self.contributors == source.route_contributors
             and self.projectable == source.route_findings_projectable
-            and self.findings == findings
+            and self.findings == frozenset(findings)
         )
 
     def surviving_work(self, work: IdentityEvidence) -> IdentityEvidence:
@@ -442,6 +500,34 @@ class _RouteProjection:
         return surviving
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class _DraftBaseline:
+    """Construction identity and original evidence, not a new verdict."""
+
+    identity: tuple[ReportMode, str | None]
+    stages: tuple[tuple[ReportStage, Execution], ...]
+    findings: tuple[Finding, ...]
+    observations: ObservationEvidence | None
+    discovery: DiscoveryCounts | None
+    source: ReceiptSource
+    networks: frozenset[_NetworkValue]
+
+    def matches(self, draft: ReportDraft) -> bool:
+        original = {finding for finding in self.findings if finding.severity != "info"}
+        current = {finding for finding in draft.findings if finding.severity != "info"}
+        # Additive input advisories cannot erase a collected finding or improve a verdict.
+        return (
+            self.source == draft.source
+            and _network_values(draft.source) == self.networks
+            and (draft.source is self.source or _network_values(self.source) == self.networks)
+            and dict(self.stages) == dict(draft.stages)
+            and self.observations == draft.observations
+            and self.discovery == draft.discovery
+            and original <= current
+            and all(f.stage == "input" and f.severity == "warning" for f in current - original)
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class ReportDraft:
     """Detached execution and findings, before receipt and wire adjudication."""
@@ -454,6 +540,7 @@ class ReportDraft:
     discovery: DiscoveryCounts | None
     source: ReceiptSource = field(repr=False)
     _route_projection: _RouteProjection | None = field(repr=False)
+    _baseline: _DraftBaseline = field(repr=False)
 
 
 @dataclass
@@ -462,6 +549,7 @@ class Report:
 
     mode: ReportMode
     revision: str | None = None
+    _identity: tuple[ReportMode, str | None] = field(init=False, repr=False)
     _observations: ObservationEvidence | None = field(default=None, init=False)
     _discovery: DiscoveryCounts | None = field(default=None, init=False)
     _progress: dict[ReportStage, Progress] = field(init=False)
@@ -496,8 +584,19 @@ class Report:
     def __post_init__(self) -> None:
         if self.revision is not None and not SHA.fullmatch(self.revision):
             raise ValueError("invalid report revision")
+        self._identity = self.mode, self.revision
         self._progress = dict.fromkeys(STAGES[self.mode])
         self._findings = {stage: [] for stage in self._progress}
+
+    def __setattr__(self, name: str, value: object) -> None:
+        if name in {"mode", "revision"} and hasattr(self, "_identity"):
+            raise AttributeError("report identity is immutable")
+        super().__setattr__(name, value)
+
+    def __delattr__(self, name: str) -> None:
+        if name in {"mode", "revision"}:
+            raise AttributeError("report identity is immutable")
+        super().__delattr__(name)
 
     def start(self, stage: ReportStage, ids: Iterable[Hashable]) -> None:
         """Declare the full logical work set before beginning any of it."""
@@ -1350,16 +1449,27 @@ class Report:
         )
 
         observations = self.observations
+        frozen_findings = tuple(findings)
+        # Freeze mutable network values without copying or interpreting opaque work IDs.
+        baseline = _DraftBaseline(
+            self._identity,
+            stages,
+            frozen_findings,
+            observations,
+            self._discovery,
+            source,
+            _network_values(source),
+        )
         original = (
             _RouteProjection(
                 observations,
-                source.observed,
+                baseline.source.observed,
                 routing,
-                source.rpki,
-                source.route_diagnoses,
-                source.route_contributors,
-                source.route_findings_projectable,
-                tuple(finding for finding in findings if finding.stage == "rpki"),
+                baseline.source.rpki,
+                baseline.source.route_diagnoses,
+                baseline.source.route_contributors,
+                baseline.source.route_findings_projectable,
+                frozenset(finding for finding in frozen_findings if finding.stage == "rpki"),
             )
             if routing is not None
             else None
@@ -1368,11 +1478,12 @@ class Report:
             self.mode,
             self.revision,
             stages,
-            tuple(findings),
+            frozen_findings,
             observations,
             self._discovery,
             source,
             original,
+            baseline,
         )
 
     @property

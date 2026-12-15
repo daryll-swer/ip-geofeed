@@ -2633,7 +2633,12 @@ class TerminalFindingsTests(unittest.TestCase):
         expected = {
             f"- `{mode}/{row['stage']}`: `{row['code']}`"
             + (f" (`{row['prefix']}`)" if "prefix" in row else "")
-            + f" ({row['severity']})"
+            # These fixtures have at most one discovery, not a refreshed failure.
+            + (
+                " (observed)"
+                if (row["stage"], row["severity"]) == ("publication", "failure")
+                else f" ({row['severity']})"
+            )
             for row in kept
             if row["severity"] != "info"  # Informational evidence is not rendered in issues.
         }

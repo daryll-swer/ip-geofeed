@@ -382,8 +382,7 @@ def _route_execution(snapshot: ReportDraft) -> tuple[ReportDraft, bool]:
             for finding, owners in contributors.items()
         }
         diagnoses = original.surviving_diagnoses(diagnoses)
-        original_rows = set(original.findings)
-        findings = tuple(f for f in findings if f.stage != "rpki" or f in original_rows)
+        findings = tuple(f for f in findings if f.stage != "rpki" or f in original.findings)
     rows, backed = qualify_route_findings(
         findings,
         contributors,
@@ -461,16 +460,36 @@ def _fit_report(
 
 def finalise_report(snapshot: ReportDraft) -> FinalReport:
     """Project and fit one detached draft; only the fitted value has a verdict."""
+    original = snapshot._baseline
+    if (snapshot.mode, snapshot.revision) != original.identity:
+        raise ValueError("invalid report identity")
     expected = STAGES[snapshot.mode]
     if len(snapshot.stages) != len(expected) or {stage for stage, _ in snapshot.stages} != set(
         expected
     ):
         raise ValueError("invalid report stages")
     _check_observations(snapshot)
+    intact = original.matches(snapshot)
+    if not intact and (
+        _outcome(original.stages, original.findings) == "superseded"
+        or _outcome(snapshot.stages, snapshot.findings) == "superseded"
+    ):
+        # Supersession is a stop decision, not just a more severe diagnostic.
+        # Use only the original currency state if the draft disagrees with it.
+        snapshot = replace(
+            snapshot,
+            stages=original.stages,
+            findings=original.findings,
+            observations=original.observations,
+            discovery=original.discovery,
+            source=original.source,
+        )
     snapshot, routes_match = _route_execution(snapshot)
     rows, supported = _qualify_work(snapshot)
     try:
-        receipts = _project_receipts(snapshot, rows) if supported and routes_match else None
+        receipts = (
+            _project_receipts(snapshot, rows) if intact and supported and routes_match else None
+        )
         encoded_receipts = encode_receipts(receipts) if receipts is not None else None
     except ValueError:
         receipts = None

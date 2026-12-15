@@ -4,9 +4,52 @@ Read [AGENTS.md](AGENTS.md), [architecture](ARCHITECTURE.md) and the applicable 
 
 ## Semantic consistency
 
-**Release status:** [#36 verified](https://github.com/daryll-swer/ip-geofeed/pull/36#issuecomment-7735874722)
-at `2c80eda`. Follow up [RPKI attempt identity](#rpki-attempt-identity)
-before restarting both final independent audits.
+**Release status:** [#37 verified](https://github.com/daryll-swer/ip-geofeed/pull/37#issuecomment-7738735484)
+at `7a3fcf2`. Follow up [report identity and commitments](#report-identity-and-commitments).
+Neither partial audit of this revision is a clean acceptance review.
+
+### Report identity and commitments
+
+The two independent audits exposed different ways that scope could
+drift from evidence. Both were reproduced offline on `7a3fcf2`:
+
+- Changing a completed publication collector's revision before taking
+  its snapshot moved passing work to the new revision. The adapter
+  checks the expected revision. The live caller does not reassign it.
+- Both route commitments for a two-route evaluation could match a
+  single named failure. Size-filtered probes missed the contradiction.
+  The example was a failure report, not an observed false recovery.
+
+The candidate binds the collector and draft identity at construction
+and checks known route sets independently of the counts under test.
+It preserves supported sibling findings and unknown partial membership.
+
+Publication review: the adapter forwarded a managed mismatch with
+only one discovery. The issue displayed the same failure as after a
+refresh. The receiver now reports the initial observation as incomplete
+without losing the mismatch. A pre-sweep guard is not a sweep start.
+In isolation, removing the refresh check broke the six first-discovery
+cases. The six refreshed controls still passed.
+
+Review also reproduced two gaps in an intermediate candidate:
+copying public evidence into a fresh publication draft could transfer
+a pass without changing its identity, and unfinished currency could
+leave a refreshed negative labelled conclusive. Require the original
+work binding and a conclusive adapter handoff. An initial discovery
+lasting 6,600 seconds legitimately led directly to rediscovery in
+the simulated two-hour schedule.
+
+Local inventory: 752 existing tests retained, 22 added. In isolation,
+none of 160 combinations of copied public fields produced a pass
+from empty, warning or superseded work. Both modes retained opaque
+work identities. Two IPv4/IPv6 matrices rejected or flagged all 880
+observation and 742 evaluation substitutions, with 278 valid controls
+per matrix. These are synthetic checks, not live incidents.
+
+Next: verify the strict gates and independent reviews before protected release.
+Check the tested tree, both production reports and issue handoff.
+Record hosted evidence on the PR. Repeat both whole-repository
+audits on one unchanged accepted revision before sign-off.
 
 Baseline: [PR #28](https://github.com/daryll-swer/ip-geofeed/pull/28#issuecomment-7677403161)
 at `bbc9268`. Local validation, comparison and strict checks passed:
@@ -449,10 +492,12 @@ by-value admission before and after snapshotting, including distinct
 objects, mixed results and resets. The live caller does not mutate
 the network objects. This is an offline robustness case.
 
-Next: check the protected follow-up PR for the reviewed tree, strict
-checks and production evidence. After verification, restart both
-independent audits on unchanged accepted main. Neither partial review
-of #36 counts as a clean final audit.
+Released in [#37](https://github.com/daryll-swer/ip-geofeed/pull/37#issuecomment-7738735484).
+The reviewed tree passed 752 tests locally and on GitHub. Both
+production jobs passed, the handoff matched and both CSV endpoints
+matched Git. The accepted-revision replays preserved the 370 and
+512 case results. All 96 ownership controls preserved output; 40
+had changed on [#36](https://github.com/daryll-swer/ip-geofeed/pull/36#issuecomment-7735874722).
 
 ## Evidence redesign
 

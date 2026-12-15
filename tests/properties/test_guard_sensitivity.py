@@ -4,10 +4,14 @@ import socket
 import unittest
 from collections.abc import Callable
 from datetime import timedelta
+from itertools import product
+from typing import Literal
 from unittest.mock import Mock, patch
 
+from ip_geofeed.domain.common import load_json, object_fields
 from ip_geofeed.domain.observations import EvaluationWindow, ObservationEvidence
 from ip_geofeed.evidence import decoding, execution_checks
+from ip_geofeed.evidence.validation import validate_report
 from ip_geofeed.github import issues
 from ip_geofeed.github.currency import MainRefReader
 from ip_geofeed.github.ref_channel import (
@@ -27,6 +31,7 @@ _PUBLICATION = wire.document("publication", observations={})
 _AUDIT = wire.document("audit", observations=wire.OBSERVED)
 _ISSUE = issues.TrackingIssue(42, "Tracking", "Earlier", "open", None)
 _CLOSE = {"state": "closed", "state_reason": "completed"}
+_REFRESH_REQUIRED = "publication-refresh-required"
 
 
 def _observe_attempt() -> EvaluationWindow:
@@ -217,3 +222,141 @@ class GuardSensitivityTests(unittest.TestCase):
         short = session_for((DISCOVER, BEFORE_SWEEP, START_SWEEP))
         with patch.object(short, "final_accepted", True), self.assertRaises(ValueError):
             forward(short)
+
+    def test_publication_negative_requires_rediscovery_not_an_extra_sweep_guard(self) -> None:
+        sweep = (DISCOVER, BEFORE_SWEEP, START_SWEEP)
+        for code, generation, extra_guard in product(
+            (
+                "publication-byte-mismatch",
+                "publication-http-status",
+                "managed-publication-requires-crlf",
+            ),
+            (1, 2),
+            (False, True),
+        ):
+            with self.subTest(code=code, generation=generation, extra_guard=extra_guard):
+                reader = Mock(spec=MainRefReader)
+                reader.current.return_value = True
+                session = live_checks._ReferenceSession(reader)
+                channel = Mock(spec=socket.socket)
+                for request in (
+                    sweep * generation + ((BEFORE_SWEEP,) if extra_guard else ()) + (FINAL,)
+                ):
+                    channel.recv.return_value = request
+                    self.assertTrue(session.serve(channel))
+                    channel.sendall.assert_called_with(CURRENT)
+                document = wire.document(
+                    "publication", observations={}, authority=1, selected=1, managed=1
+                ) | {
+                    "outcome": "failure",
+                    "findings": [{"stage": "publication", "severity": "failure", "code": code}],
+                }
+                data = object_fields(load_json(wire.encode(document)))
+                object_fields(data["receipts"])["generation"] = generation
+                self.assert_publication_handoff(
+                    wire.encode(data),
+                    code,
+                    "failure",
+                    session,
+                    notice=_REFRESH_REQUIRED if generation == 1 else None,
+                )
+
+    def test_publication_negative_survives_unavailable_receipts_but_is_not_conclusive(self) -> None:
+        code = "publication-byte-mismatch"
+        document = wire.document(
+            "publication", observations={}, authority=1, selected=1, managed=1
+        ) | {"findings": [{"stage": "publication", "severity": "failure", "code": code}]}
+        self.assert_publication_handoff(
+            wire.unprojectable(document), code, "incomplete", None, notice=_REFRESH_REQUIRED
+        )
+
+    def test_rediscovery_without_corroborated_completion_is_only_an_observation(self) -> None:
+        code = "publication-byte-mismatch"
+        document = wire.document(
+            "publication", observations={}, authority=1, selected=1, managed=1
+        ) | {
+            "outcome": "failure",
+            "findings": [{"stage": "publication", "severity": "failure", "code": code}],
+        }
+        data = object_fields(load_json(wire.encode(document)))
+        object_fields(data["receipts"])["generation"] = 2
+        # A slow initial discovery may require immediate rediscovery. Only
+        # the refreshed selection must have a sweep and final confirmation.
+        reader = Mock(spec=MainRefReader)
+        reader.current.return_value = True
+        session = live_checks._ReferenceSession(reader)
+        channel = Mock(spec=socket.socket)
+        for request in (DISCOVER, DISCOVER, BEFORE_SWEEP, START_SWEEP, FINAL):
+            channel.recv.return_value = request
+            self.assertTrue(session.serve(channel))
+        self.assert_publication_handoff(wire.encode(data), code, "failure", session, notice=None)
+
+        data["outcome"] = "incomplete"
+        stages = object_fields(data["stages"])
+        for stage in ("currency", "publication"):
+            with self.subTest(stage=stage):
+                original = stages[stage]
+                stages[stage] = object_fields(original) | {
+                    "state": "incomplete",
+                    "reason": "work-unfinished",
+                }
+                self.assert_publication_handoff(
+                    wire.encode(data),
+                    code,
+                    "incomplete",
+                    live_checks._ReferenceSession(reader),
+                    notice="publication-confirmation-unverified",
+                )
+                stages[stage] = original
+
+    def assert_publication_handoff(
+        self,
+        raw: str,
+        code: str,
+        outcome: Literal["failure", "incomplete"],
+        session: live_checks._ReferenceSession | None,
+        *,
+        notice: str | None,
+    ) -> None:
+        self.assertEqual(validate_report(raw, "publication", wire.REVISION), outcome)
+        with patch.object(live_checks, "_stderr") as diagnostics:
+            forwarded = live_checks._validated_report(
+                wire.child_output(raw),
+                "publication",
+                wire.REVISION,
+                1 if outcome == "failure" else 2,
+                obligations=wire.MANAGED_OBLIGATIONS,
+                session=session,
+                run=wire.BINDING,
+            )
+        self.assertEqual(forwarded.line, wire.forwarded(object_fields(load_json(raw))))
+        self.assertEqual(forwarded.log_problem, notice)
+        audit = wire.forwarded(
+            wire.document("audit", observations=wire.OBSERVED, authority=1, selected=1, managed=1)
+        )
+        client = Mock(spec=issues.Issues)
+        client.api = Mock(pauses=0)
+        client.find.return_value = _ISSUE
+        with patch.object(issues, "revision_obligations", return_value=wire.MANAGED_OBLIGATIONS):
+            self.assertEqual(
+                issues.update(
+                    client, _observe_attempt, audit, forwarded.line, wire.REVISION, run=wire.BINDING
+                ),
+                "updated",
+            )
+        client.write.assert_called_once()
+        payload = client.write.call_args.args[1]
+        self.assertEqual(payload["state"], "open")
+        body = payload["body"]
+        if notice is not None:
+            marker = f"`publication/publication`: **incomplete** (`{notice}`)"
+            detail = f"`{code}` (observed)"
+            for rendered in (body, "\n".join(call.args[0] for call in diagnostics.call_args_list)):
+                self.assertIn(marker, rendered)
+                self.assertIn(detail, rendered)
+                self.assertNotIn("`publication/publication`: **failure**", rendered)
+        else:
+            self.assertIn("`publication/publication`: **failure**", body)
+            self.assertIn(f"`{code}` (failure)", body)
+            self.assertNotIn(_REFRESH_REQUIRED, body)
+            diagnostics.assert_not_called()

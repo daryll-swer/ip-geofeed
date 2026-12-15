@@ -13,7 +13,7 @@ from ip_geofeed.evidence.finding_contracts import (
     lookup_interruption,
     named_stop_conflicts,
 )
-from ip_geofeed.evidence.receipts import Receipts, prefix_commitment
+from ip_geofeed.evidence.receipts import EMPTY_SHA256, Receipts, prefix_commitment
 
 _INVALID = frozenset({"rpki-invalid-asn", "rpki-invalid-length"})
 _TERMINAL_CLASSES = (frozenset({"rpki-not-found"}), _INVALID)
@@ -63,6 +63,7 @@ class _Commitments:
     evaluated: Labels | None = None
     unobserved: Labels = frozenset()
     observation_mismatch: bool = False
+    scope_mismatch: bool = False
 
 
 def _commitments(
@@ -77,50 +78,57 @@ def _commitments(
     networks = {label: network(label) for label in declared}
     cohorts = (declared, claims.failed, claims.interrupted)
 
-    def match(size: int, digest: str | None, anchors: tuple[Labels, ...]) -> Labels | None:
-        probes: Iterable[Labels]
-        if size == 1:
-            probes = (frozenset({name}) for name in declared)
-        else:
-            # Only fixed cohorts and one reported interruption per anchor.
-            probes = chain(
-                cohorts,
-                (
-                    base | {name}
-                    for base in anchors
-                    if len(base) + 1 == size
-                    for name in claims.interrupted - base
-                ),
-            )
+    def match(digest: str | None, anchors: tuple[Labels, ...]) -> Labels | None:
+        if digest == EMPTY_SHA256:
+            return frozenset()
+        # Probe independently of the count under test. Beyond fixed cohorts
+        # and singletons, try only one reported interruption per anchor.
+        probes: Iterable[Labels] = chain(
+            cohorts,
+            (frozenset({name}) for name in declared),
+            (base | {name} for base in anchors for name in claims.interrupted - base),
+        )
         return next(
             (
                 names
                 for names in probes
-                if len(names) == size
-                and prefix_commitment(networks[name] for name in names) == digest
+                if names and prefix_commitment(networks[name] for name in names) == digest
             ),
             None,
         )
 
-    evaluated = match(work.evaluated, receipts.rpki_sha256, (claims.failed,))
+    evaluated = match(receipts.rpki_sha256, (claims.failed,))
     anchors: tuple[Labels, ...] = (claims.failed,)
     if evaluated is not None and evaluated != claims.failed:
         anchors = (*anchors, evaluated)
     observed = (
         evaluated
-        if work.evaluated == observations.prefixes and evaluated is not None
-        else match(observations.prefixes, receipts.observed_sha256, anchors)
+        if receipts.observed_sha256 == receipts.rpki_sha256
+        else match(receipts.observed_sha256, anchors)
     )
+    wrong_evaluated_count = evaluated is not None and len(evaluated) != work.evaluated
     if observed is not None:
         unobserved = declared - observed
-    elif evaluated is not None and len(evaluated) + 1 == observations.prefixes:
+    elif (
+        evaluated is not None
+        and not wrong_evaluated_count
+        and (len(evaluated) + 1 == observations.prefixes)
+    ):
         # The complete evaluated set belongs to the observation. Each tested
         # candidate would complete it, so a mismatch disproves that candidate.
         unobserved = claims.interrupted - evaluated
     else:
         unobserved = frozenset()
+    wrong_observed_scope = observed is not None and (
+        len(observed) != observations.prefixes
+        or (evaluated is not None and not evaluated <= observed)
+    )
     return _Commitments(
-        observed, evaluated, unobserved, observed is None and len(declared) == observations.prefixes
+        observed,
+        evaluated,
+        unobserved,
+        observation_mismatch=observed is None and len(declared) == observations.prefixes,
+        scope_mismatch=wrong_evaluated_count or wrong_observed_scope,
     )
 
 
@@ -197,14 +205,26 @@ def _disputed_route_findings(
         disputed_failures |= claims.failed - evaluated
         disputed_pending |= claims.interrupted
 
+    evaluation_capacity = work.evaluated
+    pending_capacity = work.attempted - work.evaluated
+    # Contradicted totals cannot create extra slots for redacted findings.
+    if proof.evaluated is not None:
+        evaluation_capacity = min(evaluation_capacity, len(evaluated - proof.unobserved))
+        pending_capacity = min(pending_capacity, max(0, work.attempted - len(evaluated)))
+    if proof.observed is not None:
+        # Reserve known names, not an unknown evaluation count. A name
+        # claimed on both sides is already disputed in each slot set.
+        pending_only = eligible_pending - eligible_failures
+        failures_only = eligible_failures - eligible_pending
+        evaluation_capacity = min(evaluation_capacity, len(proof.observed - pending_only))
+        pending_capacity = min(pending_capacity, len(proof.observed - evaluated - failures_only))
     evaluation_slots = _Slots(
-        work.evaluated,
+        evaluation_capacity,
         eligible_failures,
-        (disputed_failures & eligible_failures) | (disputed_pending & evaluated),
+        (disputed_failures & eligible_failures)
+        | (disputed_pending & (evaluated - proof.unobserved)),
     )
-    pending_slots = _Slots(
-        work.attempted - work.evaluated, eligible_pending, eligible_pending & disputed_pending
-    )
+    pending_slots = _Slots(pending_capacity, eligible_pending, eligible_pending & disputed_pending)
     excess_pending = len(pending_slots.named) > pending_slots.capacity
     opaque_pending_fits = not excess_pending and bool(
         pending_slots.supported or pending_slots.unnamed > 0
@@ -231,6 +251,7 @@ class RouteEvidence:
     observed: Labels | None = None
     evaluated: Labels | None = None
     disputed: frozenset[Finding] = frozenset()
+    scope_mismatch: bool = False
 
 
 def route_evidence(
@@ -243,5 +264,8 @@ def route_evidence(
     claims = _Claims.classify(findings)
     proof = _commitments(claims, work, observations, receipts)
     return RouteEvidence(
-        proof.observed, proof.evaluated, _disputed_route_findings(claims, work, proof)
+        proof.observed,
+        proof.evaluated,
+        _disputed_route_findings(claims, work, proof),
+        proof.scope_mismatch,
     )

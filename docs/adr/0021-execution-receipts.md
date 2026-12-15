@@ -34,6 +34,24 @@ For public origin prefixes compare separate commitments to the observed
 and actually evaluated identity sets. Use the existing trusted channel
 for revision checks, not a child-supplied assertion of run identity.
 
+### Clarification: scope and identity
+
+Collect work under one fixed mode and revision. A revision check
+at the receiver cannot detect a collector that has relabelled its
+own prior work with the expected revision.
+
+Identity alone is insufficient. Copying completed work into another
+draft can leave the recipient's identity unchanged. Bind the original
+execution evidence at snapshot time and compare by value before
+projection. Equal copies are legitimate. Changed work cannot authorise
+recovery. This is a local consistency check, not authentication.
+
+Do not use a count to decide whether to test a known route set
+against the very digest being used to corroborate that count.
+Check the [bounded named sets](../evidence-contract.md#route-diagnostic-consistency)
+against both commitments. Keep a positive match distinct from an
+unknown set. This neither inverts a digest nor authenticates a query.
+
 ### Clarification: route attempts
 
 The two commitments omit attempted but unevaluated identities.
@@ -153,6 +171,23 @@ fabricate child evaluations. Dropping this signal could allow issue
 mutation if the branch subsequently returned to the same commit.
 Cancellation and inability to deliver an output remain separate
 failure modes. Keep the publisher's own run and revision checks.
+
+### Clarification: publication failures
+
+The [scheduler](0022-publication-scheduling.md) requires rediscovery
+before declaring persistent divergence. The receiver must check
+for that evidence too.
+An initial managed failure proves only the observation. Keep its
+supported detail, but mark publication incomplete without a refreshed
+result. This changes the assessment, not the reported bytes, command
+exit, request schedule or wire version. It does not require a refresh
+for a match, a blocked check or a failure of input or authority.
+
+Require the conclusive adapter path as well. An incomplete handoff
+does not attest the last sweep or final revision confirmation. Keep
+the negative observation without treating it as conclusive. Count
+discoveries separately from sweeps: when the initial download window
+has expired, the first download may follow the second discovery.
 
 ## Consequences
 

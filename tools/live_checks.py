@@ -165,7 +165,10 @@ def _validated_report(
     if assessment.scope_problem is not None and status == 0 and assessment.terminal_problem is None:
         raise _ScopeError(assessment.scope_problem, assessment, obligations)
     log_problem = (
-        assessment.route_problem or assessment.terminal_problem or assessment.scope_problem
+        assessment.route_problem
+        or assessment.terminal_problem
+        or assessment.scope_problem
+        or assessment.publication_notice
     )
     if log_problem is not None:
         # Forward structurally valid negative evidence for independent
