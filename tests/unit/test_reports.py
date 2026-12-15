@@ -100,9 +100,9 @@ class ReportTests(unittest.TestCase):
         other_stages: tuple[ReportStage, ...] = ("authority", "feeds")
         for stage in other_stages:
             report.add(stage, "failure", f"proved-{stage}")
+        report.add("feeds", "incomplete", "http-timeout")
         for index in range(MAX_FINDINGS):
-            stage = other_stages[index % len(other_stages)]
-            report.add(stage, "incomplete", f"unavailable-{index}")
+            report.add("authority", "incomplete", f"unavailable-{index}")
 
         raw = serialise_fixture(report)
         self.assertEqual(len(report.findings), MAX_FINDINGS)

@@ -31,11 +31,11 @@ from ip_geofeed.domain.reports import (
 from ip_geofeed.evidence.encoding import serialise_report
 from ip_geofeed.evidence.validation import (
     DecodedReport,
-    RouteFindingProblem,
     ScopeProblem,
     authority_scope_problem,
     decode_report,
     route_finding_problem,
+    terminal_finding_problem,
 )
 from ip_geofeed.geofeed.scope import matches_working_inputs, revision_obligations
 from ip_geofeed.github.client import ApiError, Operation, Receipt
@@ -133,7 +133,7 @@ def _cancellation() -> Iterator[_Cancellation]:
 @dataclass(frozen=True, slots=True)
 class _Handoff:
     line: str
-    route_problem: RouteFindingProblem | None = None
+    log_problem: str | None = None
 
 
 def _validated_report(
@@ -164,10 +164,12 @@ def _validated_report(
     if session is not None:
         session.verify(status, report)
     scope_problem = authority_scope_problem(report, obligations)
-    if scope_problem is not None and status == 0:
-        raise _ScopeError(scope_problem, report)
     route_problem = route_finding_problem(report)
-    if route_problem is not None or scope_problem is not None:
+    terminal_problem = terminal_finding_problem(report, obligations)
+    if scope_problem is not None and status == 0 and terminal_problem is None:
+        raise _ScopeError(scope_problem, report)
+    log_problem = route_problem or terminal_problem or scope_problem
+    if log_problem is not None:
         # Forward structurally valid negative evidence for independent
         # qualification by the publisher; never forward a disputed success.
         for finding in render_issue_lines(
@@ -175,10 +177,13 @@ def _validated_report(
             mode,
             problem=scope_problem,
             route_problem=route_problem,
+            terminal_problem=terminal_problem,
             obligations=obligations,
         ):
             _stderr(finding)
-    return _Handoff(_stamp(line, run), route_problem)
+        if status == 0:
+            raise ValueError
+    return _Handoff(_stamp(line, run), log_problem)
 
 
 def _report(
@@ -498,10 +503,10 @@ def _check(
         cancel.check()
         print(f"ERROR: {mode} returned no valid report", file=sys.stderr)
         return 2
-    if report.route_problem is None:
+    if report.log_problem is None:
         print(report.line, flush=True)
     else:
-        print(f"{mode}: {report.route_problem}; raw findings withheld from the log", flush=True)
+        print(f"{mode}: {report.log_problem}; raw findings withheld from the log", flush=True)
     cancel.check()
     try:
         with output.open("a", encoding="ascii", newline="\n") as handle:

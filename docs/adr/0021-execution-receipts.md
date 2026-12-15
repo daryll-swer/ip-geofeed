@@ -34,6 +34,20 @@ For public origin prefixes compare separate commitments to the observed
 and actually evaluated identity sets. Use the existing trusted channel
 for revision checks, not a child-supplied assertion of run identity.
 
+### Clarification: terminal claims
+
+Individual eligibility is necessary but not sufficient. Two claims
+can each fit one failed group yet be mutually exclusive for that
+group. Corroborate [terminal outcomes](../evidence-contract.md#terminal-diagnostic-compatibility)
+together, separating exclusive exits from accompanying diagnostics.
+Registry cells, selected URL groups and final publication fetches
+are different units of work. Do not treat a shared URL as evidence
+of several independent fetches.
+
+Allocate bounded attribution work across disconnected groups before
+searching. This preserves the global limit while preventing an early
+ambiguity from exhausting the budget for an unrelated operation.
+
 ## Size and failure behaviour
 
 Keep the [handoff limits](0008-live-reports.md). Separate Base64 fields

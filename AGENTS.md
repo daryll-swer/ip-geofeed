@@ -103,6 +103,13 @@ trusting discovery counts. With no delegations, every selected URL must be manag
 Test aggregate and child partitions separately. Neither receiver may
 use a count-only fallback, even if both reports agree.
 
+For [terminal claims](docs/evidence-contract.md#terminal-diagnostic-compatibility)
+trace where the operation returns. Verify that simultaneous diagnoses
+fit the same run: one input stop, enough independent registration
+cells, and a distinct eligible failed URL group per terminal failure.
+Test a shared URL, an unrelated failed sibling and an interrupted
+diagnostic parse after a proven byte mismatch.
+
 For a typed APNIC query, distinguish an explicit no-entry reply
 from missing object keys or a blank source. A less-specific IRR
 route cannot cure a NotFound observation contradicted by a covering

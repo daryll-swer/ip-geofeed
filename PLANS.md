@@ -15,80 +15,55 @@ counterexamples, not observed production incidents.
 
 1. Verified [PR #29](https://github.com/daryll-swer/ip-geofeed/pull/29#issuecomment-7722076384)
    at `f0372b5`: joint candidate admission before comparison or requests.
-2. Locally verified: check diagnostic compatibility per established route identity.
-   Follow separately with input and URL terminal evidence before step 3.
+2. Verified [PR #30](https://github.com/daryll-swer/ip-geofeed/pull/30#issuecomment-7722919563)
+   at `8d2e043`: compatibility per established route identity.
+   Locally verified: input stops, URL groups and registration capacity.
 3. Finalise one immutable verdict after receipt and retention checks.
 4. Separate receiver responsibilities without changing accepted cases.
 5. Exercise the contract across layers against an independent oracle.
 
-The candidate gate matched an independent address enumeration and
-boundary matrix in 714 cases. Of those, 72 refusals were also exercised
-through both live entry functions with synthetic input, forbidden
-transport construction, adapter and publisher decisions. The real
-publication launcher sent no revision requests in four rejected cases
-with a valid synthetic channel. Draft receivers allowed competing
-stops, unattempted input, missing skips and an unsupported conflict
-against oversized inputs. Require exact refusal evidence and qualify
-conflicts without a bounded scope. See [admission](docs/evidence-contract.md#candidate-admission).
-The corrected receivers agreed on 432 combinations: 428 rejected,
-four valid controls. Six bad generation claims previously passed.
-All 549 tests passed locally, retaining all 539 baseline identities;
-4,075/4,522 statements. Validation, comparison, Ruff, formatting,
-strict mypy, actionlint and the limited scan passed. The 23 advisory
-production Any diagnostics were unchanged. Independent reviews found
-no remaining admission blocker. The valid socket experiment is an
-additional offline check, not a claim about production traffic.
+Admission: independently checked 714 scope cases, 432 input-refusal
+variants and the live entry points with forbidden transport. Count the
+canonical union before testing containment; never infer bounded scope
+from unavailable inputs. See [admission](docs/evidence-contract.md#candidate-admission).
 
-Both production workflows passed after #29. Nine authority prefixes,
-seven RPKI evaluations, one matching publication, unchanged issue and
-identical public CSV bytes. Offline replay denied recovery in 1,305
-altered cases. In a separate 120-case diagnostic replay, 40 impossible
-combinations were still rendered as facts. None authorised recovery.
-Adjacent offline cases also admitted competing input stops and two
-exclusive failure reasons for one failed URL. A non-200 response
-precludes body comparison in that fetch. Distinct failures require
-enough eligible groups in the final selection, not just a stage failure.
-Check multi-group controls before changing those rules.
+Route findings: 40 of 120 initial replay cases rendered incompatible
+claims. None authorised closure. Keep disputed slots reserved, verify
+singleton proofs, and do not infer membership from a partial digest.
+The [route tests](tests/properties/test_route_findings.py) cover late
+batches, redaction, eviction and terminal replays. Independent checks
+included 3,192 failure assignments, 392 interruption cases, 80 observed
+controls, 240 interruption replays and four targeted guard mutations.
 
-Route controls: replayed 240 variants through the adapter, recovery
-decision and mock writer, including stale runs. The first receiver
-change qualified all 160 contradictions and kept 80 valid cases.
-An additional interruption matrix found cases where named routes
-matched the evaluated commitment exactly but included a timeout.
-Preserve the distinction between a complete match and partial labels.
+Both releases retained the prior test inventory. Strict checks passed:
+549 tests after #29 and 573 after #30 (4,325/4,782 statements; 23
+unchanged advisory production Any diagnostics). Each accepted tree
+matched protected CI. Both production workflows passed on each SHA:
+nine authority prefixes, seven valid observed origins, one matching
+publication, both CSV endpoints identical and no issue change. Replayed
+1,305 altered cases without recovery per release and 240 route cases on
+the #30 merge. See the linked PR evidence for run IDs and tree hashes.
 
-Review identified four gaps: reusing a disputed slot, displacing a
-singleton proof, dropping a supported opaque timeout and trusting a
-late batch. The [route tests](tests/properties/test_route_findings.py)
-now exercise all four. Compute compatibility from the original claims
-and reserve disputed work. The classifier agreed with offline probes
-over 392 interruption cases and 3,192 failure assignments. In 174 of
-the latter, every named result was a possible party to a conflict;
-preferring named claims in the initial probe was unjustified.
-Further review reproduced three cases: terminal replays changed
-receipts, a disproved name displaced a supported anonymous timeout,
-and a singleton observation lost its only valid named timeout.
-After correcting those cases, 48 replays preserved the snapshot and
-bytes, including 24 non-public cases with unavailable receipts.
-All 80 observation controls retained the expected detail. Partial
-commitments still cannot prove every individual attribution. Record
-route reasons before finishing the stage; the existing registration
-failure fixture now uses this order. No test identity was removed.
-Replaying only one reason after combining two compatible batches
-changed the snapshot in 16 of 24 controls; the corrected check kept
-all 24 stable. Multiple interruptions also exposed loss of private
-reason membership. Check both recording paths before and after
-eviction; unsupported evidence must be marked at the point of loss.
-All 240 interruption replay cases now preserve output. Disabled
-three guards in memory: four targeted controls detected their removal.
-Independent source and recovery reviews found no remaining route
-blocker within the bounded contract. Validation, comparison, strict
-checks and the limited scan passed. All 573 tests passed, retaining
-549 prior identities; 4,325/4,782 statements, 23 unchanged production
-advisory Any diagnostics.
+Terminal evidence: reproduced seven incompatible input pairs, 251
+impossible URL assignments in 396 cases and excess denials in 140 of
+660 registration examples. None demonstrated production recovery.
+Check [terminal compatibility](docs/evidence-contract.md#terminal-diagnostic-compatibility)
+before presenting claims. Assign warnings and interruptions together,
+respect per-reference checks of shared bodies and preserve unrelated
+details. Bounded attribution can leave ambiguous details unverified.
+Test disconnected groups as well as combinations in one group.
 
-Next: verify the [route PR](https://github.com/daryll-swer/ip-geofeed/pulls?q=is%3Apr+head%3Afix%2Fconsistent-route-diagnostics)
-and both production workflows before changing input or URL diagnostics.
+Terminal checks: 603 tests including all 573 prior identities. Strict
+checks passed; advisory production Any diagnostics unchanged at 23.
+Independent enumeration agreed on 1,704 delegated and 1,440 publication
+examples. Eight isolated guard removals failed their intended checks.
+Ten /31 replays through both receivers with a simulated writer kept
+the two unrelated details in either order under attribution pressure.
+These finite cases do not prove every assignment or remote observation.
+
+Next: verify protected CI and the read-only audit, then inspect the
+accepted reports, endpoints and publisher before producer changes.
+
 Each step requires independent review, protected CI and production
 verification on its accepted revision before the next deployment.
 Record evidence on each PR. Reproduce any new defect, retain a regression

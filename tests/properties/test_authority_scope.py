@@ -115,7 +115,7 @@ class RevisionScopeTests(RevisionScopeFixture):
                         )
 
     def test_receivers_qualify_refusals_disproved_by_accepted_inputs(self) -> None:
-        sibling = {"stage": "input", "severity": "warning", "code": "omitted-fields"}
+        sibling = {"stage": "input", "severity": "warning", "code": "input-advisory"}
         audit = _input_refusal("audit", 1, "candidate-delegation-conflict", sibling=sibling)
         publication = _input_refusal("publication", 2, "candidate-scope-limit", sibling=sibling)
         reports: tuple[tuple[wire.Mode, int, wire.Object], ...] = (
@@ -153,7 +153,7 @@ class RevisionScopeTests(RevisionScopeFixture):
                     )
                 adapter_lines = "\n".join(call.args[0] for call in diagnostics.call_args_list)
                 self.assertEqual(adapter_lines.count("unverified detail"), 2 if bounded else 0)
-                self.assertEqual(adapter_lines.count("`omitted-fields`"), 2 if bounded else 0)
+                self.assertEqual(adapter_lines.count("`input-advisory`"), 2 if bounded else 0)
                 self.assertNotIn("`candidate-", adapter_lines)
                 client = Mock()
                 client.find.return_value = _OPEN
@@ -172,7 +172,7 @@ class RevisionScopeTests(RevisionScopeFixture):
                 self.assertEqual(body.count("`authority-scope-mismatch`"), 2 if bounded else 0)
                 self.assertNotIn("`candidate-delegation-conflict`", body)
                 self.assertEqual(body.count("`candidate-scope-limit`"), 0 if bounded else 1)
-                self.assertEqual(body.count("`omitted-fields`"), 2)
+                self.assertEqual(body.count("`input-advisory`"), 2)
 
     def test_receivers_require_exact_candidate_refusal_work_and_skips(self) -> None:
         modes: tuple[wire.Mode, ...] = ("audit", "publication")

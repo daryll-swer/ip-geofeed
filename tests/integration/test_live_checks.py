@@ -7,6 +7,7 @@ import subprocess
 import sys
 import time
 
+from ip_geofeed.domain.networks import network
 from ip_geofeed.domain.reports import (
     REPORT_EXIT,
     Report,
@@ -163,7 +164,7 @@ class LiveChecksTests(LiveChecksFixture):
         complete_work(report, "input")
         complete_work(report, "currency")
         complete_discovery(report, 0, 0)
-        report.add("authority", "failure", "delegated-reference-missing")
+        report.add("authority", "failure", "leased-reference-missing", network("8.8.8.0/24"))
         report.skip("publication", StageReason.AUTHORITY_BLOCKED)
         publication = line(report.document())
         self.reply("audit", audit)

@@ -77,6 +77,16 @@ work. Do not infer correctness from matching totals or a truncation
 marker. The [receipt controls](tests/properties/test_receipt_consistency.py)
 exercise contradictory attributions and neighbouring valid cases.
 
+Trace [terminal outcomes](docs/evidence-contract.md#terminal-diagnostic-compatibility)
+to the producer that can establish them: `operations/publication.py`
+for input exits, `authority/discovery.py` for a registration cell,
+`operations/audit.py` for a grouped fetch and
+`publication/verification.py` for the last sweep. Receivers use
+`evidence/terminal_findings.py` for input stops and URL assignments,
+and `evidence/validation.py` for the accepted partition bounds.
+They must not rerun those operations or let issue formatting decide
+which evidence is compatible.
+
 [ADR 0016](docs/adr/0016-publication-integrity.md) binds both local
 publication inputs to the event commit. Managed comparisons use full
 responses, not cached bodies. The first polling phase yields to
