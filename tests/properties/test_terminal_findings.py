@@ -13,15 +13,11 @@ from ip_geofeed.domain.execution import Disposition, Work
 from ip_geofeed.domain.findings import Finding
 from ip_geofeed.domain.networks import network
 from ip_geofeed.domain.obligations import InputObligations
-from ip_geofeed.evidence import operation_findings
+from ip_geofeed.evidence import registration
+from ip_geofeed.evidence.decoding import decode_report
 from ip_geofeed.evidence.receipts import GroupSelection, Receipts
 from ip_geofeed.evidence.terminal_findings import disputed_group_findings
-from ip_geofeed.evidence.validation import (
-    _terminal_disputes,
-    decode_report,
-    terminal_finding_problem,
-    verified_findings,
-)
+from ip_geofeed.evidence.validation import assess_report
 from ip_geofeed.github import issues
 from tests.reference.terminal_findings import (
     FeedRole,
@@ -182,7 +178,7 @@ class TerminalFindingsTests(unittest.TestCase):
     ) -> None:
         status = {"pass": 0, "warning": 0, "failure": 1, "incomplete": 2}[str(document["outcome"])]
         with self.assertRaises(ValueError):
-            live_checks._report(
+            live_checks._validated_report(
                 wire.child_output(wire.encode(document)),
                 mode,
                 wire.REVISION,
@@ -268,7 +264,7 @@ class TerminalFindingsTests(unittest.TestCase):
                 with self.subTest(mode=mode, prefix=prefix):
                     if prefix in (None, "no-note"):
                         self.assertEqual(
-                            live_checks._report(
+                            live_checks._validated_report(
                                 wire.child_output(wire.encode(document)),
                                 mode,
                                 wire.REVISION,
@@ -276,7 +272,7 @@ class TerminalFindingsTests(unittest.TestCase):
                                 obligations=wire.MANAGED_OBLIGATIONS,
                                 audit_window=wire.ATTEMPT,
                                 run=wire.BINDING,
-                            ),
+                            ).line,
                             wire.forwarded(document),
                         )
                         pair = {
@@ -756,14 +752,14 @@ class TerminalFindingsTests(unittest.TestCase):
             self.assert_handoff("publication", doc, inputs, (*named, *opaque, loss), invalid=True)
             # One class-count probe proves the stop conflict without testing
             # the two interchangeable interruptions separately.
-            with patch.object(operation_findings, "_REGISTRATION_SUBSETS", 1):
+            with patch.object(registration, "_REGISTRATION_SUBSETS", 1):
                 self.assert_handoff(
                     "publication", doc, inputs, (*named, *opaque, loss), invalid=True
                 )
             for limit in ("_REGISTRATION_SUBSETS", "_REGISTRATION_PROBES"):
                 with (
                     self.subTest(limit=limit, reverse=reverse),
-                    patch.object(operation_findings, limit, 0),
+                    patch.object(registration, limit, 0),
                 ):
                     self.assert_handoff(
                         "publication", doc, inputs, (*named, *opaque, loss), invalid=True
@@ -803,10 +799,10 @@ class TerminalFindingsTests(unittest.TestCase):
             for order in ((0, 1, 2), (2, 1, 0)):
                 with self.subTest(left=left, right=right, order=order):
                     self.assertEqual(
-                        operation_findings._conflict_regions(limits, order, fits, 256),
+                        registration._conflict_regions(limits, order, fits, 256),
                         (expected, frozenset()),
                     )
-                    proved, pending = operation_findings._conflict_regions(limits, order, fits, 3)
+                    proved, pending = registration._conflict_regions(limits, order, fits, 3)
                     self.assertLessEqual(proved, expected)
                     self.assertLessEqual(expected - proved, pending)
 
@@ -829,7 +825,7 @@ class TerminalFindingsTests(unittest.TestCase):
 
             with self.subTest(calls=calls):
                 self.assertEqual(
-                    operation_findings._conflict_regions(limits, order, bounded, 256), expected
+                    registration._conflict_regions(limits, order, bounded, 256), expected
                 )
 
     def test_conflict_directed_search_discards_covered_pending_regions(self) -> None:
@@ -848,7 +844,7 @@ class TerminalFindingsTests(unittest.TestCase):
             with self.subTest(visits=visits):
                 calls.clear()
                 self.assertEqual(
-                    operation_findings._conflict_regions(limits, order, fits, visits),
+                    registration._conflict_regions(limits, order, fits, visits),
                     (frozenset(range(4)), frozenset(unresolved)),
                 )
                 self.assertEqual(len(calls), checks)
@@ -856,9 +852,9 @@ class TerminalFindingsTests(unittest.TestCase):
         # The reproducer isolates region bookkeeping; with both ceilings
         # at seven, there really are unexamined alternatives.
         calls.clear()
-        cached = operation_findings._cached_probe(fits, iter((True,) * 7), {(0,) * 5: True})
+        cached = registration._cached_probe(fits, iter((True,) * 7), {(0,) * 5: True})
         self.assertEqual(
-            operation_findings._conflict_regions(limits, order, cached, 7),
+            registration._conflict_regions(limits, order, cached, 7),
             (frozenset({0, 1}), frozenset({2, 3, 4})),
         )
         self.assertEqual(len(calls), 7)
@@ -901,7 +897,7 @@ class TerminalFindingsTests(unittest.TestCase):
                 )
                 report = decode_report(wire.encode(doc), mode, wire.REVISION)
                 self.assertEqual(
-                    terminal_finding_problem(report, scope),
+                    assess_report(report, scope).terminal_problem,
                     "terminal-finding-contradiction" if conflict else None,
                 )
 
@@ -930,12 +926,12 @@ class TerminalFindingsTests(unittest.TestCase):
             )
             with (
                 self.subTest(reverse=reverse, budget=budget),
-                patch.object(operation_findings, budget, 0),
+                patch.object(registration, budget, 0),
             ):
                 self.assert_handoff("publication", doc, scope, rows[2:], invalid=True)
                 report = decode_report(wire.encode(doc), "publication", wire.REVISION)
                 self.assertEqual(
-                    terminal_finding_problem(report, scope), "terminal-finding-unverified"
+                    assess_report(report, scope).terminal_problem, "terminal-finding-unverified"
                 )
 
     def test_mismatched_scope_joins_eligibility_and_receipt_incidence_against_oracle(self) -> None:
@@ -1025,7 +1021,7 @@ class TerminalFindingsTests(unittest.TestCase):
                     report = decode_report(wire.encode(doc), "publication", wire.REVISION)
                     with self.subTest(shared=shared, classes=classes, reverse=reverse, rows=rows):
                         self.assertCountEqual(
-                            [f.document() for f in verified_findings(report, scope)],
+                            [f.document() for f in assess_report(report, scope).findings],
                             [row for i, row in enumerate(rows) if i not in expected],
                         )
 
@@ -1097,7 +1093,7 @@ class TerminalFindingsTests(unittest.TestCase):
                 )
                 if count == 8:
                     for limit in ("_REGISTRATION_SUBSETS", "_REGISTRATION_PROBES"):
-                        with patch.object(operation_findings, limit, 0):
+                        with patch.object(registration, limit, 0):
                             self.assert_handoff("publication", doc, None, earlier, invalid=True)
 
     def test_bound_opaque_stops_survive_independent_covering_lease_conflicts(self) -> None:
@@ -1242,7 +1238,7 @@ class TerminalFindingsTests(unittest.TestCase):
                 if budget is None:
                     self.assert_handoff(mode, doc, scope, kept, invalid=True)
                 else:
-                    with patch.object(operation_findings, budget, 0):
+                    with patch.object(registration, budget, 0):
                         self.assert_handoff(mode, doc, scope, kept, invalid=True)
 
     def test_receiptless_stop_reuse_agrees_with_shared_partition_assignments(self) -> None:
@@ -1287,7 +1283,7 @@ class TerminalFindingsTests(unittest.TestCase):
                 self.assertCountEqual(
                     [
                         f.document()
-                        for f in verified_findings(report, scope)
+                        for f in assess_report(report, scope).findings
                         if f.code != "receipt-evidence-unavailable"
                     ],
                     [row for i, row in enumerate(rows) if i not in expected],
@@ -1339,7 +1335,7 @@ class TerminalFindingsTests(unittest.TestCase):
                 if budget is None:
                     self.assert_handoff("publication", doc, scope, kept, invalid=True)
                 else:
-                    with patch.object(operation_findings, budget, 0):
+                    with patch.object(registration, budget, 0):
                         self.assert_handoff("publication", doc, scope, kept, invalid=True)
 
     def test_receiptless_opaque_stop_slack_requires_pending_work(self) -> None:
@@ -1356,7 +1352,7 @@ class TerminalFindingsTests(unittest.TestCase):
             report = decode_report(wire.unprojectable(doc), "publication", wire.REVISION)
             with (
                 self.subTest(pending=pending, reverse=reverse, exhausted=exhausted),
-                patch.object(operation_findings, "_REGISTRATION_SUBSETS", 0 if exhausted else 256),
+                patch.object(registration, "_REGISTRATION_SUBSETS", 0 if exhausted else 256),
             ):
                 problem = (
                     None
@@ -1365,8 +1361,8 @@ class TerminalFindingsTests(unittest.TestCase):
                     if exhausted
                     else "terminal-finding-contradiction"
                 )
-                self.assertEqual(terminal_finding_problem(report, scope), problem)
-                kept = {finding.code for finding in verified_findings(report, scope)}
+                self.assertEqual(assess_report(report, scope).terminal_problem, problem)
+                kept = {finding.code for finding in assess_report(report, scope).findings}
                 self.assertEqual(kept.intersection(codes), set(codes) if pending == 2 else set())
 
     def test_opaque_pending_conflict_keeps_separate_aggregate_support_under_exhaustion(
@@ -1404,7 +1400,7 @@ class TerminalFindingsTests(unittest.TestCase):
             stages["publication"] = wire.execution("skipped", "authority-blocked", None, 0, 0)
             with (
                 self.subTest(pending=pending, reverse=reverse, forced=forced),
-                patch.object(operation_findings, "_REGISTRATION_PROBES", 0 if forced else 4096),
+                patch.object(registration, "_REGISTRATION_PROBES", 0 if forced else 4096),
             ):
                 self.assert_handoff("publication", doc, None, earlier, invalid=True)
 
@@ -1488,7 +1484,7 @@ class TerminalFindingsTests(unittest.TestCase):
                 with self.subTest(slots=slots, shape=shape, reverse=reverse):
                     report = decode_report(wire.encode(doc), "publication", wire.REVISION)
                     self.assertCountEqual(
-                        [f.document() for f in verified_findings(report, None)], expected
+                        [f.document() for f in assess_report(report, None).findings], expected
                     )
 
     def test_unbound_mixed_registration_classes_agree_with_assignment_oracle(self) -> None:
@@ -1541,7 +1537,7 @@ class TerminalFindingsTests(unittest.TestCase):
             ):
                 report = decode_report(wire.encode(doc), "publication", wire.REVISION)
                 self.assertCountEqual(
-                    [f.document() for f in verified_findings(report, None)],
+                    [f.document() for f in assess_report(report, None).findings],
                     [row for i, row in enumerate(rows) if i not in conflict],
                 )
 
@@ -1603,7 +1599,7 @@ class TerminalFindingsTests(unittest.TestCase):
                 self.assert_handoff("publication", doc, None, (denial,), invalid=True)
                 report = decode_report(wire.encode(doc), "publication", wire.REVISION)
                 self.assertEqual(
-                    terminal_finding_problem(report, None), "terminal-finding-contradiction"
+                    assess_report(report, None).terminal_problem, "terminal-finding-contradiction"
                 )
 
     def test_unbound_stop_pressure_respects_spare_slots_and_earlier_cell_sharing(self) -> None:
@@ -1642,8 +1638,8 @@ class TerminalFindingsTests(unittest.TestCase):
             stages["publication"] = wire.execution("skipped", "authority-blocked", None, 0, 0)
             with (
                 self.subTest(kind=kind, spare=spare, reverse=reverse, forced=forced),
-                patch.object(operation_findings, "_REGISTRATION_SUBSETS", 0 if forced else 256),
-                patch.object(operation_findings, "_REGISTRATION_PROBES", 0 if forced else 4096),
+                patch.object(registration, "_REGISTRATION_SUBSETS", 0 if forced else 256),
+                patch.object(registration, "_REGISTRATION_PROBES", 0 if forced else 4096),
             ):
                 self.assert_handoff(
                     "publication",
@@ -1675,7 +1671,7 @@ class TerminalFindingsTests(unittest.TestCase):
                 )
                 if count == 8 and related:
                     for limit in ("_REGISTRATION_SUBSETS", "_REGISTRATION_PROBES"):
-                        with patch.object(operation_findings, limit, 0):
+                        with patch.object(registration, limit, 0):
                             self.assert_handoff("publication", doc, None, denials[1:], invalid=True)
 
     def test_unbound_heterogeneous_receipt_pool_retains_its_independent_note(self) -> None:
@@ -1772,11 +1768,11 @@ class TerminalFindingsTests(unittest.TestCase):
         for exhausted in (False, True):
             with (
                 self.subTest(exhausted=exhausted),
-                patch.object(operation_findings, "_REGISTRATION_SUBSETS", 1 if exhausted else 256),
+                patch.object(registration, "_REGISTRATION_SUBSETS", 1 if exhausted else 256),
             ):
                 report = decode_report(wire.encode(doc), "publication", wire.REVISION)
                 self.assertEqual(
-                    terminal_finding_problem(report, scope),
+                    assess_report(report, scope).terminal_problem,
                     "terminal-finding-unverified"
                     if exhausted
                     else "terminal-finding-contradiction",
@@ -1792,9 +1788,11 @@ class TerminalFindingsTests(unittest.TestCase):
             )
             report = decode_report(wire.unprojectable(doc), "publication", wire.REVISION)
             with self.subTest(attempted=attempted):
-                self.assertEqual(terminal_finding_problem(report, None) is not None, attempted == 0)
                 self.assertEqual(
-                    any(f.code == note["code"] for f in verified_findings(report, None)),
+                    assess_report(report, None).terminal_problem is not None, attempted == 0
+                )
+                self.assertEqual(
+                    any(f.code == note["code"] for f in assess_report(report, None).findings),
                     bool(attempted),
                 )
         rows = (
@@ -1808,7 +1806,9 @@ class TerminalFindingsTests(unittest.TestCase):
             )
             report = decode_report(wire.unprojectable(doc), "publication", wire.REVISION)
             with self.subTest(attempted=attempted):
-                self.assertEqual(terminal_finding_problem(report, None) is not None, attempted == 1)
+                self.assertEqual(
+                    assess_report(report, None).terminal_problem is not None, attempted == 1
+                )
 
     def test_opaque_covering_lease_claims_need_distinct_eligible_queries(self) -> None:
         labels = ("8.8.8.0/24", "10.0.0.0/24", "10.0.1.0/24")
@@ -1860,7 +1860,7 @@ class TerminalFindingsTests(unittest.TestCase):
                     self.assertCountEqual(
                         [
                             f.document()
-                            for f in verified_findings(report, inputs)
+                            for f in assess_report(report, inputs).findings
                             if f.code in codes
                         ],
                         kept,
@@ -2033,7 +2033,7 @@ class TerminalFindingsTests(unittest.TestCase):
             ):
                 report = decode_report(raw, mode, wire.REVISION)
                 self.assertCountEqual(
-                    [f.document() for f in verified_findings(report, inputs)], (*kept, missing)
+                    [f.document() for f in assess_report(report, inputs).findings], (*kept, missing)
                 )
                 if cohort == roles[:3]:
                     other: wire.Mode = "audit" if mode == "publication" else "publication"
@@ -2169,7 +2169,7 @@ class TerminalFindingsTests(unittest.TestCase):
             ):
                 decoded = decode_report(wire.encode(doc), mode, wire.REVISION)
                 self.assertCountEqual(
-                    [f.document() for f in verified_findings(decoded, inputs)], kept
+                    [f.document() for f in assess_report(decoded, inputs).findings], kept
                 )
                 if first == 0 and second in (0, 1):
                     self.assert_handoff(mode, doc, inputs, kept, invalid=conflict)
@@ -2424,7 +2424,7 @@ class TerminalFindingsTests(unittest.TestCase):
         raw = wire.encode(document)
         status = {"failure": 1, "incomplete": 2, "warning": 0}[str(document["outcome"])]
         with patch.object(live_checks, "_stderr") as diagnostics:
-            forwarded = live_checks._report(
+            forwarded = live_checks._validated_report(
                 wire.child_output(raw),
                 mode,
                 wire.REVISION,
@@ -2432,11 +2432,11 @@ class TerminalFindingsTests(unittest.TestCase):
                 obligations=inputs,
                 audit_window=wire.ATTEMPT,
                 run=wire.BINDING,
-            )
+            ).line
         self.assertEqual(forwarded, wire.forwarded(document))
         received = decode_report(forwarded, mode, wire.REVISION, run=wire.BINDING)
         self.assertCountEqual(
-            [finding.document() for finding in verified_findings(received, inputs)], kept
+            [finding.document() for finding in assess_report(received, inputs).findings], kept
         )
         other_mode: wire.Mode = "publication" if mode == "audit" else "audit"
         count = len(inputs.required_prefixes) if inputs is not None else 1
@@ -2664,7 +2664,7 @@ class TerminalFindingsTests(unittest.TestCase):
                 doc["findings"] = list(reversed(rows))
                 decoded = decode_report(wire.encode(doc), "audit", wire.REVISION)
                 self.assertCountEqual(
-                    [f.document() for f in verified_findings(decoded, _inputs(prefixes))],
+                    [f.document() for f in assess_report(decoded, _inputs(prefixes)).findings],
                     [row for i, row in enumerate(rows) if i not in disputes],
                 )
 
@@ -2791,11 +2791,11 @@ class TerminalFindingsTests(unittest.TestCase):
                             )
                             report = decode_report(wire.encode(doc), "audit", wire.REVISION)
                             self.assertEqual(
-                                terminal_finding_problem(report, inputs),
+                                assess_report(report, inputs).terminal_problem,
                                 "terminal-finding-contradiction" if disputes else None,
                             )
                             self.assertCountEqual(
-                                [f.document() for f in verified_findings(report, inputs)], kept
+                                [f.document() for f in assess_report(report, inputs).findings], kept
                             )
 
     def test_feed_representative_budget_qualifies_only_the_unresolved_component(self) -> None:
@@ -2829,7 +2829,7 @@ class TerminalFindingsTests(unittest.TestCase):
             "incomplete", "work-incomplete", 11, 11, 9
         )
         report = decode_report(wire.encode(doc), "audit", wire.REVISION)
-        disputes = _terminal_disputes(report, inputs)
+        disputes = assess_report(report, inputs).terminal_disputes
         self.assertCountEqual(
             [f.document() for f in disputes.incompatible], (*deadlines, early, *small)
         )
@@ -2910,7 +2910,7 @@ class TerminalFindingsTests(unittest.TestCase):
                 )
                 decoded = decode_report(wire.encode(doc), mode, wire.REVISION)
                 self.assertCountEqual(
-                    [finding.document() for finding in verified_findings(decoded, inputs)],
+                    [finding.document() for finding in assess_report(decoded, inputs).findings],
                     expected,
                 )
 
@@ -2999,7 +2999,8 @@ class TerminalFindingsTests(unittest.TestCase):
                         doc = _frame("publication", (2,) * count, links, (3,) * count, ordered)
                         decoded = decode_report(wire.encode(doc), "publication", wire.REVISION)
                         self.assertCountEqual(
-                            [f.document() for f in verified_findings(decoded, inputs)], retained
+                            [f.document() for f in assess_report(decoded, inputs).findings],
+                            retained,
                         )
 
     def test_overlapping_publication_reservations_against_joint_oracle(self) -> None:
@@ -3068,11 +3069,12 @@ class TerminalFindingsTests(unittest.TestCase):
                                     wire.encode(doc), "publication", wire.REVISION
                                 )
                                 self.assertEqual(
-                                    terminal_finding_problem(report, inputs),
+                                    assess_report(report, inputs).terminal_problem,
                                     "terminal-finding-contradiction" if disputes else None,
                                 )
                                 self.assertCountEqual(
-                                    [f.document() for f in verified_findings(report, inputs)], kept
+                                    [f.document() for f in assess_report(report, inputs).findings],
+                                    kept,
                                 )
 
     def test_mixed_attribution_budget_does_not_reject_a_feasible_full_report(self) -> None:
@@ -3098,7 +3100,7 @@ class TerminalFindingsTests(unittest.TestCase):
             with self.subTest(reversed=order != rows):
                 doc = _frame("publication", (2,) * len(prefixes), links, (3,) * len(links), order)
                 report = decode_report(wire.encode(doc), "publication", wire.REVISION)
-                disputes = _terminal_disputes(report, inputs)
+                disputes = assess_report(report, inputs).terminal_disputes
                 self.assertCountEqual([f.document() for f in disputes.incompatible], competing)
                 self.assertCountEqual(
                     [f.document() for f in disputes.unverified], (mismatch, *warnings)
@@ -3138,7 +3140,7 @@ class TerminalFindingsTests(unittest.TestCase):
                         )
                     else:
                         with self.assertRaises(ValueError):
-                            live_checks._report(
+                            live_checks._validated_report(
                                 wire.child_output(wire.encode(doc)),
                                 mode,
                                 wire.REVISION,
@@ -3168,7 +3170,7 @@ class TerminalFindingsTests(unittest.TestCase):
                             mode, (4 if stage == "authority" else 2,), ((0,),), (2,), (fake,)
                         )
                         with self.assertRaises(ValueError):
-                            live_checks._report(
+                            live_checks._validated_report(
                                 wire.child_output(wire.encode(doc)),
                                 mode,
                                 wire.REVISION,
@@ -3219,7 +3221,7 @@ class TerminalFindingsTests(unittest.TestCase):
                         patch.object(live_checks, "_stderr") as output,
                         self.assertRaises(ValueError),
                     ):
-                        live_checks._report(
+                        live_checks._validated_report(
                             wire.child_output(wire.encode(audit)),
                             "audit",
                             wire.REVISION,
@@ -3232,7 +3234,7 @@ class TerminalFindingsTests(unittest.TestCase):
                     self.assertNotIn("`omitted-fields`", lines)
                 decoded = decode_report(wire.encode(audit), "audit", wire.REVISION)
                 self.assertCountEqual(
-                    [f.document() for f in verified_findings(decoded, inputs)],
+                    [f.document() for f in assess_report(decoded, inputs).findings],
                     delegated if bad else findings,
                 )
                 if not bad:

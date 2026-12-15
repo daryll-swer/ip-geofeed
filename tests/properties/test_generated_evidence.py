@@ -23,8 +23,10 @@ from hypothesis.stateful import (
 
 from ip_geofeed.domain.common import object_fields
 from ip_geofeed.domain.reports import Report, StageReason
+from ip_geofeed.evidence.decoding import decode_report
 from ip_geofeed.evidence.encoding import finalise_report
-from ip_geofeed.github import issues, reporting
+from ip_geofeed.evidence.validation import assess_report
+from ip_geofeed.github import issues
 from tests.reference import execution, obligations, recovery
 from tests.reference.execution import Event
 from tests.support import wire
@@ -172,20 +174,18 @@ class GeneratedEvidenceTests(unittest.TestCase):
             document = snapshot(mode, model, result)
             raw = wire.encode(document)
             self.assertEqual(
-                live_checks._report(
+                live_checks._validated_report(
                     wire.child_output(raw),
                     mode,
                     wire.REVISION,
                     0,
                     obligations=inputs,
                     audit_window=wire.ATTEMPT,
-                ),
+                ).line,
                 raw,
             )
             self.assertIsNone(
-                reporting.authority_scope_problem(
-                    reporting.decode_report(raw, mode, wire.REVISION), inputs
-                )
+                assess_report(decode_report(raw, mode, wire.REVISION), inputs).scope_problem
             )
 
     def test_generated_routing_contradictions_cannot_be_hidden_by_rpki_totals(self) -> None:
@@ -227,7 +227,7 @@ class GeneratedEvidenceTests(unittest.TestCase):
         )
 
         def forward() -> str:
-            return live_checks._report(
+            return live_checks._validated_report(
                 wire.child_output(raw),
                 "audit",
                 wire.REVISION,
@@ -235,7 +235,7 @@ class GeneratedEvidenceTests(unittest.TestCase):
                 obligations=wire.OBLIGATIONS,
                 audit_window=wire.ATTEMPT,
                 run=wire.BINDING,
-            )
+            ).line
 
         if adapter_valid:
             self.assertEqual(forward(), wire.forwarded(document))
@@ -395,21 +395,21 @@ class GeneratedEvidenceTests(unittest.TestCase):
             clean = wire.encode(original[mode])
             mutated = _optimistic_report(mode, scope, changed)
             self.assertEqual(
-                live_checks._report(
+                live_checks._validated_report(
                     wire.child_output(clean),
                     mode,
                     wire.REVISION,
                     0,
                     obligations=inputs,
                     audit_window=wire.ATTEMPT,
-                ),
+                ).line,
                 clean,
             )
             # These are well-formed lies about complete partition coverage;
             # only a collision without its failure finding fails decoding.
             error = ValueError if changed.collisions else live_checks._ScopeError
             with self.assertRaises(error):
-                live_checks._report(
+                live_checks._validated_report(
                     wire.child_output(wire.encode(mutated)),
                     mode,
                     wire.REVISION,
@@ -430,9 +430,7 @@ class GeneratedEvidenceTests(unittest.TestCase):
             )
             self.assertEqual(verdict.decision, "invalid-evidence")
         verified = [
-            reporting.decode_report(
-                wire.forwarded(original[mode]), mode, wire.REVISION, run=wire.BINDING
-            )
+            decode_report(wire.forwarded(original[mode]), mode, wire.REVISION, run=wire.BINDING)
             for mode in MODES
         ]
         self.assertEqual(

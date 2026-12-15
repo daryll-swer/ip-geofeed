@@ -65,6 +65,18 @@ cached covering-lease lookup. Distinguish mutually exclusive outcomes
 from separate subranges, using the [operation identities](../evidence-contract.md#one-operation-one-interruption).
 This qualifies retained diagnostics; it adds no network checks.
 
+### Clarification: one assessment per receiver
+
+Previously the publisher checked a report, then recomputed the
+support for individual findings while formatting an issue. A change
+to one path could put the message at odds with the decision. Replace
+that second calculation with a [single assessment](../evidence-contract.md#receiver-assessment)
+of each report against this receiver's inputs. Keep simultaneous
+problems and supported detail together. This is not a cache: the
+publisher must still establish its own scope and run identity.
+Currency and issue selection can change after assessment and must
+still be checked before a write.
+
 ## Size and failure behaviour
 
 Keep the [handoff limits](0008-live-reports.md). Separate Base64 fields

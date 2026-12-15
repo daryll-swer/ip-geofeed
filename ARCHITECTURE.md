@@ -70,9 +70,26 @@ logical work, `domain/findings.py` defines diagnostic vocabulary and
 verdict. `domain/retention.py` owns the rules for removing optional
 detail during collection and fitting. `evidence/receipts.py` defines
 public records. `evidence/encoding.py` projects actual identities and
-fits the final line; `evidence/validation.py` checks untrusted claims
-and derives the outcome without calling the producer's outcome logic.
-Keep authenticated operations out of these modules.
+fits the final line. Receivers share the packed format and commitments
+in `evidence/receipts.py`, not the producer's projection, retention
+or verdict. The adapter also acts as a producer when recording its
+own confirmed supersession; that path cannot authorise a write.
+Keep authenticated operations out of the evidence modules.
+
+Follow one [receiver assessment](docs/evidence-contract.md#receiver-assessment)
+through the following steps in `evidence/`:
+
+1. `decoding.py` checks the wire shape and expected binding. It calls
+   `execution_checks.py` for finding rules, prerequisites, consistency
+   with work and independent outcome reconstruction.
+2. `validation.py::assess_report` takes that decoded value and this
+   receiver's accepted inputs. `corroboration.py` indexes selections
+   against policy partitions and checks capacity and scope. An
+   unavailable policy is not an empty policy.
+3. The assessment keeps the report, separate scope, routing and
+   terminal problems and the supported findings. `github/reporting.py`
+   renders it without another decision. `github/issues.py` alone
+   combines the two modes with current workflow and issue state.
 
 Corroborate disposition and diagnostic severity even for single-item
 work. Do not infer correctness from matching totals or a truncation
@@ -85,8 +102,10 @@ and request interruptions. This is separate from checking whether a
 specific receipt supports a claim. A permitted severity is not proof
 that the operation ran. `evidence/operation_findings.py` checks
 single-operation stops, joint registration demand and covering-lease
-consistency. Derive eligible queries from trusted scope, not from
-the number or order of claims. The audit
+consistency. `evidence/registration.py` allocates the claims to
+eligible queries and receipt slots under bounded search. Derive
+query eligibility from trusted scope, not the number or order of
+claims. The audit
 shares one `authority/evidence.py` result cache across route validation
 and discovery. Never combine cache evidence across modes.
 
@@ -96,7 +115,7 @@ for input exits, `authority/discovery.py` for a registration cell,
 `operations/audit.py` for a grouped fetch and
 `publication/verification.py` for the last sweep. Receivers use
 `evidence/terminal_findings.py` for input stops and URL assignments,
-and `evidence/validation.py` for the accepted partition bounds.
+and `evidence/corroboration.py` for the accepted partition bounds.
 They must not rerun those operations or let issue formatting decide
 which evidence is compatible.
 
@@ -123,7 +142,7 @@ evaluation. Cache metadata can affect the wait, never the byte verdict.
 
 PRs run only the audit. On trusted main events the [workflow adapter](tools/live_checks.py) receives a read-only token. It checks the fixed main ref against the event SHA on demand. The audit and publication processes receive neither the credential nor the job output file path. Only publication can request a fresh verdict over an inherited socket. Local verification uses public reads. See [ADR 0011](docs/adr/0011-publication-currency.md) for budgets and failure handling.
 
-The two live operations emit [version 4 JSON](docs/evidence-contract.md) on stdout. The adapter checks the current invocation and exit status before passing each trusted result as a separate job output. It never reads a persisted report. The adapter and the privileged publisher each apply the [report validator](src/ip_geofeed/evidence/validation.py) to untrusted JSON. Only the publisher receives issue credentials. A process exit of zero alone cannot establish recovery.
+The two live operations emit [version 4 JSON](docs/evidence-contract.md) on stdout. The adapter checks the current invocation and exit status before passing each stamped result as a separate job output. It never reads a persisted report. The adapter and the privileged publisher each apply the [report validator](src/ip_geofeed/evidence/validation.py) to untrusted JSON. Only the publisher receives issue credentials. A process exit of zero alone cannot establish recovery.
 
 [Report](src/ip_geofeed/domain/reports.py) tracks plans, attempts,
 conclusive results and their diagnostic support. Rediscovery resets

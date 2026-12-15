@@ -11,8 +11,8 @@ from unittest.mock import Mock, patch
 
 from ip_geofeed.domain.observations import EvaluationWindow
 from ip_geofeed.domain.reports import RunBinding
+from ip_geofeed.evidence.validation import validate_report
 from ip_geofeed.github.issues import TrackingIssue, update
-from ip_geofeed.github.reporting import validate_report
 from ip_geofeed.networking.deadlines import FetchError
 from tests.support.wire import (
     ATTEMPT,
@@ -78,13 +78,13 @@ class EvidenceV3Tests(unittest.TestCase):
         self.assertEqual(validate_report(raw, mode, REVISION), outcome)
         frame = child_output(raw)
         self.assertEqual(
-            live_checks._report(
+            live_checks._validated_report(
                 frame, mode, REVISION, code, obligations=OBLIGATIONS, audit_window=window
-            ),
+            ).line,
             raw,
         )
         with self.assertRaises(ValueError):
-            live_checks._report(
+            live_checks._validated_report(
                 frame,
                 mode,
                 REVISION,
@@ -99,7 +99,7 @@ class EvidenceV3Tests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid report"):
             validate_report(raw, mode, REVISION)
         with self.assertRaises(ValueError):
-            live_checks._report(
+            live_checks._validated_report(
                 child_output(raw),
                 mode,
                 REVISION,
@@ -427,7 +427,7 @@ class EvidenceV3Tests(unittest.TestCase):
                     stamped = forwarded(document, stamp)
                     self.assertEqual(validate_report(child, mode, REVISION), "pass")
                     self.assertEqual(
-                        live_checks._report(
+                        live_checks._validated_report(
                             child_output(child),
                             mode,
                             REVISION,
@@ -435,12 +435,12 @@ class EvidenceV3Tests(unittest.TestCase):
                             obligations=OBLIGATIONS,
                             audit_window=ATTEMPT,
                             run=binding,
-                        ),
+                        ).line,
                         stamped,
                     )
                     self.assertEqual(validate_report(stamped, mode, REVISION, run=binding), "pass")
                     with self.assertRaises(ValueError):
-                        live_checks._report(
+                        live_checks._validated_report(
                             child_output(stamped),
                             mode,
                             REVISION,
@@ -511,19 +511,19 @@ class EvidenceV3Tests(unittest.TestCase):
             with self.subTest(window=window):
                 if valid:
                     self.assertEqual(
-                        live_checks._report(
+                        live_checks._validated_report(
                             frame,
                             "audit",
                             REVISION,
                             0,
                             obligations=OBLIGATIONS,
                             audit_window=window,
-                        ),
+                        ).line,
                         raw,
                     )
                 else:
                     with self.assertRaises(ValueError):
-                        live_checks._report(
+                        live_checks._validated_report(
                             frame,
                             "audit",
                             REVISION,

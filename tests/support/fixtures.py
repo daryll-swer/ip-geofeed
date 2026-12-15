@@ -25,9 +25,11 @@ from ip_geofeed.domain.reports import (
     StageState,
 )
 from ip_geofeed.domain.retention import discard_optional
+from ip_geofeed.evidence.decoding import decode_report
 from ip_geofeed.evidence.encoding import finalise_report
+from ip_geofeed.evidence.validation import assess_report
 from ip_geofeed.github.issues import Current, IssueAction, Issues, update
-from ip_geofeed.github.reporting import decode_report, render_issue_lines
+from ip_geofeed.github.reporting import render_issue_lines, render_report_details
 from ip_geofeed.networking.deadlines import Clock, Deadline
 from ip_geofeed.networking.transport import Response
 from tests.reference import execution
@@ -238,5 +240,5 @@ def issue_lines(raw: str, mode: ReportMode, revision: str) -> tuple[bool, list[s
     try:
         report = decode_report(raw, mode, revision)
     except ValueError:
-        report = None
-    return report is not None and report.outcome == "pass", render_issue_lines(report, mode)
+        return False, render_issue_lines(None, mode)
+    return report.outcome == "pass", render_report_details(assess_report(report, None))

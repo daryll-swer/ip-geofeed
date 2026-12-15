@@ -7,7 +7,7 @@ from datetime import timedelta
 from unittest.mock import Mock, patch
 
 from ip_geofeed.domain.observations import EvaluationWindow, ObservationEvidence
-from ip_geofeed.evidence import validation as reporting
+from ip_geofeed.evidence import decoding, execution_checks
 from ip_geofeed.github import issues
 from ip_geofeed.github.currency import MainRefReader
 from ip_geofeed.github.ref_channel import (
@@ -67,7 +67,7 @@ class GuardSensitivityTests(unittest.TestCase):
         self._recover(audit=wire.forwarded(valid))
         self._recover(audit=bad, invalid="audit")
         with self.assertRaisesRegex(ValueError, "missing or invalid report"):
-            live_checks._report(
+            live_checks._validated_report(
                 wire.child_output(wire.encode(impossible)),
                 "audit",
                 wire.REVISION,
@@ -77,7 +77,7 @@ class GuardSensitivityTests(unittest.TestCase):
             )
 
         with patch.object(ObservationEvidence, "__post_init__", return_value=None):
-            stamped = live_checks._report(
+            stamped = live_checks._validated_report(
                 wire.child_output(wire.encode(impossible)),
                 "audit",
                 wire.REVISION,
@@ -85,7 +85,7 @@ class GuardSensitivityTests(unittest.TestCase):
                 obligations=wire.OBLIGATIONS,
                 audit_window=wire.ATTEMPT,
                 run=wire.BINDING,
-            )
+            ).line
             self.assertEqual(stamped, bad)
             self._recover(audit=stamped)
             # The independent work obligation still rejects inconsistent RPKI scope.
@@ -105,7 +105,7 @@ class GuardSensitivityTests(unittest.TestCase):
                 }
                 bad = wire.forwarded({**_AUDIT, "stages": stages})
                 self._recover(audit=bad, invalid="audit")
-                with patch.object(reporting, "_check_route_work", return_value=None):
+                with patch.object(execution_checks, "_check_route_work", return_value=None):
                     self._recover(audit=bad)
                     # Removing the work comparison cannot excuse internally impossible evidence.
                     impossible = wire.count_document(2, 2, 3, 1)
@@ -124,7 +124,7 @@ class GuardSensitivityTests(unittest.TestCase):
         delayed = EvaluationWindow(wire.ATTEMPT.start, wire.EVALUATED + timedelta(hours=2))
 
         def forward(document: wire.Object) -> str:
-            return live_checks._report(
+            return live_checks._validated_report(
                 wire.child_output(wire.encode(document)),
                 "audit",
                 wire.REVISION,
@@ -132,7 +132,7 @@ class GuardSensitivityTests(unittest.TestCase):
                 obligations=wire.OBLIGATIONS,
                 audit_window=wire.ATTEMPT,
                 run=wire.BINDING,
-            )
+            ).line
 
         self._recover(audit=forward(valid), current=lambda: delayed)
         with self.assertRaises(ValueError):
@@ -171,7 +171,7 @@ class GuardSensitivityTests(unittest.TestCase):
         noninteger = wire.forwarded(_PUBLICATION, {"id": wire.BINDING.id, "attempt": True})
         self._recover(publication=prior, invalid="publication")
         # Force only the equality operand to match; schema and integer checks still run.
-        with patch.object(reporting, "RunBinding", return_value=wire.BINDING) as binding:
+        with patch.object(decoding, "RunBinding", return_value=wire.BINDING) as binding:
             self._recover(publication=prior)
             binding.assert_any_call(wire.BINDING.id, 1)
             self._recover(publication=noninteger, invalid="publication")
@@ -193,7 +193,7 @@ class GuardSensitivityTests(unittest.TestCase):
             return session
 
         def forward(session: live_checks._ReferenceSession) -> str:
-            return live_checks._report(
+            return live_checks._validated_report(
                 wire.child_output(wire.encode(_PUBLICATION)),
                 "publication",
                 wire.REVISION,
@@ -201,7 +201,7 @@ class GuardSensitivityTests(unittest.TestCase):
                 obligations=wire.OBLIGATIONS,
                 session=session,
                 run=wire.BINDING,
-            )
+            ).line
 
         # Initial and two managed URL polls are necessary; the fourth reply has a distinct role.
         self._recover(

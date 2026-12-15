@@ -12,8 +12,8 @@ from itertools import permutations
 from pathlib import Path
 
 from ip_geofeed.domain.common import BODY_LIMIT
+from ip_geofeed.evidence.validation import validate_report
 from ip_geofeed.github.ref_channel import FD_ENV
-from ip_geofeed.github.reporting import validate_report
 from tests.reference.obligations import admission
 from tests.support import wire
 

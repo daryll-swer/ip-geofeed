@@ -44,9 +44,11 @@ CANONICAL = {
     "domain.retention": "MAX_FINDINGS discard_optional",
     "domain.execution": "Plan Active Terminal Disposition",
     "domain.findings": "Finding SEVERITY CODE",
-    "evidence.receipts": "Receipts GroupSelection",
-    "evidence.encoding": "encode_receipts decode_receipts FinalReport finalise_report",
-    "evidence.validation": "decode_report authority_scope_problem",
+    "evidence.receipts": "Receipts GroupSelection encode_receipts decode_receipts prefix_commitment",
+    "evidence.encoding": "FinalReport finalise_report",
+    "evidence.decoding": "DecodedReport decode_report",
+    "evidence.corroboration": "authority_scope_problem corroborate",
+    "evidence.validation": "assess_report validate_report",
     "domain.common": "BODY_LIMIT InputError hostname no_duplicate_keys timestamp",
     "geofeed.parser": "Feed parse_feed",
     "geofeed.files": "read_bounded load_policy POLICY_PATH",
@@ -534,6 +536,15 @@ class ArchitectureTests(unittest.TestCase):
                     or module.startswith(("ip_geofeed.evidence.", "ip_geofeed.domain.")),
                     f"{source} depends on {module}",
                 )
+
+    def test_receiver_verification_does_not_use_producer_finalisation(self) -> None:
+        for source in ("validation", "decoding", "corroboration", "receipts"):
+            reachable = reachable_imports(f"ip_geofeed.evidence.{source}", self.dependencies)
+            with self.subTest(source=source):
+                self.assertNotIn("ip_geofeed.evidence.encoding", reachable)
+        allocation = reachable_imports("ip_geofeed.evidence.registration", self.dependencies)
+        self.assertNotIn("ip_geofeed.evidence.operation_findings", allocation)
+        self.assertNotIn("ip_geofeed.evidence.route_findings", allocation)
 
     def test_policy_bound_receivers_reach_accepted_inputs_without_discovery(self) -> None:
         for entry in ("tools.live_checks", "ip_geofeed.github.issues"):

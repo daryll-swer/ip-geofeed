@@ -22,6 +22,7 @@ from ip_geofeed.domain.reports import (
     ReportStage,
     RunBinding,
 )
+from ip_geofeed.evidence.validation import validate_report
 from ip_geofeed.geofeed.parser import parse_feed
 from ip_geofeed.github.client import GitHubAPI
 from ip_geofeed.github.currency import PUBLICATION_REPOSITORY, current_run
@@ -33,7 +34,6 @@ from ip_geofeed.github.issues import (
     TrackingIssue,
     main,
 )
-from ip_geofeed.github.reporting import validate_report
 from ip_geofeed.networking.transport import Response
 from ip_geofeed.operations.audit import audit
 from ip_geofeed.operations.publication import main as run_live_check

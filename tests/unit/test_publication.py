@@ -16,8 +16,9 @@ from ip_geofeed.domain.reports import (
     Report,
     Work,
 )
+from ip_geofeed.evidence.decoding import decode_report
 from ip_geofeed.evidence.encoding import finalise_report
-from ip_geofeed.github.reporting import decode_report, validate_report
+from ip_geofeed.evidence.validation import validate_report
 from ip_geofeed.networking.addresses import Target
 from ip_geofeed.networking.deadlines import Clock, Deadline, FetchError
 from ip_geofeed.networking.transport import Response, Transport

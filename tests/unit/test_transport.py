@@ -12,8 +12,8 @@ from ip_geofeed.authority.discovery import Discovery, Selection
 from ip_geofeed.domain.networks import Span, network
 from ip_geofeed.domain.reports import Report, ReportMode, ReportStage, Work
 from ip_geofeed.evidence.encoding import finalise_report
+from ip_geofeed.evidence.validation import validate_report
 from ip_geofeed.github.client import ApiError, GitHubAPI, Operation
-from ip_geofeed.github.reporting import validate_report
 from ip_geofeed.networking.addresses import dial, resolve, url_target
 from ip_geofeed.networking.deadlines import Clock, Deadline, FetchError
 from ip_geofeed.networking.http import Reader, headers, read_body

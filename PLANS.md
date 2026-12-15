@@ -24,9 +24,11 @@ counterexamples, not observed production incidents.
    Verified [PR #33](https://github.com/daryll-swer/ip-geofeed/pull/33#issuecomment-7725177262) at `061364c`:
    classify missing references
    from the current registration cell, not previous lease lookups.
-   Candidate: bind recognised diagnostic families to the correct operation,
+   Verified [PR #34](https://github.com/daryll-swer/ip-geofeed/pull/34#issuecomment-7728502369) at `6f79574`:
+   bind recognised diagnostic families to the correct operation,
    severity and subject without closing the v4 extension vocabulary.
-4. Separate receiver responsibilities without changing accepted cases.
+4. Candidate: separate receiver responsibilities without changing
+   accepted cases.
 5. Exercise the contract across layers against an independent oracle.
 
 Admission: independently checked 714 scope cases, 432 input-refusal
@@ -183,7 +185,7 @@ answers reproduced 14/24 further losses on an intermediate
 candidate. Test that independent interruptions still survive. A
 feasible group already establishes feasibility for all its subsets.
 
-Local checks for this **candidate** (not a hosted release):
+Recognised diagnostics: local checks for #34:
 - Both validation commands succeeded; strict checks passed 676 tests
   (621 retained), 5791/6243 statements. Production advisory diagnostics
   remained at 23. No workflow, data, policy or dependency changes.
@@ -207,9 +209,40 @@ Local checks for this **candidate** (not a hosted release):
   2,246. All 48 paired handoffs preserved independent details.
   In 2,880 helper-level comparisons, excluding covered work at the
   cutoff removed 30 unnecessary deferrals with no extra probes.
-- Next: verify protected checks and the read-only audit on this
-  candidate. Check the accepted tree and both production workflows
-  before proceeding to the receiver refactor.
+
+The accepted #34 tree matched the reviewed and tested candidate.
+Both push workflows passed; both v4 reports matched the publisher
+handoff. Both public CSV endpoints matched the Git blob and the
+issue stayed unchanged. Replayed the evidence on the accepted SHA.
+
+Receiver assessment: before the split, a simulated warning pair
+rebuilt the selection index eight times and checked terminal claims
+four times in one publisher update. Now each runs twice, once per
+report. Reproduce with the [receiver tests](tests/properties/test_model_recovery.py).
+Both receivers still check their own inputs. A different scope on
+the adapter's error path can change diagnostics but not authorise
+forwarding. The privileged publisher no longer imports the finaliser.
+
+Compared with the same #34 reports and mutations, 3,746 paired
+cases matched for adapter acceptance, diagnostics, recovery, issue
+text and simulated actions. Another 324 scope, time and binding
+cases matched, including loss of currency before mutation. Checked
+72 adapter scope cases: 12 valid controls and 60 rejections without
+output, 40 of which saw changed inputs for diagnostics. All ten
+isolated guard mutations failed the intended assertions with
+passing controls. This tests finite inputs, not universal equivalence.
+
+Validation, comparison and strict local checks passed on the frozen
+candidate: 680 tests (676 retained), 5,856/6,310 statements. Production
+advisory diagnostics remained at 23. Reviewed the independent import
+graph, the changed-context refusal path and the restored ownership
+check. Repeated the mixed-scope cases with the same three conservative
+deferrals. No workflow, data, policy or dependency changes.
+
+Next: verify protected CI, the read-only audit, both accepted
+workflows and the public bytes before the independent cross-layer
+test changes. Extend import protection to the publisher entry point.
+Keep v4, CLI and policy fixed.
 
 Each step requires independent review, protected CI and production
 verification on its accepted revision before the next deployment.

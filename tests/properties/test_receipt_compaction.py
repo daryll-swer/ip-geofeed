@@ -13,7 +13,8 @@ from ip_geofeed.domain.networks import Span, network
 from ip_geofeed.domain.obligations import CellWitness, cover, partition_scope
 from ip_geofeed.domain.policy import Policy
 from ip_geofeed.domain.reports import REPORT_EXIT, Report, ReportMode
-from ip_geofeed.evidence.validation import authority_scope_problem, decode_report
+from ip_geofeed.evidence.decoding import decode_report
+from ip_geofeed.evidence.validation import assess_report
 from ip_geofeed.geofeed.parser import parse_feed
 from ip_geofeed.geofeed.scope import revision_obligations
 from ip_geofeed.github import issues
@@ -169,7 +170,7 @@ class ReceiptCompactionTests(unittest.TestCase):
                 text, outcome = final_pair(report.snapshot())
                 status = REPORT_EXIT[outcome]
                 self.assertEqual(status, 2 if interrupted else 0)
-                forwarded = live_checks._report(
+                forwarded = live_checks._validated_report(
                     wire.child_output(text),
                     "publication",
                     wire.REVISION,
@@ -177,9 +178,9 @@ class ReceiptCompactionTests(unittest.TestCase):
                     obligations=obligations,
                     session=session,
                     run=wire.BINDING,
-                )
+                ).line
                 decoded = decode_report(forwarded, "publication", wire.REVISION, run=wire.BINDING)
-                self.assertIsNone(authority_scope_problem(decoded, obligations))
+                self.assertIsNone(assess_report(decoded, obligations).scope_problem)
                 receipts = decoded.receipts
                 if receipts is None:
                     self.fail("expected projected work for the actual refreshed generation")
@@ -235,7 +236,7 @@ class ReceiptCompactionTests(unittest.TestCase):
                     "ip_geofeed.geofeed.scope.read_revision_inputs", return_value=(feed, policy)
                 ):
                     self.assertIsNone(
-                        authority_scope_problem(decoded, revision_obligations(wire.REVISION))
+                        assess_report(decoded, revision_obligations(wire.REVISION)).scope_problem
                     )
 
     def test_real_mixed_publication_recovers_and_missing_receipt_keeps_byte_mismatch(self) -> None:

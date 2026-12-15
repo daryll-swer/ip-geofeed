@@ -4,8 +4,10 @@ import json
 from unittest.mock import Mock, patch
 
 from ip_geofeed.domain.common import object_fields
+from ip_geofeed.evidence.decoding import decode_report
+from ip_geofeed.evidence.validation import assess_report
 from ip_geofeed.github import issues
-from ip_geofeed.github.reporting import authority_scope_problem, decode_report, render_issue_lines
+from ip_geofeed.github.reporting import render_report_details
 from tests.reference.obligations import accepted_inputs
 from tests.support import wire
 from tests.support.scope import _EMPTY_POLICY, _OPEN, RevisionScopeFixture
@@ -58,13 +60,13 @@ class RevisionScopeTests(RevisionScopeFixture):
                     encoded = wire.encode(doc, scope=model, omit=omit)
                     if allowed:
                         self.assertIsNone(
-                            authority_scope_problem(
+                            assess_report(
                                 decode_report(encoded, mode, wire.REVISION), inputs
-                            )
+                            ).scope_problem
                         )
                     else:
                         with self.assertRaises(ValueError):
-                            live_checks._report(
+                            live_checks._validated_report(
                                 wire.child_output(encoded),
                                 mode,
                                 wire.REVISION,
@@ -116,19 +118,19 @@ class RevisionScopeTests(RevisionScopeFixture):
                     frame = wire.child_output(encoded)
                     if allowed:
                         self.assertEqual(
-                            live_checks._report(
+                            live_checks._validated_report(
                                 frame,
                                 mode,
                                 wire.REVISION,
                                 0,
                                 obligations=inputs,
                                 audit_window=wire.ATTEMPT,
-                            ),
+                            ).line,
                             encoded,
                         )
                     else:
                         with self.assertRaises(ValueError):
-                            live_checks._report(
+                            live_checks._validated_report(
                                 frame,
                                 mode,
                                 wire.REVISION,
@@ -190,7 +192,7 @@ class RevisionScopeTests(RevisionScopeFixture):
                     "audit",
                     wire.REVISION,
                 )
-                body = "\n".join(render_issue_lines(report, "audit", obligations=inputs))
+                body = "\n".join(render_report_details(assess_report(report, inputs)))
                 self.assertIn(denial, body)
                 self.assertIn(
                     "feed-http-status", body
@@ -259,7 +261,7 @@ class RevisionScopeTests(RevisionScopeFixture):
                     "audit",
                     wire.REVISION,
                 )
-                body = "\n".join(render_issue_lines(report, "audit", obligations=inputs))
+                body = "\n".join(render_report_details(assess_report(report, inputs)))
                 self.assertIn(code, body)
                 self.assertEqual("feed-http-status" in body, has_cell)
                 self.assertEqual("`audit/feeds`: **failure**" in body, has_cell)
@@ -300,7 +302,7 @@ class RevisionScopeTests(RevisionScopeFixture):
                     "audit",
                     wire.REVISION,
                 )
-                body = "\n".join(render_issue_lines(limited, "audit", obligations=inputs))
+                body = "\n".join(render_report_details(assess_report(limited, inputs)))
                 self.assertIn("feed-http-status", body)
                 self.assertIn("finding-limit", body)
                 self.assertEqual("unverified detail" in body, not fits)
@@ -340,7 +342,7 @@ class RevisionScopeTests(RevisionScopeFixture):
             "audit",
             wire.REVISION,
         )
-        lines = "\n".join(render_issue_lines(report, "audit", obligations=inputs))
+        lines = "\n".join(render_report_details(assess_report(report, inputs)))
         self.assertIn("rdap-geofeed-media-type-missing", lines)
         self.assertIn("ambiguous-registry-reference", lines)
         self.assertNotIn("unverified detail", lines)
@@ -385,12 +387,10 @@ class RevisionScopeTests(RevisionScopeFixture):
                     )
                     if severity == "warning":
                         expected = "authority-scope-mismatch" if prefix == "8.8.8.8/32" else None
-                        self.assertEqual(authority_scope_problem(report, inputs), expected)
+                        self.assertEqual(assess_report(report, inputs).scope_problem, expected)
                     else:
                         self.assertEqual(report.outcome, "failure")
-                        rendered = "\n".join(
-                            render_issue_lines(report, "audit", obligations=inputs)
-                        )
+                        rendered = "\n".join(render_report_details(assess_report(report, inputs)))
                         self.assertIn("owned-reference-undiscoverable", rendered)
                         if prefix == "8.8.8.8/32":
                             self.assertNotIn("feed-http-status", rendered)
@@ -399,7 +399,8 @@ class RevisionScopeTests(RevisionScopeFixture):
                                 "`audit/feeds`: **unverified detail** (reported failure)", rendered
                             )
                             self.assertIn(
-                                "feed-http-status", "\n".join(render_issue_lines(report, "audit"))
+                                "feed-http-status",
+                                "\n".join(render_report_details(assess_report(report, None))),
                             )
                         else:
                             self.assertIn("feed-http-status", rendered)
@@ -467,7 +468,7 @@ class RevisionScopeTests(RevisionScopeFixture):
                 ) | {"outcome": "warning" if missing in findings else "pass", "findings": findings}
                 checked = decode_report(wire.encode(doc), "audit", wire.REVISION)
                 self.assertEqual(
-                    authority_scope_problem(checked, inputs),
+                    assess_report(checked, inputs).scope_problem,
                     None if allowed else "authority-scope-mismatch",
                 )
 

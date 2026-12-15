@@ -23,8 +23,9 @@ from ip_geofeed.domain.obligations import (
 )
 from ip_geofeed.domain.observations import ObservationEvidence
 from ip_geofeed.domain.reports import Report, ReportMode, ReportSeverity, ReportStage
+from ip_geofeed.evidence.decoding import decode_report
 from ip_geofeed.evidence.encoding import finalise_report
-from ip_geofeed.evidence.validation import authority_scope_problem, decode_report, verified_findings
+from ip_geofeed.evidence.validation import assess_report
 from ip_geofeed.networking.deadlines import Deadline
 from ip_geofeed.networking.transport import Response
 from ip_geofeed.publication.verification import verify_publication
@@ -814,8 +815,10 @@ class ReceiptConsistencyTests(unittest.TestCase):
                     "receipts": receipts | {"selections": b64encode(selection).decode("ascii")},
                 }
                 report = decode_report(wire.encode(changed), "audit", wire.REVISION)
-                self.assertEqual(authority_scope_problem(report, scope), "authority-scope-mismatch")
-                self.assertEqual({f.code for f in verified_findings(report, scope)}, supported)
+                self.assertEqual(
+                    assess_report(report, scope).scope_problem, "authority-scope-mismatch"
+                )
+                self.assertEqual({f.code for f in assess_report(report, scope).findings}, supported)
 
     def test_diagnosed_input_failure_round_trips_and_blocks_work(self) -> None:
         report = Report("publication", wire.REVISION)
@@ -871,7 +874,7 @@ class ReceiptConsistencyTests(unittest.TestCase):
                         control = doc | {"receipts": _wire_receipts(2, 2, audit=False)}
                         decoded = decode_report(wire.encode(control), "publication", wire.REVISION)
                         self.assertIsNone(
-                            authority_scope_problem(decoded, _candidate("8.8.8.8/32"))
+                            assess_report(decoded, _candidate("8.8.8.8/32")).scope_problem
                         )
                         with self.assertRaises(ValueError):
                             decode_report(wire.encode(doc), "publication", wire.REVISION)
@@ -900,11 +903,11 @@ class ReceiptConsistencyTests(unittest.TestCase):
                 report = decode_report(wire.encode(doc), "audit", wire.REVISION)
                 scope = _candidate(label)
                 self.assertEqual(
-                    authority_scope_problem(report, scope),
+                    assess_report(report, scope).scope_problem,
                     None if fits else "authority-scope-mismatch",
                 )
                 self.assertEqual(
-                    {finding.code for finding in verified_findings(report, scope)},
+                    {finding.code for finding in assess_report(report, scope).findings},
                     {"leased-reference-missing", "feed-http-status"}
                     if fits
                     else {"feed-http-status"},

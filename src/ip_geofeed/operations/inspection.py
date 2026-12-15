@@ -7,7 +7,7 @@ from pathlib import Path
 
 from ip_geofeed.domain.common import InputError, load_json, object_fields
 from ip_geofeed.domain.reports import MAX_REPORT_CHARS, RunBinding
-from ip_geofeed.evidence.validation import decode_report
+from ip_geofeed.evidence.decoding import decode_report
 from ip_geofeed.geofeed.files import read_bounded
 
 

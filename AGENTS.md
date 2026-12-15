@@ -110,6 +110,13 @@ after rediscovery and check both limits: 100 findings and 32,703
 characters before stamping. Inspect the stamped line separately. Preserve
 supported failures; do not expose private work IDs in diagnostics.
 
+For a [receiver change](docs/evidence-contract.md#receiver-assessment),
+compare the raw child line, stamped output, log, issue text and
+simulated write separately. Test missing policy, a wrong attempt
+and a revision change just before the write. Repeat with one
+disputed detail and one independently supported failure. Keep the
+adapter and publisher independent; do not reassess while rendering.
+
 For [recognised findings](docs/evidence-contract.md#recognised-diagnostics),
 trace the return or exception to its actual reporting operation.
 Check transformed codes, severity, subject and group eligibility.

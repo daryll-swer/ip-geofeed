@@ -5,8 +5,11 @@ from itertools import product
 from unittest.mock import Mock, patch
 
 from ip_geofeed.domain.common import object_fields
+from ip_geofeed.evidence import corroboration, validation
+from ip_geofeed.evidence.decoding import decode_report
+from ip_geofeed.evidence.validation import validate_report
 from ip_geofeed.geofeed.scope import revision_obligations
-from ip_geofeed.github import issues, reporting
+from ip_geofeed.github import issues
 from tests.reference import execution, obligations, recovery
 from tests.support import wire
 from tools import live_checks
@@ -61,7 +64,7 @@ class ModelRecoveryTests(unittest.TestCase):
         )
 
     def forward(self, mode: wire.Mode, document: wire.Object, status: int = 0) -> str:
-        return live_checks._report(
+        return live_checks._validated_report(
             wire.child_output(wire.encode(document)),
             mode,
             wire.REVISION,
@@ -69,7 +72,7 @@ class ModelRecoveryTests(unittest.TestCase):
             obligations=revision_obligations(wire.REVISION),
             audit_window=wire.ATTEMPT,
             run=wire.BINDING,
-        )
+        ).line
 
     def publisher(
         self,
@@ -95,6 +98,39 @@ class ModelRecoveryTests(unittest.TestCase):
         )
         return result, client
 
+    def test_adapter_and_publisher_each_assess_once_before_rendering(self) -> None:
+        bad = report("audit", "failure")
+        bad["findings"] = [
+            {
+                "stage": "feeds",
+                "severity": "failure",
+                "code": "feed-http-status",
+                "prefix": "8.8.8.8/32",
+            }
+        ]
+        with (
+            patch.object(
+                validation, "_terminal_disputes", wraps=validation._terminal_disputes
+            ) as terminal,
+            patch.object(
+                corroboration,
+                "_receipt_selection_counts",
+                wraps=corroboration._receipt_selection_counts,
+            ) as counts,
+            patch.object(live_checks, "_stderr") as log,
+        ):
+            audited = self.forward("audit", bad, 1)
+            self.assertIn("unverified detail", "\n".join(row.args[0] for row in log.call_args_list))
+            self.assertEqual((terminal.call_count, counts.call_count), (1, 1))
+            published = self.forward("publication", report("publication", "warning"))
+            self.assertEqual((terminal.call_count, counts.call_count), (2, 2))
+            terminal.reset_mock()
+            counts.reset_mock()
+            action, client = self.publisher(audited, published)
+            self.assertEqual(action, "updated")
+            self.assertIn("unverified detail", client.write.call_args.args[1]["body"])
+            self.assertEqual((terminal.call_count, counts.call_count), (2, 2))
+
     def test_execution_outcomes_and_existing_issue_actions_match_the_finite_model(self) -> None:
         exits = {"pass": 0, "warning": 0, "failure": 1, "incomplete": 2}
         for left, right, issue in product(STATES, STATES, ISSUES):
@@ -108,7 +144,7 @@ class ModelRecoveryTests(unittest.TestCase):
                     "publication", report("publication", right), exits[right]
                 )
                 checked = [
-                    reporting.decode_report(raw, mode, wire.REVISION, run=wire.BINDING)
+                    decode_report(raw, mode, wire.REVISION, run=wire.BINDING)
                     for raw, mode in ((raw_audit, "audit"), (raw_publication, "publication"))
                 ]
                 self.assertEqual(tuple(entry.outcome for entry in checked), (left, right))
@@ -116,8 +152,9 @@ class ModelRecoveryTests(unittest.TestCase):
                     *checked, obligations=revision_obligations(wire.REVISION), window=wire.ATTEMPT
                 )
                 self.assertEqual(actual.decision, want)
-                self.assertIsNone(actual.audit_problem)
-                self.assertIsNone(actual.publication_problem)
+                assert actual.audit is not None and actual.publication is not None
+                self.assertIsNone(actual.audit.scope_problem)
+                self.assertIsNone(actual.publication.scope_problem)
                 action, client = self.publisher(
                     raw_audit,
                     raw_publication,
@@ -152,9 +189,7 @@ class ModelRecoveryTests(unittest.TestCase):
                 object_fields(changed["stages"])["authority"] = wire.complete(2)
                 short[mode] = changed
                 # The raw execution is internally consistent; the event inputs disprove it.
-                self.assertEqual(
-                    reporting.validate_report(wire.encode(changed), mode, wire.REVISION), "pass"
-                )
+                self.assertEqual(validate_report(wire.encode(changed), mode, wire.REVISION), "pass")
                 try:
                     self.forward(mode, changed)
                 except live_checks._ScopeError as exc:
@@ -176,13 +211,13 @@ class ModelRecoveryTests(unittest.TestCase):
 
         reject_paired_omission()
         with (
-            patch.object(live_checks, "authority_scope_problem", return_value=None),
+            patch.object(validation, "authority_scope_problem", return_value=None),
             self.assertRaisesRegex(AssertionError, "adapter accepted correlated omission"),
         ):
             reject_paired_omission()
         short_audit = report("audit")
         object_fields(short_audit["stages"])["authority"] = wire.complete(2)
-        with patch.object(issues, "authority_scope_problem", return_value=None):
+        with patch.object(validation, "authority_scope_problem", return_value=None):
             action, writer = self.publisher(
                 wire.forwarded(short_audit), wire.forwarded(good["publication"])
             )
