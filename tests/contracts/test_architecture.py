@@ -147,6 +147,10 @@ def reachable_imports(start: str, dependencies: Mapping[str, ImportEdges]) -> se
     return seen
 
 
+def finalisation_reachable(start: str, dependencies: Mapping[str, ImportEdges]) -> bool:
+    return "ip_geofeed.evidence.encoding" in reachable_imports(start, dependencies)
+
+
 class ArchitectureInventoryTests(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -538,13 +542,42 @@ class ArchitectureTests(unittest.TestCase):
                 )
 
     def test_receiver_verification_does_not_use_producer_finalisation(self) -> None:
-        for source in ("validation", "decoding", "corroboration", "receipts"):
-            reachable = reachable_imports(f"ip_geofeed.evidence.{source}", self.dependencies)
+        for source in (
+            "evidence.validation",
+            "evidence.decoding",
+            "evidence.corroboration",
+            "evidence.receipts",
+            "github.issues",
+            "github.reporting",
+            "operations.inspection",
+        ):
             with self.subTest(source=source):
-                self.assertNotIn("ip_geofeed.evidence.encoding", reachable)
+                self.assertFalse(finalisation_reachable(f"ip_geofeed.{source}", self.dependencies))
         allocation = reachable_imports("ip_geofeed.evidence.registration", self.dependencies)
         self.assertNotIn("ip_geofeed.evidence.operation_findings", allocation)
         self.assertNotIn("ip_geofeed.evidence.route_findings", allocation)
+
+    def test_receiver_finalisation_boundary_catches_direct_and_transitive_imports(self) -> None:
+        for imports_encoding in (
+            "import ip_geofeed.evidence.encoding",
+            "from ip_geofeed.evidence import encoding",
+        ):
+            graph = dependency_map(
+                {
+                    "ip_geofeed.github.issues": ast.parse(imports_encoding),
+                    "ip_geofeed.github.reporting": ast.parse(
+                        "from ip_geofeed.github import issues"
+                    ),
+                    "ip_geofeed.operations.inspection": ast.parse(
+                        "from ip_geofeed.evidence import validation"
+                    ),
+                    "ip_geofeed.evidence.validation": ast.parse(""),
+                    "ip_geofeed.evidence.encoding": ast.parse(""),
+                }
+            )
+            self.assertTrue(finalisation_reachable("ip_geofeed.github.issues", graph))
+            self.assertTrue(finalisation_reachable("ip_geofeed.github.reporting", graph))
+            self.assertFalse(finalisation_reachable("ip_geofeed.operations.inspection", graph))
 
     def test_policy_bound_receivers_reach_accepted_inputs_without_discovery(self) -> None:
         for entry in ("tools.live_checks", "ip_geofeed.github.issues"):

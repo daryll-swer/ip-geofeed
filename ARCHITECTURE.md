@@ -178,6 +178,13 @@ Only tests compare model results with the real execution paths. Do not
 import production decisions into the oracle or use a test generator in
 live commands. The helper packages are not extra test suites.
 
+The [diagnostic model](tests/reference/diagnostics.py) describes
+allowed placements and minimum work independently of receiver code.
+[Diagnostic tests](tests/properties/test_diagnostic_contract.py)
+compare these decisions with the real checks, separately from
+full-report eligibility. A permitted label does not establish which
+query, group or route could have supplied it.
+
 [ADR 0014](docs/adr/0014-verification-strategy.md) records the shared
 inventory, independent controls and trade-offs of the current tools.
 Architecture checks use the same strict traversal for source, tooling

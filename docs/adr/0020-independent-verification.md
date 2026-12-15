@@ -22,6 +22,8 @@ Keep expected results in a standard-library-only reference package:
   scope and classifications from independently supplied inputs.
 - [Execution](../../tests/reference/execution.py): model required,
   attempted and evaluated identities, missing work and valid skips.
+- [Diagnostics](../../tests/reference/diagnostics.py): specify the
+  applicable stages, severities, subjects and minimum work.
 - [Recovery](../../tests/reference/recovery.py): decide whether a pair
   of outcomes can support the requested issue action.
 
@@ -40,6 +42,38 @@ For every critical decision keep an accepted control and a rejected
 counterexample. Remove a guard only in memory and check that the
 specific rejection fails for the intended reason. Do not count an
 unrelated exception as a successful mutation test.
+
+### Clarification: vocabulary and behaviour
+
+A new diagnostic can pass generic extension checks without ever
+appearing in an existing test. Keep a closed, reviewed inventory
+of what this implementation recognises, including transformations.
+This is a test obligation, not a wire-format restriction on
+unrecognised v4 extensions. See the [cross-layer checks](../evidence-contract.md#cross-layer-checks).
+
+Test vocabulary coverage and behaviour separately. An inventory
+comparison can reveal an omitted family but cannot establish that
+its cases have the right outcome. Conversely, a table of correct
+examples does not detect a newly introduced family by itself.
+Neither substitutes for comparing both receivers and the resulting
+issue action with a control that can legitimately recover.
+
+Run `./geofeed test contracts` for the [emission inventory](../../tests/contracts/test_diagnostic_inventory.py).
+It checks known call forms and their reviewed transformations, not
+arbitrary Python data flow. Compare complete dynamic calls and their
+multiplicity per module. A trailing argument can change the subject
+or turn a fetch interruption into a byte-mismatch claim. A harmless
+rename can also require review. Removing a transformed family from the
+model must fail even if the receiver tests still pass for every
+remaining code. For a new wrapper or indirect call, trace the
+source and add a behavioural test at its caller.
+
+Check receiver reservations separately. A receiver can narrow the
+meaning of an extension without any corresponding producer edit.
+Compare the reserved tables with independently specified cases and
+keep a valid unknown extension as a control. For errors excluded
+from live reports, check the enclosing function and number of
+occurrences. This does not prove which callers can reach a branch.
 
 ## Consequences
 
