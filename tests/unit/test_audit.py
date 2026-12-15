@@ -80,7 +80,8 @@ class RoutingTests(unittest.TestCase):
         complete_work(report, "input")
         audit(Feed({first: ("", "", "", "")}, ()), NO_POLICY, evidence, self.timer.deadline, report)
 
-        self.assertEqual(report.observations["prefixes"], 3)
+        assert report.observations is not None
+        self.assertEqual(report.observations.prefixes, 3)
         self.assertEqual(report.stages["rpki"].work, Work(3, 2, 1))
         self.assertEqual(report.stages["authority"].work, Work(1, 0, 0))
         self.assertEqual(

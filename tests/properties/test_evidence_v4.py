@@ -15,10 +15,11 @@ from ip_geofeed.domain.common import object_fields
 from ip_geofeed.domain.execution import Disposition
 from ip_geofeed.domain.networks import Span, network
 from ip_geofeed.domain.obligations import CellWitness, PrefixWitness, cover, partition_scope
+from ip_geofeed.domain.observations import ObservationEvidence
 from ip_geofeed.domain.policy import Policy
 from ip_geofeed.domain.reports import Report
 from ip_geofeed.evidence import encoding, validation
-from ip_geofeed.evidence.encoding import decode_receipts, encode_receipts, serialise_report
+from ip_geofeed.evidence.encoding import decode_receipts, encode_receipts
 from ip_geofeed.evidence.receipts import GroupSelection
 from ip_geofeed.geofeed.parser import parse_feed
 from ip_geofeed.geofeed.scope import revision_obligations
@@ -28,7 +29,7 @@ from ip_geofeed.networking.transport import Response
 from ip_geofeed.operations.audit import audit_feeds
 from tests.support import wire
 from tests.support.audit import fake_evidence, reg
-from tests.support.fixtures import Timer, complete_work
+from tests.support.fixtures import Timer, complete_work, final_pair
 from tools import live_checks
 
 _POLICY = b'{"version":1,"delegations":[],"https_ports":[]}'
@@ -83,12 +84,9 @@ def private_audit(
     scope = partition_scope(own, frozenset())
     observed = network("11.0.0.0/24")
     complete_work(report, "bgp")
-    report.observations = {
-        key: value
-        for key, value in (wire.OBSERVED | {"prefixes": 1}).items()
-        if isinstance(value, (str, int))
-    }
-    report.record_origins((observed,))
+    report.record_observation(
+        ObservationEvidence.from_document(wire.OBSERVED | {"prefixes": 1}), (observed,)
+    )
     report.start("rpki", (observed,))
     report.attempt("rpki", observed)
     report.evaluate(
@@ -119,7 +117,9 @@ def private_audit(
             "feeds", url, Disposition.FAILURE if failure and i == 0 else Disposition.COMPLETE
         )
     if failure:
-        report.add("feeds", "failure", "feed-http-status", scope.required_prefixes[0])
+        report.add(
+            "feeds", "failure", "feed-http-status", scope.required_prefixes[0], work_id=urls[0]
+        )
     report.finish("feeds")
     return report
 
@@ -299,7 +299,7 @@ class EvidenceV4Tests(unittest.TestCase):
         report = private_audit(1024, failure=True)
         for i in range(99):
             report.add("input", "warning", "optional-" + str(i).zfill(2) + "-" + "x" * 49)
-        text, outcome = serialise_report(report.snapshot())
+        text, outcome = final_pair(report.snapshot())
         self.assertEqual(outcome, "incomplete")
         self.assertLessEqual(len(text), 32768 - 65)
         decoded = decode_report(text, "audit", wire.REVISION)
@@ -320,7 +320,7 @@ class EvidenceV4Tests(unittest.TestCase):
         ):
             for i in range(99):
                 report.add("input", "warning", f"w{i}")
-            text, outcome = serialise_report(report.snapshot())
+            text, outcome = final_pair(report.snapshot())
             self.assertEqual(outcome, "incomplete")
             decoded = decode_report(text, "audit", wire.REVISION)
             self.assertIsNone(decoded.receipts)
@@ -332,7 +332,7 @@ class EvidenceV4Tests(unittest.TestCase):
         snapshot = private_audit(1).snapshot()
         (prefix,) = snapshot.source.prefixes
         source = replace(snapshot.source, prefixes=(replace(prefix, cells=()),))
-        text, outcome = serialise_report(replace(snapshot, source=source))
+        text, outcome = final_pair(replace(snapshot, source=source))
         self.assertEqual(outcome, "incomplete")
         self.assertIsNone(decode_report(text, "audit", wire.REVISION).receipts)
 
@@ -343,12 +343,9 @@ class EvidenceV4Tests(unittest.TestCase):
         first = network("11.0.0.0/24")
         complete_work(report, "input")
         complete_work(report, "bgp")
-        report.observations = {
-            key: value
-            for key, value in (wire.OBSERVED | {"prefixes": 1}).items()
-            if isinstance(value, (str, int))
-        }
-        report.record_origins((first,))
+        report.record_observation(
+            ObservationEvidence.from_document(wire.OBSERVED | {"prefixes": 1}), (first,)
+        )
         report.start("rpki", (first,))
         report.attempt("rpki", first)
         report.evaluate("rpki", first, Disposition.FAILURE)
@@ -384,7 +381,7 @@ class EvidenceV4Tests(unittest.TestCase):
             )
         self.assertEqual({item.prefix for item in selected.selected}, {network("11.0.1.0/24")})
         audit_feeds(selected, evidence.transport, deadline, report)
-        text, outcome = serialise_report(report.snapshot())
+        text, outcome = final_pair(report.snapshot())
         self.assertEqual(outcome, "incomplete")
         decoded = decode_report(text, "audit", wire.REVISION)
         self.assertEqual(

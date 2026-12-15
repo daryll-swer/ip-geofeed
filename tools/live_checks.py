@@ -28,7 +28,7 @@ from ip_geofeed.domain.reports import (
     StageReason,
     StageState,
 )
-from ip_geofeed.evidence.encoding import serialise_report
+from ip_geofeed.evidence.encoding import finalise_report
 from ip_geofeed.evidence.validation import (
     DecodedReport,
     ScopeProblem,
@@ -431,8 +431,7 @@ def _obsolete_report(revision: str, run: RunBinding) -> str:
     report.evaluate("currency", "head")
     report.supersede()
     report.skip("authority", StageReason.STALE_REVISION)
-    line, _ = serialise_report(report.snapshot())
-    return _stamp(line, run)
+    return _stamp(finalise_report(report.snapshot()).text, run)
 
 
 def _capture_report(

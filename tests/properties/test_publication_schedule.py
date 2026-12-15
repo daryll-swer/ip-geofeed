@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 from ip_geofeed.authority.discovery import Discovery
 from ip_geofeed.domain.networks import Network, network
 from ip_geofeed.domain.reports import Report
+from ip_geofeed.evidence.encoding import finalise_report
 from ip_geofeed.geofeed.parser import Feed, Location
 from ip_geofeed.networking.deadlines import Clock, Deadline, FetchError
 from ip_geofeed.networking.transport import Response
@@ -149,7 +150,7 @@ def trace_run(
         verify_publication(
             EXPECTED, discover, current, transport, deadline, report, final_currency=confirm
         )
-    return tuple(trace), report.outcome
+    return tuple(trace), finalise_report(report.snapshot()).outcome
 
 
 @dataclass(frozen=True)

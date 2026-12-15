@@ -6,16 +6,30 @@ from base64 import b64encode
 from collections.abc import Hashable
 from dataclasses import replace
 from hashlib import sha256
+from itertools import permutations, product
 from struct import pack
+from unittest.mock import Mock
 
-from ip_geofeed.domain.execution import Disposition, StageReason
-from ip_geofeed.domain.networks import Span, network
-from ip_geofeed.domain.obligations import CellWitness, InputObligations, cover
-from ip_geofeed.domain.reports import Report, ReportMode, ReportStage
-from ip_geofeed.evidence.encoding import serialise_report
+from ip_geofeed.authority.discovery import Discovery, Selection
+from ip_geofeed.domain.execution import Disposition, Execution, StageReason, StageState, Work
+from ip_geofeed.domain.networks import Network, Span, network
+from ip_geofeed.domain.obligations import (
+    AuthorityScope,
+    CellWitness,
+    InputObligations,
+    PrefixPartition,
+    cover,
+    partition_scope,
+)
+from ip_geofeed.domain.observations import ObservationEvidence
+from ip_geofeed.domain.reports import Report, ReportMode, ReportSeverity, ReportStage
+from ip_geofeed.evidence.encoding import finalise_report
 from ip_geofeed.evidence.validation import authority_scope_problem, decode_report, verified_findings
+from ip_geofeed.networking.deadlines import Deadline
+from ip_geofeed.networking.transport import Response
+from ip_geofeed.publication.verification import verify_publication
 from tests.support import wire
-from tests.support.fixtures import complete_work
+from tests.support.fixtures import Timer, complete_work, final_pair
 
 _POLICY = b'{"version":1,"delegations":[],"https_ports":[]}'
 _URL = "https://managed.example/feed"
@@ -37,7 +51,11 @@ def _stage(report: Report, stage: ReportStage, identity: Hashable, state: Dispos
 
 
 def _report(
-    mode: ReportMode, stage: ReportStage = "input", disposition: Disposition = Disposition.COMPLETE
+    mode: ReportMode,
+    stage: ReportStage = "input",
+    disposition: Disposition = Disposition.COMPLETE,
+    *,
+    with_authority: bool = True,
 ) -> Report:
     report = Report(mode, wire.REVISION)
     _stage(report, "input", "candidate", disposition if stage == "input" else Disposition.COMPLETE)
@@ -48,9 +66,10 @@ def _report(
     else:
         _stage(report, "bgp", "snapshot", disposition if stage == "bgp" else Disposition.COMPLETE)
         observation = wire.OBSERVED | {"prefixes": 1}
-        report.observations = {k: v for k, v in observation.items() if isinstance(v, (int, str))}
-        report.record_origins((_ROUTE,))
+        report.record_observation(ObservationEvidence.from_document(observation), (_ROUTE,))
         _stage(report, "rpki", _ROUTE, Disposition.COMPLETE)
+    if not with_authority:
+        return report
     scope = _candidate("8.8.8.8/32")
     (partition,) = scope.partitions
     report.plan_authority(frozenset(scope.required_prefixes), scope.required_prefixes, scope=scope)
@@ -80,6 +99,58 @@ def _wire_receipts(authority: int, group: int, *, audit: bool) -> wire.Object:
     }
 
 
+def _shared_url_report(mode: ReportMode, count: int = 2) -> tuple[Report, tuple[str, ...]]:
+    report = _report(mode, with_authority=False)
+    scope = _candidate("8.8.8.0/24")
+    (part,) = scope.partitions
+    report.plan_authority(frozenset(scope.required_prefixes), scope.required_prefixes, scope=scope)
+    report.attempt("authority", part.prefix)
+    area = Span.of(part.prefix)
+    urls = tuple(f"{_URL}/{i}" for i in range(count))
+    cells = tuple(
+        CellWitness(
+            Span(4, area.first + i * 256 // count, area.first + (i + 1) * 256 // count - 1),
+            False,
+            url,
+            area,
+        )
+        for i, url in enumerate(urls)
+    )
+    report.record_prefix(cover(part, cells), Disposition.COMPLETE)
+    report.finish("authority")
+    report.record_discovery(count, count)
+    return report, urls
+
+
+def _mixed_role_audit() -> tuple[Report, tuple[str, str]]:
+    report = _report("audit", with_authority=False)
+    aggregate, independent, managed_half = map(
+        network, ("8.8.8.0/24", "8.8.8.128/25", "8.8.8.0/25")
+    )
+    scope = partition_scope(frozenset({aggregate}), frozenset({independent}))
+    report.plan_authority(frozenset(scope.required_prefixes), scope.required_prefixes, scope=scope)
+    urls = (_URL, _URL + "-delegated")
+    for part in scope.partitions:
+        report.attempt("authority", part.prefix)
+        spans = (managed_half, independent) if part.prefix == aggregate else (independent,)
+        cells = tuple(
+            CellWitness(
+                Span.of(prefix),
+                prefix == independent,
+                urls[int(prefix == independent)],
+                Span.of(prefix),
+            )
+            for prefix in spans
+        )
+        report.record_prefix(cover(part, cells), Disposition.COMPLETE)
+    report.finish("authority")
+    report.record_discovery(2, 1)
+    report.start("feeds", urls)
+    for url in urls:
+        report.attempt("feeds", url)
+    return report, urls
+
+
 def _row(stage: str, severity: str, code: str, prefix: str | None = None) -> wire.Object:
     row: wire.Object = {"stage": stage, "severity": severity, "code": code}
     if prefix is not None:
@@ -88,6 +159,628 @@ def _row(stage: str, severity: str, code: str, prefix: str | None = None) -> wir
 
 
 class ReceiptConsistencyTests(unittest.TestCase):
+    def test_failed_authority_blocks_fetch_even_if_its_diagnosis_is_rejected(self) -> None:
+        variants = (
+            (True, False, True, True),
+            (True, True, True, True),
+            (True, True, False, True),
+            (True, True, False, False),
+            (True, False, False, False),
+            (False, False, True, True),
+            (False, False, False, True),
+            (False, False, False, False),
+        )
+        for (failed, wrong, managed, has_selection), early in product(variants, (False, True)):
+            with self.subTest(
+                failed=failed, wrong=wrong, managed=managed, selected=has_selection, early=early
+            ):
+                prefix = network("8.8.8.0/24")
+                delegated = has_selection and not managed
+                scope = partition_scope(
+                    frozenset() if delegated else frozenset({prefix}),
+                    frozenset({prefix}) if delegated else frozenset(),
+                )
+                (part,) = scope.partitions
+                span = Span.of(part.prefix)
+                selection = Selection(part.prefix, span, span, _URL, delegated)
+                expected = b"8.8.8.0/24,,,,\r\n"
+                report = _report("publication", with_authority=False)
+                transport = Mock()
+                transport.get.return_value = Response(200, expected, {}, _URL)
+                timer = Timer(120)
+
+                def discover(
+                    budget: Deadline,
+                    status: Report,
+                    *,
+                    failure: bool = failed,
+                    incorrect: bool = wrong,
+                    candidate: PrefixPartition = part,
+                    selected: Selection = selection,
+                    partitions: AuthorityScope = scope,
+                    managed_count: int = int(managed),
+                    has_feed: bool = has_selection,
+                    stop_at_boundary: bool = early,
+                    clock: Timer = timer,
+                ) -> Discovery:
+                    status.plan_authority(
+                        frozenset(partitions.required_prefixes),
+                        partitions.required_prefixes,
+                        scope=partitions,
+                    )
+                    status.attempt("authority", candidate.prefix)
+                    if failure:
+                        label = network("9.9.9.0/24") if incorrect else candidate.prefix
+                        status.add("authority", "failure", "lease-invalid", label)
+                    elif not has_feed:
+                        status.add(
+                            "authority",
+                            "warning",
+                            "owned-reference-undiscoverable",
+                            candidate.prefix,
+                        )
+                    cell = (
+                        selected.witness()[1]
+                        if has_feed
+                        else CellWitness(selected.cell, False, None)
+                    )
+                    status.record_prefix(
+                        cover(candidate, (cell,)),
+                        Disposition.FAILURE
+                        if failure
+                        else Disposition.COMPLETE
+                        if has_feed
+                        else Disposition.WARNING,
+                    )
+                    status.finish("authority")
+                    status.record_discovery(int(has_feed), managed_count)
+                    if stop_at_boundary:
+                        clock.tick = budget.end
+                    return Discovery((selected,) if has_feed else ())
+
+                verify_publication(
+                    expected, discover, lambda _: True, transport, timer.deadline, report
+                )
+                self.assertEqual(report.has_failure("authority"), failed)
+                self.assertEqual(transport.get.call_count, int(not (failed or early) and managed))
+                result = finalise_report(report.snapshot())
+                outcome = (
+                    "incomplete"
+                    if wrong or early
+                    else "failure"
+                    if failed
+                    else "pass"
+                    if managed
+                    else "warning"
+                )
+                self.assertEqual(result.outcome, outcome)
+                self.assertEqual(result.receipts is None, wrong)
+                received = decode_report(result.text, "publication", wire.REVISION)
+                self.assertEqual(received.outcome, result.outcome)
+                if wrong and not has_selection:
+                    self.assertEqual(
+                        received.stages["authority"].reason, StageReason.WORK_SCOPE_MISMATCH
+                    )
+                    publication = received.stages["publication"]
+                    self.assertEqual(
+                        publication.reason,
+                        StageReason.WORK_UNKNOWN if early else StageReason.AUTHORITY_BLOCKED,
+                    )
+                    self.assertEqual(publication.work, Work(None, 0, 0))
+                    self.assertNotIn("lease-invalid", {f.code for f in received.findings})
+                elif wrong:
+                    self.assertEqual(
+                        received.stages["publication"],
+                        Execution(
+                            StageState.INCOMPLETE,
+                            StageReason.WORK_INCOMPLETE
+                            if early and managed
+                            else StageReason.WORK_SCOPE_MISMATCH,
+                            Work(1 if managed else None, 0, 0),
+                        ),
+                    )
+                    self.assertNotIn("lease-invalid", {f.code for f in received.findings})
+                elif failed:
+                    publication = received.stages["publication"]
+                    self.assertEqual(
+                        publication.reason,
+                        StageReason.WORK_UNKNOWN if early else StageReason.AUTHORITY_BLOCKED,
+                    )
+                    self.assertEqual(publication.work, Work(None, 0, 0))
+                    self.assertIn("lease-invalid", {f.code for f in received.findings})
+                elif not managed:
+                    self.assertEqual(
+                        received.stages["publication"].reason,
+                        StageReason.WORK_SCOPE_MISMATCH if early else StageReason.NO_MANAGED_URLS,
+                    )
+                report.reset("authority")
+                self.assertFalse(report.has_failure("authority"))
+
+    def test_zero_selections_need_public_authority_support_in_both_modes(self) -> None:
+        modes: tuple[tuple[ReportMode, ReportStage], ...] = (
+            ("audit", "feeds"),
+            ("publication", "publication"),
+        )
+        for (mode, stage), diagnosis, unfinished, skipped in product(
+            modes, ("failed", "wrong", "missing", "owned"), (False, True), (False, True)
+        ):
+            with self.subTest(
+                mode=mode, diagnosis=diagnosis, unfinished=unfinished, skipped=skipped
+            ):
+                report = _report(mode, with_authority=False)
+                scope = _candidate("8.8.8.0/24")
+                (part,) = scope.partitions
+                report.plan_authority(
+                    frozenset(scope.required_prefixes), scope.required_prefixes, scope=scope
+                )
+                report.attempt("authority", part.prefix)
+                owned = diagnosis == "owned"
+                if owned:
+                    report.add(
+                        "authority", "warning", "owned-reference-undiscoverable", part.prefix
+                    )
+                elif diagnosis != "missing":
+                    label = part.prefix if diagnosis == "failed" else network("9.9.9.0/24")
+                    report.add("authority", "failure", "lease-invalid", label)
+                report.record_prefix(
+                    cover(part, (CellWitness(Span.of(part.prefix), False, None),)),
+                    Disposition.WARNING if owned else Disposition.FAILURE,
+                )
+                if not unfinished:
+                    report.finish("authority")
+                report.record_discovery(0, 0)
+                if skipped:
+                    if mode == "audit":
+                        report.skip(stage, StageReason.NO_SELECTED_URLS)
+                    elif owned:
+                        report.skip(stage, StageReason.NO_MANAGED_URLS)
+                        report.add(stage, "warning", "no-managed-publications")
+                    else:
+                        report.skip(stage, StageReason.AUTHORITY_BLOCKED)
+                final = finalise_report(report.snapshot())
+                received = decode_report(final.text, mode, wire.REVISION)
+                supported = diagnosis in {"failed", "owned"}
+                self.assertEqual(final.receipts is not None, supported)
+                self.assertEqual(
+                    received.stages["authority"].reason,
+                    (
+                        StageReason.WORK_SCOPE_MISMATCH
+                        if not supported
+                        else StageReason.WORK_UNFINISHED
+                        if unfinished
+                        else None
+                    ),
+                )
+                self.assertEqual(
+                    any(f.code == "lease-invalid" for f in received.findings), diagnosis == "failed"
+                )
+                self.assertEqual(
+                    any(f.code == "owned-reference-undiscoverable" for f in received.findings),
+                    owned,
+                )
+                self.assertEqual(received.stages[stage].work.attempted, 0)
+
+    def test_url_interruptions_need_private_work_before_retention(self) -> None:
+        modes: tuple[tuple[ReportMode, ReportStage, str], ...] = (
+            ("audit", "feeds", "feed-http-status"),
+            ("publication", "publication", "publication-http-status"),
+        )
+        for (mode, stage, sibling), bound, reverse, pressure in product(
+            modes, (False, True), (False, True), (False, True)
+        ):
+            with self.subTest(mode=mode, bound=bound, reverse=reverse, pressure=pressure):
+                report, (first, second) = _shared_url_report(mode)
+                prefix = network("8.8.8.0/24") if mode == "audit" else None
+                report.start(stage, (first, second))
+                report.attempt(stage, first)
+                if mode == "audit" and reverse:
+                    report.add(stage, "warning", "omitted-fields", prefix, work_id=first)
+                report.add(
+                    stage, "incomplete", "dns-timeout", prefix, work_id=first if bound else None
+                )
+                if mode == "audit" and not reverse:
+                    report.add(stage, "warning", "omitted-fields", prefix, work_id=first)
+                report.attempt(stage, second)
+                report.add(stage, "failure", sibling, prefix, work_id=second)
+                report.evaluate(stage, second, Disposition.FAILURE)
+                report.finish(stage)
+                if pressure:
+                    for i in range(101):
+                        report.add("input", "warning", f"warning-{i}")
+                result = finalise_report(report.snapshot())
+                self.assertEqual(result.exit_status, 2)
+                self.assertEqual(result.receipts is not None, mode == "publication" and bound)
+                self.assertIn(sibling, {finding.code for finding in result.findings})
+                self.assertEqual(
+                    any(finding.code == "dns-timeout" for finding in result.findings),
+                    mode == "publication" and bound,
+                )
+                self.assertEqual(
+                    decode_report(result.text, mode, wire.REVISION).outcome, "incomplete"
+                )
+
+    def test_stage_wide_feed_and_publication_guards_do_not_claim_url_work(self) -> None:
+        cases: tuple[tuple[ReportMode, ReportStage, str, bool], ...] = (
+            ("audit", "feeds", "authority-selection-mismatch", False),
+            ("audit", "feeds", "deadline-exceeded", True),
+            ("publication", "publication", "main-reference-ipc-timeout", False),
+            ("publication", "publication", "publication-final-check-unavailable", True),
+        )
+        for mode, stage, code, attempted in cases:
+            with self.subTest(mode=mode, code=code):
+                report, urls = _shared_url_report(mode)
+                if code != "authority-selection-mismatch":
+                    report.start(stage, urls)
+                if attempted:
+                    report.attempt(stage, urls[0])
+                report.add(stage, "incomplete", code)
+                result = finalise_report(report.snapshot())
+                self.assertIsNotNone(result.receipts)
+                self.assertEqual(result.outcome, "incomplete")
+                self.assertIn(code, {finding.code for finding in result.findings})
+                self.assertEqual(
+                    decode_report(result.text, mode, wire.REVISION).outcome, "incomplete"
+                )
+
+    def test_shared_label_cannot_substitute_successful_url_for_failed_url(self) -> None:
+        cases: tuple[tuple[ReportMode, ReportStage, str], ...] = (
+            ("audit", "feeds", "feed-http-status"),
+            ("publication", "publication", "publication-http-status"),
+        )
+        for mode, stage, code in cases:
+            for wrong in (False, True):
+                with self.subTest(mode=mode, wrong=wrong):
+                    report, urls = _shared_url_report(mode)
+                    label = network("8.8.8.0/24") if mode == "audit" else None
+                    report.start(stage, urls)
+                    for i, url in enumerate(urls):
+                        report.attempt(stage, url)
+                        if i == int(wrong):
+                            report.add(stage, "failure", code, label, work_id=url)
+                        report.evaluate(
+                            stage, url, Disposition.COMPLETE if i else Disposition.FAILURE
+                        )
+                    report.finish(stage)
+                    result = finalise_report(report.snapshot())
+                    self.assertEqual(result.outcome, "incomplete" if wrong else "failure")
+                    self.assertEqual(result.receipts is None, wrong)
+                    self.assertEqual(any(f.code == code for f in result.findings), not wrong)
+                    received = decode_report(result.text, mode, wire.REVISION)
+                    self.assertEqual(received.outcome, result.outcome)
+
+    def test_stage_guards_are_validated_against_frozen_work_in_either_order(self) -> None:
+        codes = (
+            "authority-selection-mismatch",
+            "main-reference-ipc-timeout",
+            "publication-final-check-unavailable",
+            "deadline-exceeded",
+        )
+        for code, completed, before, saturated in product(
+            codes, (0, 1, 2), (False, True), (False, True)
+        ):
+            with self.subTest(code=code, completed=completed, before=before, saturated=saturated):
+                report, urls = _shared_url_report("publication")
+                report.start("publication", urls)
+                if before:
+                    report.add("publication", "incomplete", code)
+                for url in urls[:completed]:
+                    report.attempt("publication", url)
+                    report.add("publication", "failure", "publication-http-status", work_id=url)
+                    report.evaluate("publication", url, Disposition.FAILURE)
+                if completed:
+                    report.finish("publication")
+                if not before:
+                    report.add("publication", "incomplete", code)
+                if saturated:
+                    for i in range(101):
+                        report.add("input", "warning", f"compact-{i}")
+                final = finalise_report(report.snapshot())
+                valid = completed == 0 or (
+                    completed == 1
+                    and code
+                    in {
+                        "publication-final-check-unavailable",
+                        "deadline-exceeded",
+                    }
+                )
+                self.assertEqual(final.receipts is not None, valid)
+                findings = {f.code for f in final.findings}
+                self.assertEqual(code in findings, valid)
+                self.assertEqual("publication-http-status" in findings, completed > 0)
+                self.assertEqual(
+                    decode_report(final.text, "publication", wire.REVISION).outcome, "incomplete"
+                )
+
+    def test_public_deadline_survives_if_either_private_contributor_supports_it(self) -> None:
+        modes: tuple[tuple[ReportMode, ReportStage], ...] = (
+            ("audit", "feeds"),
+            ("publication", "publication"),
+        )
+        for (mode, stage), completed, (guard, work), first, pressure, labelled in product(
+            modes,
+            (0, 1, 2),
+            ((True, False), (False, True), (True, True)),
+            (True, False),
+            (True, False),
+            (True, False),
+        ):
+            with self.subTest(
+                mode=mode,
+                completed=completed,
+                guard=guard,
+                work=work,
+                first=first,
+                pressure=pressure,
+                labelled=labelled,
+            ):
+                report, urls = _shared_url_report(mode)
+                report.start(stage, urls)
+                report.attempt(stage, urls[0])
+                prefix = network("8.8.8.0/24") if labelled else None
+                for is_guard in (first, not first):
+                    if is_guard and guard:
+                        report.add(stage, "incomplete", "deadline-exceeded")
+                    if not is_guard and work:
+                        report.add(
+                            stage, "incomplete", "deadline-exceeded", prefix, work_id=urls[0]
+                        )
+                for index in range(completed):
+                    report.attempt(stage, urls[index])
+                    report.evaluate(stage, urls[index])
+                report.finish(stage)
+                if pressure:
+                    for i in range(101):
+                        report.add("input", "warning", f"compact-{i}")
+                valid_guard = guard and completed < 2
+                valid_work = work and completed == 0
+                expected: set[str | None] = {None} if valid_guard else set()
+                if valid_work:
+                    expected.add(str(prefix) if prefix is not None else None)
+                final = finalise_report(report.snapshot())
+                self.assertEqual(
+                    final.receipts is not None, guard == valid_guard and work == valid_work
+                )
+                decoded = decode_report(final.text, mode, wire.REVISION)
+                self.assertEqual(
+                    {
+                        f.prefix
+                        for f in decoded.findings
+                        if f.stage == stage and f.code == "deadline-exceeded"
+                    },
+                    expected,
+                )
+
+    def test_evicted_url_conflict_keeps_another_urls_shared_byte_mismatch(self) -> None:
+        report, urls = _shared_url_report("publication", 102)
+        report.start("publication", urls)
+        for url in urls:
+            report.attempt("publication", url)
+        report.add("publication", "failure", "publication-byte-mismatch", work_id=urls[1])
+        for index, url in enumerate(urls[2:]):
+            report.add("publication", "failure", f"managed-fixture-{index}", work_id=url)
+        report.add("publication", "failure", "publication-http-status", work_id=urls[0])
+        self.assertNotIn("publication-http-status", {f.code for f in report.snapshot().findings})
+        for _ in range(2):
+            report.add("publication", "failure", "publication-byte-mismatch", work_id=urls[0])
+        for url in urls:
+            report.evaluate("publication", url, Disposition.FAILURE)
+        report.finish("publication")
+        result = finalise_report(report.snapshot())
+        self.assertEqual(result.exit_status, 2)
+        self.assertIsNone(result.receipts)
+        self.assertIn("publication-byte-mismatch", {f.code for f in result.findings})
+        self.assertIsNone(decode_report(result.text, "publication", wire.REVISION).receipts)
+        report.reset("publication")
+        complete_work(report, "publication", *urls)
+        reset = finalise_report(report.snapshot())
+        self.assertEqual(reset.exit_status, 0)
+        self.assertIsNotNone(reset.receipts)
+
+    def test_two_post_mismatch_warnings_suppress_only_the_secondary_diagnoses(self) -> None:
+        codes = ("deadline-exceeded", "managed-record-size-limit")
+        for order in permutations(codes):
+            for distinct in (False, True):
+                with self.subTest(order=order, distinct=distinct):
+                    report, urls = _shared_url_report("publication")
+                    report.start("publication", urls)
+                    for i, url in enumerate(urls):
+                        report.attempt("publication", url)
+                        warnings = (
+                            (order if distinct else (order[0], order[0])) if not i else (codes[1],)
+                        )
+                        for code in warnings:
+                            report.add("publication", "warning", code, work_id=url)
+                        report.add(
+                            "publication", "failure", "publication-byte-mismatch", work_id=url
+                        )
+                        report.evaluate("publication", url, Disposition.FAILURE)
+                    report.finish("publication")
+                    final = finalise_report(report.snapshot())
+                    self.assertEqual(final.outcome, "incomplete" if distinct else "failure")
+                    self.assertEqual(final.receipts is None, distinct)
+                    self.assertEqual(
+                        {f.code for f in final.findings if f.stage == "publication"},
+                        {"publication-byte-mismatch", codes[1]}
+                        if distinct
+                        else {"publication-byte-mismatch", order[0], codes[1]},
+                    )
+                    self.assertEqual(
+                        decode_report(final.text, "publication", wire.REVISION).outcome,
+                        final.outcome,
+                    )
+
+    def test_audit_parser_ownership_is_order_independent_and_leaves_delegated_support(self) -> None:
+        a, b = map(network, ("8.8.8.0/24", "8.8.8.128/25"))
+        claims: tuple[tuple[ReportSeverity, str, Network], ...] = (
+            ("warning", "omitted-fields", a),
+            ("warning", "noncanonical-ipv6", b),
+            ("incomplete", "deadline-exceeded", a),
+            ("warning", "delegated-feed-has-no-in-scope-data", b),
+        )
+        for order in permutations(claims):
+            report, (managed, independent) = _mixed_role_audit()
+            report.evaluate("feeds", managed)
+            for severity, code, prefix in order:
+                report.add("feeds", severity, code, prefix, work_id=independent)
+            report.finish("feeds")
+            result = finalise_report(report.snapshot())
+            self.assertIsNone(result.receipts)
+            self.assertEqual(
+                {f.code for f in result.findings if f.stage == "feeds"}, {claims[-1][1]}
+            )
+            self.assertEqual(
+                decode_report(result.text, "audit", wire.REVISION).outcome, "incomplete"
+            )
+
+    def test_feed_diagnostic_roles_bind_to_the_actual_url(self) -> None:
+        a = network("8.8.8.0/24")
+        claims: tuple[tuple[ReportSeverity, str, bool], ...] = (
+            ("warning", "delegated-feed-has-no-in-scope-data", True),
+            ("warning", "lf-line-ending", True),
+            ("failure", "fetched-publication-requires-crlf", False),
+            ("incomplete", "dns-timeout", True),
+        )
+        for severity, code, delegated in claims:
+            for wrong in (False, True):
+                with self.subTest(code=code, wrong=wrong):
+                    report, urls = _mixed_role_audit()
+                    url = urls[int(delegated != wrong)] if code != "dns-timeout" else urls[1]
+                    selected_code = (
+                        "deadline-exceeded" if code == "dns-timeout" and not wrong else code
+                    )
+                    report.add("feeds", severity, selected_code, a, work_id=url)
+                    if code == "dns-timeout":
+                        label = a if wrong else network("8.8.8.128/25")
+                        report.add(
+                            "feeds",
+                            "warning",
+                            "omitted-fields" if wrong else "delegated-feed-has-no-in-scope-data",
+                            label,
+                            work_id=url,
+                        )
+                    for candidate in urls:
+                        if code == "dns-timeout" and candidate == url:
+                            continue
+                        state = (
+                            Disposition.WARNING if severity == "warning" else Disposition.FAILURE
+                        )
+                        report.evaluate(
+                            "feeds", candidate, state if candidate == url else Disposition.COMPLETE
+                        )
+                    report.finish("feeds")
+                    result = finalise_report(report.snapshot())
+                    self.assertEqual(result.receipts is None, wrong)
+                    self.assertEqual(
+                        any(f.code == selected_code for f in result.findings), not wrong
+                    )
+                    self.assertEqual(
+                        decode_report(result.text, "audit", wire.REVISION).outcome, result.outcome
+                    )
+
+    def test_corrupted_observation_evidence_cannot_reach_the_wire(self) -> None:
+        audit = _report("audit").snapshot()
+        evidence = audit.observations
+        assert evidence is not None
+        for change in (
+            {"scope": "other"},
+            {"matching_paths": True},
+            {"matching_paths": 0},
+            {"trace": "private-synthetic-example"},
+            {"evaluated_at": "never"},
+            {"snapshot_at": "1999-01-01T00:00:00Z"},
+            {"snapshot_rows": 30_001},
+        ):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                ObservationEvidence.from_document({**evidence.document(), **change})
+        for draft in (
+            replace(audit, observations=None),
+            replace(audit, observations=replace(evidence, prefixes=2)),
+            replace(_report("publication").snapshot(), observations=evidence),
+        ):
+            with self.assertRaises(ValueError):
+                finalise_report(draft)
+        corrupt = replace(audit)
+        object.__setattr__(corrupt, "observations", {"trace": "private-synthetic-example"})
+        with self.assertRaises(ValueError):
+            finalise_report(corrupt)
+        self.assertEqual(finalise_report(audit).document()["observations"], evidence.document())
+
+    def test_execution_draft_cannot_supply_a_verdict_or_wire_document(self) -> None:
+        cases: tuple[tuple[ReportMode, ReportStage], ...] = (
+            ("audit", "input"),
+            ("audit", "bgp"),
+            ("publication", "input"),
+            ("publication", "currency"),
+        )
+        for mode, stage in cases:
+            for disposition in (Disposition.FAILURE, Disposition.WARNING, Disposition.COMPLETE):
+                with self.subTest(mode=mode, stage=stage, disposition=disposition):
+                    report = _report(mode, stage, disposition)
+                    draft = report.snapshot()
+                    raw, outcome = final_pair(draft)
+                    self.assertEqual(
+                        outcome, "pass" if disposition is Disposition.COMPLETE else "incomplete"
+                    )
+                    self.assertEqual(decode_report(raw, mode, wire.REVISION).outcome, outcome)
+                    for state in (report, draft):
+                        self.assertFalse(hasattr(state, "outcome"))
+                        self.assertFalse(hasattr(state, "document"))
+
+    def test_authority_and_url_findings_cannot_borrow_a_sibling_disposition(self) -> None:
+        cases: tuple[tuple[ReportMode, ReportStage, Disposition, str], ...] = (
+            ("audit", "authority", Disposition.WARNING, "rdap-geofeed-media-type-missing"),
+            ("publication", "authority", Disposition.WARNING, "rdap-geofeed-media-type-missing"),
+            ("audit", "feeds", Disposition.FAILURE, "feed-http-status"),
+            ("audit", "feeds", Disposition.WARNING, "omitted-fields"),
+            ("publication", "publication", Disposition.FAILURE, "publication-http-status"),
+        )
+        for mode, stage, disposition, code in cases:
+            for wrong in (False, True):
+                with self.subTest(mode=mode, stage=stage, code=code, wrong=wrong):
+                    report = _report(mode, with_authority=False)
+                    scope = InputObligations.derive(
+                        frozenset(map(network, ("8.8.8.0/24", "9.9.9.0/24"))),
+                        frozenset(),
+                        b"8.8.8.0/24,,,,\r\n9.9.9.0/24,,,,\r\n",
+                        _POLICY,
+                    )
+                    labels = scope.required_prefixes
+                    urls = (_URL, _URL + "-sibling")
+                    result: ReportSeverity = (
+                        "warning" if disposition is Disposition.WARNING else "failure"
+                    )
+                    report.plan_authority(frozenset(labels), labels, scope=scope)
+                    for i, part in enumerate(scope.partitions):
+                        report.attempt("authority", part.prefix)
+                        if stage == "authority" and i == 0:
+                            report.add(stage, result, code, labels[int(wrong)])
+                        span = Span.of(part.prefix)
+                        report.record_prefix(
+                            cover(part, (CellWitness(span, False, urls[i], span),)),
+                            disposition
+                            if stage == "authority" and i == 0
+                            else Disposition.COMPLETE,
+                        )
+                    report.finish("authority")
+                    report.record_discovery(2, 2)
+                    downstream: ReportStage = "feeds" if mode == "audit" else "publication"
+                    report.start(downstream, urls)
+                    for i, url in enumerate(urls):
+                        report.attempt(downstream, url)
+                        if stage == downstream and i == 0:
+                            report.add(stage, result, code, labels[int(wrong)], work_id=url)
+                        report.evaluate(
+                            downstream,
+                            url,
+                            disposition if stage == downstream and i == 0 else Disposition.COMPLETE,
+                        )
+                    report.finish(downstream)
+                    raw, outcome = final_pair(report.snapshot())
+                    self.assertEqual(outcome, "incomplete" if wrong else result)
+                    decoded = decode_report(raw, mode, wire.REVISION)
+                    self.assertEqual(decoded.receipts is None, wrong)
+                    self.assertEqual(any(f.code == code for f in decoded.findings), not wrong)
+
     def test_invalid_partition_cannot_reinstate_a_contradicted_sibling_absence(self) -> None:
         prefixes = ("8.8.8.8/32", "9.9.9.9/32", "11.0.0.0/32")
         candidates = frozenset(map(network, prefixes))
@@ -130,7 +823,7 @@ class ReceiptConsistencyTests(unittest.TestCase):
         report.add("input", "failure", "candidate-not-accepted-revision")
         for stage in ("currency", "authority", "publication"):
             report.skip(stage, StageReason.INVALID_INPUT)
-        raw, outcome = serialise_report(report.snapshot())
+        raw, outcome = final_pair(report.snapshot())
         self.assertEqual(outcome, "failure")
         self.assertIsNotNone(decode_report(raw, "publication", wire.REVISION).receipts)
 
@@ -138,10 +831,10 @@ class ReceiptConsistencyTests(unittest.TestCase):
         report = _report("publication", "input", Disposition.WARNING)
         report.add("input", "warning", "legacy-blank-country")
         snapshot = report.snapshot()
-        raw, outcome = serialise_report(snapshot)
+        raw, outcome = final_pair(snapshot)
         self.assertEqual(outcome, "warning")
         self.assertIsNotNone(decode_report(raw, "publication", wire.REVISION).receipts)
-        raw, outcome = serialise_report(replace(snapshot, findings=()))
+        raw, outcome = final_pair(replace(snapshot, findings=()))
         self.assertEqual(outcome, "incomplete")
         self.assertIsNone(decode_report(raw, "publication", wire.REVISION).receipts)
 
@@ -154,12 +847,10 @@ class ReceiptConsistencyTests(unittest.TestCase):
         )
         for mode, stage in cases:
             with self.subTest(mode=mode, stage=stage):
-                raw, outcome = serialise_report(_report(mode).snapshot())
+                raw, outcome = final_pair(_report(mode).snapshot())
                 self.assertEqual(outcome, "pass")
                 self.assertIsNotNone(decode_report(raw, mode, wire.REVISION).receipts)
-                raw, outcome = serialise_report(
-                    _report(mode, stage, Disposition.FAILURE).snapshot()
-                )
+                raw, outcome = final_pair(_report(mode, stage, Disposition.FAILURE).snapshot())
                 self.assertEqual(outcome, "incomplete")
                 self.assertIsNone(decode_report(raw, mode, wire.REVISION).receipts)
 
@@ -220,7 +911,7 @@ class ReceiptConsistencyTests(unittest.TestCase):
                 )
 
     def test_rpki_distinct_failure_labels_cannot_exceed_evaluated_routes(self) -> None:
-        raw, _ = serialise_report(_report("audit").snapshot())
+        raw, _ = final_pair(_report("audit").snapshot())
         doc: wire.Object = json.loads(raw)
         first = _row("rpki", "failure", "rpki-invalid-asn", str(_ROUTE))
         second = _row("rpki", "failure", "rpki-invalid-length", str(_ROUTE))

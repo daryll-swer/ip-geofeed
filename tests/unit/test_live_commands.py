@@ -5,20 +5,26 @@ import socket
 import unittest
 from collections.abc import Callable
 from contextlib import redirect_stderr
-from unittest.mock import patch
+from dataclasses import replace
+from unittest.mock import Mock, patch
 
 from ip_geofeed.authority.evidence import Evidence
+from ip_geofeed.authority.routing import Observation
 from ip_geofeed.domain.common import InputError
 from ip_geofeed.domain.networks import network
 from ip_geofeed.domain.observations import ObservationEvidence
 from ip_geofeed.domain.policy import Policy
 from ip_geofeed.domain.reports import Report, ReportMode
+from ip_geofeed.evidence import encoding
+from ip_geofeed.evidence.receipts import MAX_PARTITIONS, Receipts
+from ip_geofeed.evidence.validation import decode_report
 from ip_geofeed.geofeed.parser import Feed
 from ip_geofeed.github.ref_channel import END_ENV, FD_ENV, MainRefChecks, inherited_main_ref
 from ip_geofeed.github.reporting import validate_report
 from ip_geofeed.networking.deadlines import Deadline, FetchError
+from ip_geofeed.networking.transport import Response
 from ip_geofeed.operations.publication import main
-from tests.support.audit import NO_POLICY
+from tests.support.audit import MANAGED, NO_POLICY, fake_evidence, reg
 from tests.support.fixtures import (
     OBSERVATION_TIME,
     Timer,
@@ -32,6 +38,104 @@ class AuthorityCommandTests(unittest.TestCase):
     revision = "a" * 40
     raw = b"8.8.8.0/24,US,,,\r\n"
     policy_raw = b'{"version":1,"delegations":[],"https_ports":[]}'
+
+    def test_live_commands_emit_one_final_line_with_actual_private_receipts(self) -> None:
+        cases: tuple[tuple[ReportMode, int, bool], ...] = (
+            ("audit", 200, False),
+            ("audit", 404, False),
+            ("audit", 404, True),
+            ("publication", 200, False),
+            ("publication", 404, False),
+        )
+        for mode, http, malformed in cases:
+            with self.subTest(mode=mode, http=http, malformed=malformed):
+                source = fake_evidence()
+                item = reg("8.8.8.0/24", (MANAGED,))
+                source.ranges.return_value = ([item], item)
+                source.transport.get.return_value = Response(http, self.raw, {}, MANAGED)
+                route = network("11.0.0.0/24")
+                evidence = ObservationEvidence(OBSERVATION_TIME, OBSERVATION_TIME, 1, 1, 1, 1)
+                source.observations.return_value = Observation((route,), evidence)
+                if malformed:
+                    source.observations.return_value = Mock(
+                        prefixes=(route,),
+                        evidence=ObservationEvidence(
+                            OBSERVATION_TIME, OBSERVATION_TIME, 1, 1, 0, 0
+                        ),
+                    )
+                source.rpki.return_value = "valid"
+                with (
+                    patch(f"{self.command}.Clock", return_value=Timer().clock),
+                    patch(f"{self.command}.read_bounded", return_value=self.raw),
+                    patch(f"{self.command}.load_policy", return_value=NO_POLICY),
+                    patch(f"{self.command}.read_policy", return_value=self.policy_raw),
+                    patch(f"{self.command}.require_accepted_inputs"),
+                    patch(f"{self.command}.Transport", return_value=source.transport),
+                    patch(f"{self.command}.Evidence", return_value=source),
+                    patch(f"{self.command}.current_main", return_value=True),
+                    patch("builtins.print") as output,
+                ):
+                    status = main(mode, ["--revision", self.revision])
+                output.assert_called_once()
+                (line,) = output.call_args.args
+                report = decode_report(line, mode, self.revision)
+                self.assertIsNotNone(report.receipts)
+                expected = "incomplete" if malformed else "pass" if http == 200 else "failure"
+                self.assertEqual(report.outcome, expected)
+                self.assertEqual(status, {"pass": 0, "failure": 1, "incomplete": 2}[expected])
+                if malformed:
+                    self.assertIsNone(report.observations)
+                    self.assertLessEqual(
+                        {"malformed-bgp-observation", "feed-http-status"},
+                        {finding.code for finding in report.findings},
+                    )
+                elif mode == "audit":
+                    self.assertEqual(report.observations, evidence)
+
+    def test_receipt_encoding_failure_emits_one_incomplete_cli_line(self) -> None:
+        source = fake_evidence()
+        item = reg("8.8.8.0/24", (MANAGED,))
+        source.ranges.return_value = ([item], item)
+        source.transport.get.return_value = Response(200, self.raw, {}, MANAGED)
+        encode = encoding.encode_receipts
+        for invalid in (False, True):
+
+            def encode_boundary(
+                receipts: Receipts, *, corrupt: bool = invalid
+            ) -> dict[str, object]:
+                (row,) = receipts.selections
+                self.assertEqual(row.partition, 0)
+                if corrupt:
+                    receipts = replace(
+                        receipts, selections=(replace(row, partition=MAX_PARTITIONS),)
+                    )
+                return encode(receipts)
+
+            with (
+                self.subTest(invalid=invalid),
+                patch(f"{self.command}.Clock", return_value=Timer().clock),
+                patch(f"{self.command}.read_bounded", return_value=self.raw),
+                patch(f"{self.command}.read_policy", return_value=self.policy_raw),
+                patch(f"{self.command}.require_accepted_inputs"),
+                patch(f"{self.command}.Transport", return_value=source.transport),
+                patch(f"{self.command}.Evidence", return_value=source),
+                patch(f"{self.command}.current_main", return_value=True),
+                patch.object(encoding, "encode_receipts", side_effect=encode_boundary) as encoder,
+                patch("builtins.print") as output,
+            ):
+                self.assertEqual(
+                    main("publication", ["--revision", self.revision]), 2 if invalid else 0
+                )
+            encoder.assert_called_once()
+            output.assert_called_once()
+            (line,) = output.call_args.args
+            self.assertNotIn("\n", line)
+            result = decode_report(line, "publication", self.revision)
+            self.assertEqual(result.outcome, "incomplete" if invalid else "pass")
+            self.assertEqual(result.receipts is None, invalid)
+            self.assertEqual(
+                any(f.code == "receipt-evidence-unavailable" for f in result.findings), invalid
+            )
 
     def test_inadmissible_candidates_never_construct_live_transport(self) -> None:
         raw = b"".join(f"11.0.{i // 256}.{i % 256}/32,,,,\r\n".encode("ascii") for i in range(1024))
@@ -99,9 +203,10 @@ class AuthorityCommandTests(unittest.TestCase):
         def interrupted_audit(
             _feed: Feed, _policy: Policy, _evidence: Evidence, _deadline: Deadline, report: Report
         ) -> None:
-            report.observations = ObservationEvidence(
-                OBSERVATION_TIME, OBSERVATION_TIME, 1, 1, 1, 1
-            ).document()
+            report.record_observation(
+                ObservationEvidence(OBSERVATION_TIME, OBSERVATION_TIME, 1, 1, 1, 1),
+                (network("11.0.0.0/24"),),
+            )
             complete_work(report, "bgp")
             report.add("input", "warning", "input-warning")
 

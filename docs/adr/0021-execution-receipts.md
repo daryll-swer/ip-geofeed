@@ -67,6 +67,26 @@ before optional diagnostics. The 100-finding limit is a ceiling, not
 a guarantee that 100 entries fit. If necessary report incomplete;
 never remove evidence to produce a pass.
 
+## One producer verdict
+
+An execution summary can look complete even when a receipt cannot be
+encoded. Previously a snapshot could say pass and the encoder could
+then return incomplete. This decision supersedes treating a snapshot
+as a verdict. It does not change the v4 format or exit mapping.
+
+Preserve diagnostic support for the actual work before hiding private
+identities or discarding detail. A failure for one URL cannot explain
+another URL's disposition. A combined byte-mismatch finding may cover
+several responses only if those responses actually mismatched.
+Reset this support with its work, even if a URL recurs.
+
+Use one retention policy during collection and final fitting. Protect
+decisive representatives, prerequisites and loss markers. Check the
+frozen draft, project receipts and fit the complete line **before**
+exposing a verdict. Both stdout and exit status come from that final
+value. A consumer still independently verifies the received evidence.
+See the [finalisation controls](../evidence-contract.md#producer-finalisation).
+
 ## Revision checkpoints
 
 Counting responses across the whole process could allow the first

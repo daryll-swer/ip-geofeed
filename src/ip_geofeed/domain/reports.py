@@ -1,9 +1,8 @@
 """Logical work and bounded public findings for the live checks."""
 
-import json
 import re
-from collections.abc import Collection, Hashable, Iterable, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Collection, Hashable, Iterable
+from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from typing import Literal
 
@@ -39,7 +38,9 @@ from ip_geofeed.domain.findings import ReportOutcome as ReportOutcome
 from ip_geofeed.domain.findings import ReportSeverity as ReportSeverity
 from ip_geofeed.domain.networks import Network, public_ip
 from ip_geofeed.domain.obligations import AuthorityScope, CellWitness, PrefixWitness
-from ip_geofeed.domain.observations import OBSERVATION_FIELDS, ObservationEvidence
+from ip_geofeed.domain.observations import ObservationEvidence
+from ip_geofeed.domain.retention import MAX_FINDINGS as MAX_FINDINGS
+from ip_geofeed.domain.retention import PREREQUISITES, REFERENCE_COLLISION, discard_optional
 
 type ReportMode = Literal["audit", "publication"]
 REPORT_EXIT: dict[ReportOutcome, int] = {
@@ -56,7 +57,6 @@ STAGES: dict[ReportMode, tuple[ReportStage, ...]] = {
     "audit": ("input", "bgp", "rpki", "authority", "feeds"),
     "publication": ("input", "currency", "authority", "publication"),
 }
-MAX_FINDINGS = 100
 MAX_REPORT_CHARS = 32768
 REPORT_VERSION = 4
 MAX_CANDIDATES = 1024
@@ -64,6 +64,12 @@ MAX_SELECTIONS = 4096
 SHA = re.compile(r"[0-9a-f]{40}")
 _RPKI_INVALID_CODES = frozenset({"rpki-invalid-asn", "rpki-invalid-length"})
 _RPKI_FAILURE_CODES = _RPKI_INVALID_CODES | {"rpki-not-found"}
+DELEGATED_FEED_WARNING = "delegated-feed-has-no-in-scope-data"
+_SWEEP_GUARDS = frozenset(
+    {"main-reference-ipc-timeout", "main-reference-ipc-unavailable", "main-reference-unavailable"}
+)
+_PUBLICATION_FINAL_GUARD = "publication-final-check-unavailable"
+_SELECTION_GUARD = "authority-selection-mismatch"
 _REPORT_ONLY_CODES = frozenset(
     {
         FINDING_LIMIT,
@@ -140,19 +146,80 @@ class RunBinding:
             raise ValueError("invalid run binding")
 
 
-def report_outcome(
-    stages: Mapping[ReportStage, Execution], findings: Iterable[Finding]
-) -> ReportOutcome:
-    """Derive the report verdict without using findings as execution evidence."""
-    if any(stage.state == StageState.SUPERSEDED for stage in stages.values()):
-        return "superseded"
-    if any(stage.state == StageState.INCOMPLETE for stage in stages.values()):
-        return "incomplete"
-    outcome: ReportOutcome = "pass"
-    for finding in findings:
-        if finding.severity != "info" and SEVERITY[finding.severity] > SEVERITY[outcome]:
-            outcome = finding.severity
-    return outcome
+@dataclass(frozen=True, slots=True)
+class UrlClaims:
+    """Private terminal and warning ownership, independent of arrival order."""
+
+    terminal: tuple[ReportSeverity, str, Network | None] | None = None
+    warning_owner: tuple[str | None, Network | None] | None = None
+    warned: bool = False
+    competing_terminals: bool = False
+    competing_warnings: bool = False
+
+    def supports(self, finding: Finding) -> bool:
+        if self.competing_terminals:
+            return False
+        terminal = self.terminal
+        if self.warned and terminal is not None:
+            allowed = (
+                ("incomplete", "deadline-exceeded")
+                if finding.stage == "feeds"
+                else ("failure", "publication-byte-mismatch")
+            )
+            if (terminal[0], terminal[1]) != allowed:
+                return False
+        if finding.stage == "feeds" and finding.code == DELEGATED_FEED_WARNING:
+            return True  # Per-choice warnings do not claim the parser's owner.
+        if finding.severity == "warning" or (
+            finding.stage == "feeds" and finding.severity == "incomplete"
+        ):
+            if self.competing_warnings:
+                return False
+            if finding.stage == "feeds" and terminal is not None and self.warning_owner is not None:
+                return terminal[2] == self.warning_owner[1]
+        return True
+
+
+@dataclass(slots=True)
+class _UrlEvidence:
+    prefixes: set[Network] = field(default_factory=set)
+    delegated: set[Network] = field(default_factory=set)
+    managed: bool = False
+    claims: UrlClaims = field(default_factory=UrlClaims)
+
+
+@dataclass(frozen=True, slots=True)
+class WorkFindings:
+    """Private support captured before public retention, scoped to one stage generation."""
+
+    representatives: tuple[tuple[Hashable, Finding], ...]
+    contributors: tuple[tuple[Finding, frozenset[Hashable]], ...]
+    unsupported: bool
+    urls: tuple[tuple[Hashable, UrlClaims], ...]
+    guards: frozenset[str]
+
+
+def supports_url_guard(code: str, work: IdentityEvidence, execution: Execution) -> bool:
+    """Check stage-level observations against frozen work rather than call order."""
+    if execution.state != StageState.INCOMPLETE:
+        return False
+    if code == _SELECTION_GUARD:
+        return not work.attempted
+    if code in _SWEEP_GUARDS:
+        return work.plan is not None and not work.attempted
+    if code == _PUBLICATION_FINAL_GUARD:
+        return work.plan is not None and work.plan.ids != {identity for identity, _ in work.results}
+    return code == "deadline-exceeded"
+
+
+def authority_collision(prefixes: Iterable[PrefixWitness]) -> bool:
+    """Corroborate the aggregate collision from completed registration witnesses."""
+    managed: set[str] = set()
+    delegated: set[str] = set()
+    for witness in prefixes:
+        for _, independent, url in witness.references:
+            (delegated if independent else managed).add(url)
+    return bool(managed & delegated)
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,99 +237,20 @@ class ReceiptSource:
     bgp: IdentityEvidence
     currency: IdentityEvidence
     route_findings_projectable: bool
+    work_findings: tuple[tuple[ReportStage, WorkFindings], ...]
 
 
 @dataclass(frozen=True, slots=True)
-class ReportSnapshot:
-    """Detached immutable evidence for one stdout record and exit status."""
+class ReportDraft:
+    """Detached execution and findings, before receipt and wire adjudication."""
 
     mode: ReportMode
     revision: str | None
     stages: tuple[tuple[ReportStage, Execution], ...]
     findings: tuple[Finding, ...]
-    observations: tuple[tuple[str, int | str], ...]
+    observations: ObservationEvidence | None
     discovery: DiscoveryCounts | None
     source: ReceiptSource = field(repr=False)
-
-    @property
-    def outcome(self) -> ReportOutcome:
-        return report_outcome(dict(self.stages), self.findings)
-
-    def document(self) -> dict[str, object]:
-        """Return detached JSON fields; caller edits cannot affect this snapshot."""
-        return {
-            "version": REPORT_VERSION,
-            "mode": self.mode,
-            "revision": self.revision,
-            "outcome": self.outcome,
-            "stages": {stage: execution.document() for stage, execution in self.stages},
-            "findings": [finding.document() for finding in self.findings],
-            "observations": dict(self.observations),
-            "discovery": self.discovery.document() if self.discovery is not None else None,
-        }
-
-
-def _eviction_index(findings: list[Finding]) -> int:
-    # Keep decisive evidence per stage, even if incomplete findings fill the report.
-    representatives: dict[tuple[ReportStage, ReportSeverity], int] = {}
-    prerequisites: dict[tuple[ReportStage, str], int] = {}
-    for i, finding in enumerate(findings):
-        if finding.severity != "info":
-            representatives.setdefault((finding.stage, finding.severity), i)
-        if finding.code in {
-            SIZE_LIMIT,
-            FINDING_LIMIT,
-            RPKI_EVIDENCE_MISSING,
-            RPKI_FINDING_CONTRADICTION,
-            EMPTY_BGP,
-            NO_MANAGED,
-            "receipt-evidence-unavailable",
-            "managed-and-delegated-reference-collision",
-        }:
-            prerequisites.setdefault((finding.stage, finding.code), i)
-    protected = set(representatives.values()) | set(prerequisites.values())
-
-    def eviction_key(index: int) -> tuple[int, int, int]:
-        finding = findings[index]
-        priority = 2 if index in protected else int(finding.code == OWNED_UNDISCOVERABLE)
-        return priority, SEVERITY[finding.severity], -index
-
-    return min(range(len(findings)), key=eviction_key)
-
-
-def _trim(findings: list[Finding], lost: set[ReportStage]) -> None:
-    while len(findings) + len(lost) > MAX_FINDINGS:
-        removed = findings.pop(_eviction_index(findings))
-        if removed.severity != "info":
-            lost.add(removed.stage)
-
-
-def _observations_fit(observations: dict[str, int | str]) -> bool:
-    # Bound the encoded metadata independently, including the cost of ASCII escaping.
-    remaining = MAX_REPORT_CHARS - len(observations)
-    for key, value in observations.items():
-        remaining -= len(key)
-        if isinstance(value, str):
-            remaining -= len(value)
-        elif value.bit_length() > 1024:
-            return False
-        if remaining < 0:
-            return False
-    return True
-
-
-def _bounded_routing_fields(
-    observations: dict[str, int | str],
-) -> tuple[tuple[str, int | str], ...]:
-    # An oversized extra field must not erase valid, intrinsically bounded routing evidence.
-    fields: dict[str, object] = {
-        key: value for key, value in observations.items() if key in OBSERVATION_FIELDS
-    }
-    try:
-        evidence = ObservationEvidence.from_document(fields)
-    except ValueError:
-        return ()
-    return tuple(evidence.document().items())
 
 
 @dataclass
@@ -271,11 +259,25 @@ class Report:
 
     mode: ReportMode
     revision: str | None = None
-    observations: dict[str, int | str] = field(default_factory=dict)
+    _observations: ObservationEvidence | None = field(default=None, init=False)
     _discovery: DiscoveryCounts | None = field(default=None, init=False)
     _progress: dict[ReportStage, Progress] = field(init=False)
     _findings: dict[ReportStage, list[Finding]] = field(init=False)
     _lost: set[ReportStage] = field(default_factory=set, init=False)
+    _decisive: set[tuple[ReportStage, ReportSeverity, str | None]] = field(
+        default_factory=set, init=False
+    )
+    _work_representatives: dict[
+        ReportStage, dict[tuple[Hashable, ReportSeverity, bool], Finding]
+    ] = field(default_factory=dict, init=False, repr=False)
+    _work_contributors: dict[Finding, set[Hashable]] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _unsupported_work_findings: set[ReportStage] = field(
+        default_factory=set, init=False, repr=False
+    )
+    _urls: dict[Hashable, _UrlEvidence] = field(default_factory=dict, init=False, repr=False)
+    _guards: dict[ReportStage, set[str]] = field(default_factory=dict, init=False, repr=False)
     _generation: int = field(default=0, init=False)
     _scope: AuthorityScope | None = field(default=None, init=False)
     _prefixes: dict[Network, PrefixWitness] = field(default_factory=dict, init=False)
@@ -299,6 +301,25 @@ class Report:
         if self._progress[stage] is not None:
             raise ValueError("stage already planned")
         self._progress[stage] = Plan(frozenset(ids))
+        if stage in {"feeds", "publication"}:
+            self._bind_urls(stage)
+
+    def _bind_urls(self, stage: ReportStage) -> None:
+        references = (
+            (witness.prefix, delegated, url)
+            for witness in self._prefixes.values()
+            for _, delegated, url in witness.references
+        )
+        for index, (prefix, delegated, url) in enumerate(references):
+            if index == MAX_SELECTIONS:
+                self._unsupported_work_findings.add(stage)
+                break
+            evidence = self._urls.setdefault(url, _UrlEvidence())
+            evidence.prefixes.add(prefix)
+            if delegated:
+                evidence.delegated.add(prefix)
+            else:
+                evidence.managed = True
 
     def plan_authority(
         self,
@@ -406,6 +427,17 @@ class Report:
         self._progress[stage] = None
         self._findings[stage].clear()
         self._lost.discard(stage)
+        self._decisive = {key for key in self._decisive if key[0] != stage}
+        self._work_representatives.pop(stage, None)
+        self._unsupported_work_findings.discard(stage)
+        self._guards.pop(stage, None)
+        self._work_contributors = {
+            finding: ids
+            for finding, ids in self._work_contributors.items()
+            if finding.stage != stage
+        }
+        if stage in {"feeds", "publication"}:
+            self._urls.clear()
         if stage == "authority":
             self._discovery = None
             self._scope = None
@@ -413,7 +445,7 @@ class Report:
             self.reset("feeds" if self.mode == "audit" else "publication")
         elif stage == "bgp":
             self._observed = None
-            self.observations.clear()
+            self._observations = None
             self.reset("rpki")
         elif stage == "rpki":
             self._route_claims.clear()
@@ -446,11 +478,24 @@ class Report:
         selected = tuple(cells)
         return len(selected) == len(expected) and set(selected) == expected
 
-    def record_origins(self, origins: Iterable[Network]) -> None:
+    @property
+    def observations(self) -> ObservationEvidence | None:
+        """Return the validated immutable observation, if one was collected."""
+        return self._observations
+
+    def record_observation(self, evidence: ObservationEvidence, origins: Iterable[Network]) -> None:
         """Bind the observed identity set before separately evaluating routes."""
-        if self.mode != "audit" or self._observed is not None:
+        if (
+            self.mode != "audit"
+            or self._observed is not None
+            or type(evidence) is not ObservationEvidence
+        ):
             raise ValueError("observed origins already recorded or unavailable in this mode")
-        self._observed = frozenset(origins)
+        observed = frozenset(origins)
+        if len(observed) != evidence.prefixes:
+            raise ValueError("observed origin count does not match the snapshot")
+        self._observed = observed
+        self._observations = evidence
 
     def record_discovery(self, selected_urls: int, managed_urls: int) -> None:
         """Publish distinct URL totals from fully evaluated authority prefixes."""
@@ -472,14 +517,50 @@ class Report:
             self._discovery = DiscoveryCounts(selected_urls, managed_urls)
 
     def has_failure(self, stage: ReportStage) -> bool:
-        """Check retained decisive evidence without inspecting the execution state."""
-        return any(finding.severity == "failure" for finding in self._findings[stage])
+        """Keep failed authority work blocking even if its diagnosis is rejected."""
+        if (stage, "failure", None) in self._decisive:
+            return True
+        if stage != "authority":
+            return False
+        progress = self._progress[stage]
+        if isinstance(progress, Active):
+            return Disposition.FAILURE in progress.results.values()
+        return isinstance(progress, Terminal) and any(
+            result == Disposition.FAILURE for _, result in progress.results
+        )
+
+    def _authority_failure_supported(self) -> bool:
+        if ("authority", "failure", None) not in self._decisive:
+            return False
+        if self._scope is None:
+            return True  # An unscoped negative can be reported with unavailable receipts.
+        if self._has_finding("authority", REFERENCE_COLLISION, "failure") and authority_collision(
+            self._prefixes.values()
+        ):
+            return True
+        representatives = self._work_representatives.get("authority", {})
+        return any(
+            result is Disposition.FAILURE and (identity, "failure", False) in representatives
+            for identity, result in identities(self._progress["authority"])[2]
+        )
+
+    def _empty_discovery_supported(self) -> bool:
+        if self._authority_failure_supported() or "authority" in self._lost:
+            return True
+        _, attempted, evaluated = identities(self._progress["authority"])
+        results = dict(evaluated)
+        for finding in self._findings["authority"]:
+            if finding.code != OWNED_UNDISCOVERABLE or finding.severity != "warning":
+                continue
+            if self._scope is None or any(
+                identity in attempted and results.get(identity) is not Disposition.COMPLETE
+                for identity in self._work_contributors.get(finding, ())
+            ):
+                return True
+        return False
 
     def _has_finding(self, stage: ReportStage, code: str, severity: ReportSeverity) -> bool:
-        return any(
-            finding.code == code and finding.severity == severity
-            for finding in self._findings[stage]
-        )
+        return (stage, severity, code) in self._decisive
 
     def _reject_route(self, route: Hashable) -> None:
         """Dispute findings without changing execution that was already recorded."""
@@ -616,7 +697,13 @@ class Report:
             self._reject_route(route)
 
     def add(
-        self, stage: ReportStage, severity: ReportSeverity, code: str, prefix: Network | None = None
+        self,
+        stage: ReportStage,
+        severity: ReportSeverity,
+        code: str,
+        prefix: Network | None = None,
+        *,
+        work_id: str | None = None,
     ) -> None:
         """Record a classified finding without changing execution progress."""
         if not CODE.fullmatch(code) or code in _REPORT_ONLY_CODES:
@@ -631,6 +718,15 @@ class Report:
         ):
             safe_prefix = str(prefix)
         finding = Finding(stage, severity, code, safe_prefix)
+        if (
+            stage in {"feeds", "publication"}
+            and severity == "incomplete"
+            and not self._url_interruption_fits(finding, prefix, work_id)
+        ):
+            self._unsupported_work_findings.add(stage)
+            return
+        if not self._record_work_finding(finding, prefix, work_id):
+            return
         if stage == "rpki":
             if prefix is None and severity == "failure":
                 self._unsupported_route_finding = True
@@ -642,26 +738,128 @@ class Report:
                 self._opaque_routes.setdefault(finding, set()).add(origin)
         self._retain_finding(finding)
 
+    def _url_interruption_fits(
+        self, finding: Finding, prefix: Network | None, work_id: str | None
+    ) -> bool:
+        # These guards describe a stage, not a URL read. Other interruption
+        # codes are open-ended but must be bound to an actual URL attempt.
+        code = finding.code
+        if code in _SWEEP_GUARDS or code == _PUBLICATION_FINAL_GUARD:
+            if finding.stage != "publication":
+                return False
+        elif code != _SELECTION_GUARD and not (code == "deadline-exceeded" and work_id is None):
+            return work_id is not None
+        if prefix is not None or work_id is not None:
+            return False
+        self._guards.setdefault(finding.stage, set()).add(code)
+        return True
+
+    def _record_work_finding(
+        self, finding: Finding, prefix: Network | None, work_id: str | None
+    ) -> bool:
+        stage = finding.stage
+        identity: Hashable | None
+        if stage == "authority" and finding.severity in {"warning", "failure"}:
+            identity = prefix
+            if prefix is None and finding.code == REFERENCE_COLLISION:
+                return True  # Receipt projection checks the cross-partition contributors.
+        elif stage in {"feeds", "publication"} and (
+            work_id is not None or finding.severity in {"warning", "failure"}
+        ):
+            identity = work_id
+            if finding.code == NO_MANAGED:
+                return True  # The skip checks discovery and currency, not per-URL work.
+            if self._scope is not None and not self._url_eligible(work_id, finding, prefix):
+                self._unsupported_work_findings.add(stage)
+                return False
+        else:
+            return True
+        # No identity can be inferred from a label or an unscoped diagnostic.
+        # Unscoped reports cannot project receipts; retain their diagnostic text.
+        if self._scope is None and identity is None:
+            self._unsupported_work_findings.add(stage)
+            return True
+        progress = self._progress[stage]
+        if (
+            identity is None
+            or not isinstance(progress, (Active, Terminal))
+            or identity not in progress.attempted
+        ):
+            self._unsupported_work_findings.add(stage)
+            return self._scope is None
+        representatives = self._work_representatives.setdefault(stage, {})
+        key = (identity, finding.severity, finding.code == DELEGATED_FEED_WARNING)
+        if key not in representatives and len(representatives) >= 4 * MAX_SELECTIONS:
+            self._unsupported_work_findings.add(stage)
+            return False
+        representatives.setdefault(key, finding)
+        if stage in {"feeds", "publication"}:
+            self._record_url_claim(identity, finding, prefix)
+        self._work_contributors.setdefault(finding, set()).add(identity)
+        return True
+
+    def _url_eligible(self, url: str | None, finding: Finding, prefix: Network | None) -> bool:
+        evidence = self._urls.get(url)
+        if evidence is None or (prefix is not None and prefix not in evidence.prefixes):
+            return False
+        if finding.code == DELEGATED_FEED_WARNING:
+            return prefix in evidence.delegated
+        if finding.code == "lf-line-ending":
+            return not evidence.managed
+        if finding.code == "fetched-publication-requires-crlf":
+            return evidence.managed
+        return True
+
+    def _record_url_claim(
+        self, identity: Hashable, finding: Finding, prefix: Network | None
+    ) -> None:
+        evidence = self._urls.setdefault(identity, _UrlEvidence())
+        claims = evidence.claims
+        if finding.severity in {"failure", "incomplete"}:
+            claim = (finding.severity, finding.code, prefix)
+            evidence.claims = replace(
+                claims,
+                terminal=claims.terminal or claim,
+                competing_terminals=claims.competing_terminals
+                or claims.terminal not in {None, claim},
+            )
+        elif finding.severity == "warning":
+            if finding.code == DELEGATED_FEED_WARNING:
+                evidence.claims = replace(claims, warned=True)
+            else:
+                owner = (finding.code if finding.stage == "publication" else None, prefix)
+                evidence.claims = replace(
+                    claims,
+                    warned=True,
+                    warning_owner=claims.warning_owner or owner,
+                    competing_warnings=claims.competing_warnings
+                    or claims.warning_owner not in {None, owner},
+                )
+
     def _retain_finding(self, finding: Finding) -> None:
+        self._decisive.add((finding.stage, finding.severity, None))
+        if finding.code in PREREQUISITES or finding.code == OWNED_UNDISCOVERABLE:
+            self._decisive.add((finding.stage, finding.severity, finding.code))
         rows = self._findings[finding.stage]
         if finding not in rows:
             rows.append(finding)
             if len(rows) > MAX_FINDINGS:
-                removed = rows.pop(_eviction_index(rows))
+                removed = discard_optional(rows)
+                if removed is None:
+                    raise ValueError("mandatory findings exceed the collection limit")
                 if finding.stage == "rpki":
                     self._opaque_routes.pop(removed, None)
+                self._work_contributors.pop(removed, None)
                 if removed.severity != "info":
                     self._lost.add(finding.stage)
 
     def _known_scope(self, stage: ReportStage) -> int | None:
-        if stage == "rpki":
-            prefixes = self.observations.get("prefixes")
-            if type(prefixes) is int and prefixes >= 0:
-                return prefixes
+        if stage == "rpki" and self.observations is not None:
+            return self.observations.prefixes
         if self._discovery is not None:
             if stage == "feeds":
                 return self._discovery.selected_urls
-            if stage == "publication" and not self.has_failure("authority"):
+            if stage == "publication" and not self._authority_failure_supported():
                 authority = self.execution("authority")
                 if (
                     authority.state == StageState.COMPLETE
@@ -674,6 +872,10 @@ class Report:
         """Inspect execution before finalising or using a dependent result."""
         progress = self._progress[stage]
         corroborated = self._known_scope(stage)
+        if stage in {"feeds", "publication"} and progress is None and corroborated == 0:
+            return Execution(
+                StageState.INCOMPLETE, StageReason.WORK_SCOPE_MISMATCH, Work(None, 0, 0)
+            )
         execution = describe(progress, corroborated or None)
         if (
             stage == "authority"
@@ -691,13 +893,12 @@ class Report:
             inconsistent = (
                 (
                     stage == "authority"
-                    and execution.state == StageState.COMPLETE
                     and (
-                        self._discovery is None
+                        (execution.state == StageState.COMPLETE and self._discovery is None)
                         or not (
-                            self._discovery.selected_urls
-                            or self.has_failure(stage)
-                            or self._has_finding(stage, OWNED_UNDISCOVERABLE, "warning")
+                            self._discovery is None
+                            or self._discovery.selected_urls
+                            or self._empty_discovery_supported()
                         )
                     )
                 )
@@ -742,8 +943,9 @@ class Report:
                 or candidate.reason == StageReason.WORK_UNFINISHED
             ) and self.has_failure("input")
         if reason == StageReason.UNREADABLE_INPUT:
-            return self.execution("input").state == StageState.INCOMPLETE and any(
-                finding.severity == "incomplete" for finding in self._findings["input"]
+            return (
+                self.execution("input").state == StageState.INCOMPLETE
+                and ("input", "incomplete", None) in self._decisive
             )
         if reason == StageReason.STALE_REVISION:
             return (
@@ -758,14 +960,14 @@ class Report:
                     not self.observations
                     and bgp.state == StageState.INCOMPLETE
                     and bgp.work.attempted == 1
-                    and any(finding.severity == "incomplete" for finding in self._findings["bgp"])
+                    and ("bgp", "incomplete", None) in self._decisive
                 )
             bgp = self.execution("bgp")
             return (
                 reason == StageReason.NO_OBSERVED_ROUTES
                 and (bgp.state == StageState.COMPLETE or bgp.reason == StageReason.WORK_UNFINISHED)
-                and type(self.observations.get("prefixes")) is int
-                and self.observations["prefixes"] == 0
+                and self.observations is not None
+                and self.observations.prefixes == 0
                 and self._has_finding("bgp", EMPTY_BGP, "warning")
             )
         if stage not in {"feeds", "publication"}:
@@ -775,7 +977,7 @@ class Report:
             return (
                 authority.state == StageState.INCOMPLETE
                 and (stage == "publication" or self._discovery is None)
-            ) or (stage == "publication" and self.has_failure("authority"))
+            ) or (stage == "publication" and self._authority_failure_supported())
         currency = self.execution("currency") if stage == "publication" else None
         return (
             (
@@ -793,7 +995,7 @@ class Report:
                     stage == "publication"
                     and reason == StageReason.NO_MANAGED_URLS
                     and self._discovery.managed_urls == 0
-                    and not self.has_failure("authority")
+                    and not self._authority_failure_supported()
                     and currency is not None
                     and (
                         currency.state == StageState.COMPLETE
@@ -848,8 +1050,8 @@ class Report:
         )
         return findings, projectable
 
-    def snapshot(self) -> ReportSnapshot:
-        """Copy the final execution and bound findings without mutating execution."""
+    def snapshot(self) -> ReportDraft:
+        """Copy execution and bounded diagnostics without assigning a verdict."""
         stages = tuple((stage, self.execution(stage)) for stage in self._progress)
         rpki_evidence = freeze(self._progress.get("rpki"))
         route_findings, route_projectable = self._route_snapshot(rpki_evidence)
@@ -862,8 +1064,11 @@ class Report:
             rpki = self.execution("rpki")
             if rpki.work.expected and not rpki.work.attempted and not self._findings["rpki"]:
                 findings.append(Finding("rpki", "incomplete", RPKI_EVIDENCE_MISSING))
-        lost = self._lost.copy()
-        _trim(findings, lost)
+        findings.extend(
+            Finding(stage, "incomplete", FINDING_LIMIT)
+            for stage in self._progress
+            if stage in self._lost
+        )
         downstream: ReportStage = "feeds" if self.mode == "audit" else "publication"
         source = ReceiptSource(
             self._generation,
@@ -877,37 +1082,39 @@ class Report:
             freeze(self._progress.get("bgp")),
             freeze(self._progress.get("currency")),
             route_projectable,
+            tuple(
+                (
+                    stage,
+                    WorkFindings(
+                        tuple(
+                            (key[0], row)
+                            for key, row in self._work_representatives.get(stage, {}).items()
+                        ),
+                        tuple(
+                            (row, frozenset(self._work_contributors[row]))
+                            for row in self._findings[stage]
+                            if row in self._work_contributors
+                        ),
+                        stage in self._unsupported_work_findings,
+                        tuple((url, entry.claims) for url, entry in self._urls.items())
+                        if stage == downstream
+                        else (),
+                        frozenset(self._guards.get(stage, ())),
+                    ),
+                )
+                for stage in (("authority", downstream))
+            ),
         )
 
-        def build(observations: tuple[tuple[str, int | str], ...]) -> ReportSnapshot:
-            markers = (
-                Finding(stage, "incomplete", FINDING_LIMIT)
-                for stage in self._progress
-                if stage in lost
-            )
-            return ReportSnapshot(
-                self.mode,
-                self.revision,
-                stages,
-                (*findings, *markers),
-                observations,
-                self._discovery,
-                source,
-            )
-
-        if _observations_fit(self.observations):
-            candidate = build(tuple(self.observations.items()))
-            if (
-                len(json.dumps(candidate.document(), ensure_ascii=True, separators=(",", ":")))
-                <= MAX_REPORT_CHARS
-            ):
-                return candidate
-        stage: ReportStage = "input"
-        if self.execution(stage).state == StageState.COMPLETE and not self.has_failure(stage):
-            stage = "bgp" if self.mode == "audit" else "publication"
-        findings.append(Finding(stage, "incomplete", SIZE_LIMIT))
-        _trim(findings, lost)
-        return build(_bounded_routing_fields(self.observations) if self.mode == "audit" else ())
+        return ReportDraft(
+            self.mode,
+            self.revision,
+            stages,
+            tuple(findings),
+            self.observations,
+            self._discovery,
+            source,
+        )
 
     @property
     def stages(self) -> dict[ReportStage, Execution]:
@@ -917,10 +1124,3 @@ class Report:
     @property
     def findings(self) -> tuple[dict[str, str], ...]:
         return tuple(finding.document() for finding in self.snapshot().findings)
-
-    @property
-    def outcome(self) -> ReportOutcome:
-        return self.snapshot().outcome
-
-    def document(self) -> dict[str, object]:
-        return self.snapshot().document()

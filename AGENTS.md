@@ -103,6 +103,13 @@ trusting discovery counts. With no delegations, every selected URL must be manag
 Test aggregate and child partitions separately. Neither receiver may
 use a count-only fallback, even if both reports agree.
 
+For [producer finalisation](docs/evidence-contract.md#producer-finalisation),
+test the final stdout line and exit together. Never infer a verdict
+from a draft. Swap two work identities without changing totals, repeat
+after rediscovery and check both limits: 100 findings and 32,703
+characters before stamping. Inspect the stamped line separately. Preserve
+supported failures; do not expose private work IDs in diagnostics.
+
 For [terminal claims](docs/evidence-contract.md#terminal-diagnostic-compatibility)
 trace where the operation returns. Verify that simultaneous diagnoses
 fit the same run: one input stop, enough independent registration

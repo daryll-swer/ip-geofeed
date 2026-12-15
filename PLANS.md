@@ -17,8 +17,13 @@ counterexamples, not observed production incidents.
    at `f0372b5`: joint candidate admission before comparison or requests.
 2. Verified [PR #30](https://github.com/daryll-swer/ip-geofeed/pull/30#issuecomment-7722919563)
    at `8d2e043`: compatibility per established route identity.
-   Locally verified: input stops, URL groups and registration capacity.
-3. Finalise one immutable verdict after receipt and retention checks.
+   Verified [PR #31](https://github.com/daryll-swer/ip-geofeed/pull/31#issuecomment-7724129365) at `16df95f`:
+   input stops, URL groups and registration capacity.
+3. Implemented: one immutable verdict after receipt and retention checks.
+   Follow-up before receiver refactoring: classify missing references
+   from the current registration cell, not previous lease lookups.
+   Then bind recognised diagnostic families to the correct operation,
+   severity and subject without closing the v4 extension vocabulary.
 4. Separate receiver responsibilities without changing accepted cases.
 5. Exercise the contract across layers against an independent oracle.
 
@@ -61,8 +66,51 @@ Ten /31 replays through both receivers with a simulated writer kept
 the two unrelated details in either order under attribution pressure.
 These finite cases do not prove every assignment or remote observation.
 
-Next: verify protected CI and the read-only audit, then inspect the
-accepted reports, endpoints and publisher before producer changes.
+The #31 tree matched the reviewed candidate. Both workflows passed,
+both endpoints matched the blob and publisher handoff was unchanged.
+The merged revision passed the independent assignment replays and
+rejected recovery on 1,305 altered examples.
+
+On `16df95f`, eight undiagnosed results exposed an early pass despite
+incomplete output. Five equal-count swaps admitted unrelated diagnostic
+support. Separately, 20 of 160 mirrored IPv4/IPv6 discovery examples
+lost an owned warning or attached a spurious leased finding after
+visiting a foreign cell. Resolve this in a separate protected fix;
+keep lease checks and covering-reference inheritance unchanged.
+
+The same base accepted 68 incorrect severity assignments across
+17 CSV errors and limits in both remote parsing paths. Check every
+recognised family, including exceptions after a proven mismatch.
+Separate the corrective PR from the behaviour-preserving refactor;
+do not use a defective baseline as the sole test oracle.
+
+The producer migration includes typed observations. Six malformed
+metadata variants previously accompanied a pass that the receiver
+rejected. Private fetch ownership must also survive redaction and
+deduplication. Test one failed URL with conflicting diagnoses while a
+second URL supports one of the same public findings. When a downloaded
+body serves multiple ranges, permute the ordinary and delegated labels.
+
+Review probes: removing private qualification survived the initial
+wrong-prefix test. A stronger case uses two eligible URLs with the same
+public label and attributes the failed URL's result to the successful
+one. Test an interruption without a URL separately from a sweep guard.
+Inject an encoding error after projection, and reject an unattempted
+label without letting a failed registration open the publication gate.
+These are defensive controls, not observed production failures.
+
+Local finalisation checks passed: all 603 previous tests plus 16 new
+ones, 4,954/5,420 statements, 23 unchanged production advisory Any
+diagnostics. Ten targeted guard mutations failed their intended
+assertions. Independent checks included 104 synthetic CLI handoffs,
+192 stage guards, 24 publication stops and 144 deadline attribution
+cases. Both receivers agreed with the previous release across 1,218
+wire examples. These checks do not prove remote execution or that
+injected contradictory states can occur in a live run.
+
+Next: confirm protected CI, the read-only PR audit and skipped writer.
+Verify the accepted tree and production handoff before the cell fix.
+Do not change the v4 wire contract, CLI, policy, feed or network scope.
 
 Each step requires independent review, protected CI and production
 verification on its accepted revision before the next deployment.

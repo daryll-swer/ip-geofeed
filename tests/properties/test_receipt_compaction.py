@@ -13,7 +13,6 @@ from ip_geofeed.domain.networks import Span, network
 from ip_geofeed.domain.obligations import CellWitness, cover, partition_scope
 from ip_geofeed.domain.policy import Policy
 from ip_geofeed.domain.reports import REPORT_EXIT, Report, ReportMode
-from ip_geofeed.evidence.encoding import serialise_report
 from ip_geofeed.evidence.validation import authority_scope_problem, decode_report
 from ip_geofeed.geofeed.parser import parse_feed
 from ip_geofeed.geofeed.scope import revision_obligations
@@ -35,7 +34,7 @@ from ip_geofeed.publication.verification import verify_publication
 from tests.reference.obligations import accepted_inputs
 from tests.support import wire
 from tests.support.audit import fake_evidence, reg
-from tests.support.fixtures import Timer, complete_work
+from tests.support.fixtures import Timer, complete_work, final_pair
 from tools import live_checks
 
 
@@ -167,7 +166,7 @@ class ReceiptCompactionTests(unittest.TestCase):
                         (FINAL, 120),
                     ],
                 )
-                text, outcome = serialise_report(report.snapshot())
+                text, outcome = final_pair(report.snapshot())
                 status = REPORT_EXIT[outcome]
                 self.assertEqual(status, 2 if interrupted else 0)
                 forwarded = live_checks._report(
@@ -222,12 +221,12 @@ class ReceiptCompactionTests(unittest.TestCase):
                     for i, url in enumerate(urls):
                         report.attempt("feeds", url)
                         if i == 0:
-                            report.add("feeds", "incomplete", "network-io-unavailable")
+                            report.add("feeds", "incomplete", "network-io-unavailable", work_id=url)
                         else:
                             report.evaluate("feeds", url)
                     report.finish("feeds")
                     prerequisites = {"http-timeout", "network-io-unavailable"}
-                text, outcome = serialise_report(report.snapshot())
+                text, outcome = final_pair(report.snapshot())
                 self.assertLessEqual(len(text), 32768 - 65)
                 self.assertEqual(REPORT_EXIT[outcome], 2)
                 decoded = decode_report(text, mode, wire.REVISION)
@@ -278,7 +277,7 @@ class ReceiptCompactionTests(unittest.TestCase):
                     candidate, registry, lambda _: True, transport, Timer(120).deadline, report
                 )
                 snapshot = report.snapshot()
-                complete_text, complete_outcome = serialise_report(snapshot)
+                complete_text, complete_outcome = final_pair(snapshot)
                 complete = decode_report(complete_text, "publication", wire.REVISION)
                 receipts = complete.receipts
                 if receipts is None:
@@ -289,7 +288,7 @@ class ReceiptCompactionTests(unittest.TestCase):
                 self.assertEqual(complete_outcome, "pass" if matches else "failure")
                 if not matches:
                     snapshot = replace(snapshot, source=replace(snapshot.source, prefixes=()))
-                text, outcome = serialise_report(snapshot)
+                text, outcome = final_pair(snapshot)
                 decoded = decode_report(text, "publication", wire.REVISION)
                 if matches:
                     self.assertEqual(outcome, "pass")

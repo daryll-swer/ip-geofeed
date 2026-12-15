@@ -18,7 +18,7 @@ from ip_geofeed.domain.reports import (
 from ip_geofeed.github.reporting import validate_report
 from ip_geofeed.operations.publication import AUDIT_SECONDS
 from tests.reference.obligations import accepted_inputs
-from tests.support.fixtures import report_window, serialise_fixture
+from tests.support.fixtures import fixture_document, report_window, serialise_fixture
 from tests.support.live import (
     _CURRENT_RECEIPT,
     _FEED,
@@ -401,7 +401,7 @@ class LiveChecksTests(LiveChecksFixture):
 
     def test_adapter_forwards_incomplete_report_with_missing_required_rpki(self) -> None:
         report = make_report(outcome="warning", skip_rpki=True)
-        audit = line(report.document())
+        audit = line(fixture_document(report))
         self.reply("audit", audit, status=2)
         publication = line(report_fields("publication"))
         self.reply("verify-publication", publication)
@@ -426,7 +426,7 @@ class LiveChecksTests(LiveChecksFixture):
             "code": "rpki-invalid-asn",
             "prefix": "8.8.8.0/24",
         }
-        audit = line(dict(report.document(), findings=[*report.findings, failure]))
+        audit = line(dict(fixture_document(report), findings=[*report.findings, failure]))
         self.reply("audit", audit, status=2)
         publication = line(report_fields("publication"))
         self.reply("verify-publication", publication)

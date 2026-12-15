@@ -26,6 +26,7 @@ from tests.support.fixtures import (
     Timer,
     complete_discovery,
     complete_work,
+    fixture_document,
     response,
     serialise_fixture,
 )
@@ -499,7 +500,9 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(report.stages["rpki"].work, Work(None, 0, 0))
         self.assertEqual(report.stages["authority"].work, Work(2, 2, 1))
         self.assertEqual(report.stages["feeds"].work, Work(1, 1, 1))
-        self.assertEqual(report.document()["discovery"], {"selected_urls": 1, "managed_urls": 1})
+        self.assertEqual(
+            fixture_document(report)["discovery"], {"selected_urls": 1, "managed_urls": 1}
+        )
         self.assertEqual(
             validate_report(serialise_fixture(report), "audit", revision), "incomplete"
         )

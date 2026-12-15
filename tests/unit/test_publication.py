@@ -16,6 +16,7 @@ from ip_geofeed.domain.reports import (
     Report,
     Work,
 )
+from ip_geofeed.evidence.encoding import finalise_report
 from ip_geofeed.github.reporting import decode_report, validate_report
 from ip_geofeed.networking.addresses import Target
 from ip_geofeed.networking.deadlines import Clock, Deadline, FetchError
@@ -557,7 +558,7 @@ class PublicationTests(unittest.TestCase):
             self.report,
             final_currency=final,
         )
-        self.assertEqual(self.report.outcome, "pass")
+        self.assertEqual(finalise_report(self.report.snapshot()).outcome, "pass")
         self.assertEqual(
             issue_lines(serialise_fixture(self.report), "publication", REVISION), (True, [])
         )
@@ -610,7 +611,7 @@ class PublicationTests(unittest.TestCase):
             self.report,
             final_currency=final,
         )
-        self.assertEqual(self.report.outcome, "failure")
+        self.assertEqual(finalise_report(self.report.snapshot()).outcome, "failure")
         self.assertIn("publication-byte-mismatch", {item["code"] for item in self.report.findings})
         self.assertEqual(discovery_times, [0.0, PUBLICATION_WINDOW - 600])
         self.assertGreaterEqual(
@@ -640,7 +641,7 @@ class PublicationTests(unittest.TestCase):
         verify_publication(
             EXPECTED, too_slow, lambda _: True, self.transport, self.timer.deadline, self.report
         )
-        self.assertEqual(self.report.outcome, "incomplete")
+        self.assertEqual(finalise_report(self.report.snapshot()).outcome, "incomplete")
         self.transport.get.assert_not_called()
         self.timer = Timer(PUBLICATION_WINDOW)
         self.report = Report("publication", REVISION)
@@ -663,7 +664,7 @@ class PublicationTests(unittest.TestCase):
             self.report,
             final_currency=final,
         )
-        self.assertEqual(self.report.outcome, "incomplete")
+        self.assertEqual(finalise_report(self.report.snapshot()).outcome, "incomplete")
         self.assertEqual(self.timer.tick, PUBLICATION_WINDOW - CURRENCY_CHECK_SECONDS)
         final.assert_called_once_with(self.timer.deadline)
 
@@ -677,7 +678,7 @@ class PublicationTests(unittest.TestCase):
             self.timer.deadline,
             self.report,
         )
-        self.assertEqual(self.report.outcome, "superseded")
+        self.assertEqual(finalise_report(self.report.snapshot()).outcome, "superseded")
         self.assertEqual(self.report.stages["publication"].state, "superseded")
         self.assertEqual(self.report.stages["publication"].work, Work(1, 1, 0))
         self.assertEqual(
@@ -707,7 +708,7 @@ class PublicationTests(unittest.TestCase):
             self.timer.deadline,
             self.report,
         )
-        self.assertEqual(self.report.outcome, "incomplete")
+        self.assertEqual(finalise_report(self.report.snapshot()).outcome, "incomplete")
         self.assertEqual(self.report.stages["publication"].work, Work(1, 1, 0))
         self.assertEqual(self.report.stages["currency"].work, Work(1, 1, 0))
         self.assertEqual(

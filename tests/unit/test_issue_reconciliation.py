@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
 from ip_geofeed.authority.routing import Observation
+from ip_geofeed.domain.common import object_fields
 from ip_geofeed.domain.networks import network
 from ip_geofeed.domain.observations import ObservationEvidence
 from ip_geofeed.domain.policy import Policy
@@ -42,6 +43,7 @@ from tests.support.fixtures import (
     Timer,
     bind_fixture,
     complete_work,
+    fixture_document,
     issue_lines,
     reconcile_fixture,
     report_fixture,
@@ -354,8 +356,9 @@ class IssuesTests(unittest.TestCase):
         ):
             for value in invalid_values:
                 with self.subTest(key=key, value=value):
-                    observations = base.observations | {key: value}
-                    raw = json.dumps(dict(base.document(), observations=observations))
+                    document = fixture_document(base)
+                    observations = object_fields(document["observations"]) | {key: value}
+                    raw = json.dumps(dict(document, observations=observations))
                     self.issues.write.reset_mock()
                     self.assertEqual(
                         reconcile_fixture(
@@ -409,30 +412,31 @@ class IssuesTests(unittest.TestCase):
                 finding = {"stage": stage, "severity": severity, "code": code}
                 if prefix is not None:
                     finding["prefix"] = prefix
-                raw = json.dumps(dict(base.document(), findings=[finding]))
+                raw = json.dumps(dict(fixture_document(base), findings=[finding]))
                 with self.assertRaisesRegex(ValueError, "missing or invalid report"):
                     validate_report(raw, "audit", REVISION)
 
         base = report_fixture("audit", REVISION)
         base.add("rpki", "incomplete", "deadline-exceeded")
         warning = {"stage": "rpki", "severity": "warning", "code": "invented-warning"}
-        raw = json.dumps(dict(base.document(), findings=[*base.findings, warning]))
+        raw = json.dumps(dict(fixture_document(base), findings=[*base.findings, warning]))
         with self.assertRaisesRegex(ValueError, "missing or invalid report"):
             validate_report(raw, "audit", REVISION)
 
     def test_report_schema_rejects_extra_missing_and_contradictory_fields(self) -> None:
         base = report_fixture("audit", REVISION)
-        audit_document = base.document()
+        audit_document = fixture_document(base)
+        observations = object_fields(audit_document["observations"])
         for document in (
             dict(audit_document, unknown="unexpected"),
             dict(audit_document, revision="b" * 40),
             dict(audit_document, mode="publication"),
             dict(audit_document, observations={}),
-            dict(audit_document, observations=base.observations | {"extra": 0}),
+            dict(audit_document, observations=observations | {"extra": 0}),
             dict(
                 audit_document,
                 observations={
-                    key: value for key, value in base.observations.items() if key != "collectors"
+                    key: value for key, value in observations.items() if key != "collectors"
                 },
             ),
             dict(
@@ -454,10 +458,12 @@ class IssuesTests(unittest.TestCase):
                 self.assertFalse(complete)
                 self.assertIn("invalid report", lines[0])
         publication = report_fixture("publication", REVISION)
-        publication.observations = base.observations
+        altered = json.loads(serialise_fixture(publication)) | {
+            "observations": audit_document["observations"]
+        }
         self.assertIn(
             "invalid report",
-            issue_lines(serialise_fixture(publication), "publication", REVISION)[1][0],
+            issue_lines(json.dumps(altered), "publication", REVISION)[1][0],
         )
 
     def test_reserved_finding_cannot_claim_another_stage_or_severity(self) -> None:
@@ -522,9 +528,9 @@ class IssuesTests(unittest.TestCase):
             self.assertIn("no-observed-origin-routes", payload["body"])
             self.assertIn("`audit/rpki`: **skipped** (`no-observed-routes`)", payload["body"])
             for altered in (
-                dict(report.document(), findings=[]),
+                dict(fixture_document(report), findings=[]),
                 dict(
-                    report.document(),
+                    fixture_document(report),
                     stages=json.loads(serialise_fixture(report))["stages"]
                     | {
                         "rpki": {
@@ -538,7 +544,11 @@ class IssuesTests(unittest.TestCase):
                         },
                     },
                 ),
-                dict(report.document(), observations=report.observations | {"matching_paths": 1}),
+                dict(
+                    fixture_document(report),
+                    observations=object_fields(fixture_document(report)["observations"])
+                    | {"matching_paths": 1},
+                ),
             ):
                 self.assertIn(
                     "invalid report", issue_lines(json.dumps(altered), "audit", REVISION)[1][0]
@@ -548,7 +558,7 @@ class IssuesTests(unittest.TestCase):
         report = Report("publication", REVISION)
         complete_work(report, "input")
         stale_currency(report)
-        document = report.document()
+        document = fixture_document(report)
         for altered in (
             dict(document, findings=[]),
             dict(
@@ -609,27 +619,41 @@ class IssuesTests(unittest.TestCase):
             for evaluated in (False, True):
                 with self.subTest(mode=mode, evaluated=evaluated):
                     report = report_fixture(mode, REVISION) if evaluated else Report(mode, REVISION)
-                    report.observations["oversized"] = "x" * MAX_REPORT_CHARS
-                    raw = serialise_fixture(report)
+                    stage = ("bgp" if mode == "audit" else "publication") if evaluated else "input"
+                    doc = json.loads(serialise_fixture(report))
+                    doc.update(
+                        outcome="incomplete",
+                        findings=[
+                            {"stage": stage, "code": "report-size-limit", "severity": "incomplete"}
+                        ],
+                    )
+                    raw = json.dumps(doc)
                     self.assertLessEqual(len(raw), MAX_REPORT_CHARS)
                     expected = (
-                        report_fixture("audit", REVISION).observations
+                        fixture_document(report_fixture("audit", REVISION))["observations"]
                         if mode == "audit" and evaluated
                         else {}
                     )
                     self.assertEqual(json.loads(raw)["observations"], expected)
-                    stage = ("bgp" if mode == "audit" else "publication") if evaluated else "input"
                     complete, lines = issue_lines(raw, mode, REVISION)
                     self.assertFalse(complete)
                     self.assertIn(f"- `{mode}/{stage}`: `report-size-limit` (incomplete)", lines)
 
     def test_size_fallback_marker_survives_a_full_set_of_actionable_findings(self) -> None:
         report = report_fixture("audit", REVISION)
-        for i in range(MAX_FINDINGS):
-            report.add("authority", "warning", f"fixture-incomplete-{i}")
-        report.observations["oversized"] = "x" * MAX_REPORT_CHARS
-        self.assertEqual(len(report.findings), MAX_FINDINGS)
-        complete, lines = issue_lines(serialise_fixture(report), "audit", REVISION)
+        doc = json.loads(serialise_fixture(report))
+        doc.update(
+            outcome="incomplete",
+            findings=[
+                {"stage": "bgp", "severity": "incomplete", "code": "report-size-limit"},
+                {"stage": "authority", "severity": "incomplete", "code": "finding-limit"},
+                *(
+                    {"stage": "authority", "severity": "warning", "code": f"fixture-incomplete-{i}"}
+                    for i in range(MAX_FINDINGS - 2)
+                ),
+            ],
+        )
+        complete, lines = issue_lines(json.dumps(doc), "audit", REVISION)
         self.assertFalse(complete)
         self.assertIn("- `audit/bgp`: `report-size-limit` (incomplete)", lines)
         self.assertIn("- `audit/authority`: `finding-limit` (incomplete)", lines)
@@ -638,7 +662,7 @@ class IssuesTests(unittest.TestCase):
     def test_publication_input_size_fallback_accepts_evaluated_later_stages(self) -> None:
         report = report_fixture("publication", REVISION)
         document = dict(
-            report.document(),
+            fixture_document(report),
             outcome="incomplete",
             findings=[{"stage": "input", "severity": "incomplete", "code": "report-size-limit"}],
         )
