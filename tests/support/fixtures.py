@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
 from ip_geofeed.domain.execution import Disposition
-from ip_geofeed.domain.networks import Span, network
+from ip_geofeed.domain.networks import Network, Span, network
 from ip_geofeed.domain.obligations import CellWitness, InputObligations, cover
 from ip_geofeed.domain.observations import EvaluationWindow, ObservationEvidence
 from ip_geofeed.domain.reports import (
@@ -36,6 +36,7 @@ from tests.reference import execution
 from tests.support.wire import MANAGED_OBLIGATIONS, encode
 
 OBSERVATION_TIME = datetime(2026, 11, 21, 16, tzinfo=UTC)
+FIXTURE_ORIGINS = (network("11.0.0.0/24"), network("11.0.1.0/24"))
 TEST_RUN = RunBinding(10, 2)
 
 
@@ -59,7 +60,7 @@ def response(value: object, *, status: int = 200, url: str = "https://data.examp
     return Response(status, json.dumps(value).encode("utf-8"), {}, url)
 
 
-def complete_work(report: Report, stage: ReportStage, *ids: str) -> None:
+def complete_work(report: Report, stage: ReportStage, *ids: str | Network) -> None:
     work = ids or ("one",)
     report.start(stage, work)
     for item in work:
@@ -137,10 +138,10 @@ def report_fixture(
             ObservationEvidence(
                 OBSERVATION_TIME - timedelta(hours=1), OBSERVATION_TIME, 4, 2, 3, 2
             ),
-            (network("11.0.0.0/24"), network("11.0.1.0/24")),
+            FIXTURE_ORIGINS,
         )
         if rpki:
-            complete_work(report, "rpki", "route-one", "route-two")
+            complete_work(report, "rpki", *FIXTURE_ORIGINS)
         complete_work(report, "feeds")
     else:
         complete_work(report, "currency")

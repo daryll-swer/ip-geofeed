@@ -53,7 +53,13 @@ Receiver checks use the accepted Git blobs, not a producer verdict.
 [Routing](src/ip_geofeed/authority/routing.py) checks the RIPEstat envelope and all covering payloads before deriving one typed result per route. [Evidence](src/ip_geofeed/authority/evidence.py) caches only corroborated results for the exact network within one origin's audit or discovery. [Audit](src/ip_geofeed/operations/audit.py) translates that result into zero, one or two findings. [Lease authorisation](src/ip_geofeed/authority/authorisation.py) uses the same decision on eligible supporting routes, not a requirement to announce each geographic row. See the [decision table](docs/adr/0002-independent-validation-and-publication.md#clarification-corroborating-route-evidence).
 
 Keep private route evidence independent of the bounded public finding
-list. On receipt [route_findings.py](src/ip_geofeed/evidence/route_findings.py)
+list. The [producer](src/ip_geofeed/domain/reports.py) checks the
+plan and individual attempts against observed routes before the
+[encoder](src/ip_geofeed/evidence/encoding.py) can issue receipts.
+The draft keeps a private reference to the original route evidence
+to detect changes between collection and finalisation. This is not
+an independent observation or part of the public report.
+On receipt [route_findings.py](src/ip_geofeed/evidence/route_findings.py)
 checks [which reasons can coexist](docs/evidence-contract.md#route-diagnostic-consistency)
 using only reported identities, work and commitments. Qualification
 belongs in evidence verification, not Markdown rendering. The

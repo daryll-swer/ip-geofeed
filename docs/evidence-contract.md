@@ -41,6 +41,14 @@ process status or wire record. Only the detached final result may
 answer those questions. Never compute the command exit from an
 earlier stage summary. Re-encoding a final result cannot change it.
 
+Require exactly one execution row per stage for the draft's mode,
+in any order. Missing, duplicate or foreign rows are structural
+programming errors: raise `ValueError` before projection. Do not
+invent a replacement stage or issue a verdict for a malformed draft.
+The private route binding is required on every audit (including an
+RPKI skip) and forbidden on publication. Treat a mismatch as the
+same kind of structural error, not a reason to bypass qualification.
+
 | Boundary | Required proof | Negative control |
 | --- | --- | --- |
 | Collection | Diagnosis bound to actual work before redaction or loss of detail | Swap the failed identity but keep the same stage, count and severity |
@@ -678,9 +686,86 @@ prefer named claims. Conversely, when A alone is disputed, exclude
 its capacity and retain a compatible diagnosis independently
 supported by B.
 
-**Producer.** Check compatibility before retention. An incompatible
-initial diagnosis leaves only an attempt. Replaying an unchanged
-disposition with no new reasons must not change output. This includes
+**Producer.** Before crediting a route, distinguish the observed
+set, the declared plan, the attempted identities and the results.
+Every present plan must name exactly the observed routes. A missing
+plan cannot carry attempts. An attempt must belong to the plan and
+each conclusive result must have its own attempt. Reordering and
+duplicate observations do not change the obligation. A deadline may
+leave planned work untouched; it cannot change which routes were due.
+
+If B was observed but C was planned instead, a timeout on C is
+not evidence of an attempt on B. Even an untouched substitution
+invalidates the receipts. Report incomplete work, exclude unsupported
+claims and preserve corroborated results on observed siblings.
+An attempt outside the plan or a result without an attempt also
+invalidates receipts, even if the rejected identity never enters
+the work counts. On frozen partial and completed stages, direct
+`evaluate` now follows the same replay rules as a result batch
+instead of always raising on completion. Check the API's input
+shape **before** testing for replay. Direct evaluation supplies a
+disposition only. A batch must always supply a complete diagnosis:
+no codes for success, at least one compatible failure code for a
+negative result, or exactly one distinct interruption code for
+an inconclusive lookup. An empty negative batch is not a replay.
+A valid submission with the same disposition and no new reasons
+is harmless. Extra reasons, new work or a conflicting result cannot
+extend execution or leave receipts valid.
+
+Require a private route identity for a lookup diagnosis before
+redacting its public label. A stage deadline can explain interrupted
+work even before the first attempt. It cannot explain a completed
+stage. Check for missing RPKI evidence after excluding unsupported
+diagnoses, so a discarded timeout cannot hide the absence of work.
+
+Apply the same admission rules to direct and batched results. Only
+a valid or conclusively negative lookup counts as an evaluation.
+The generic warning disposition is not a route result. A recognised
+code for another operation, such as `feed-http-status`, cannot be
+reused as a lookup interruption. Keep unknown extension codes distinct
+from incompatible reserved codes. Verify private support again when
+finalising the detached draft. Missing contributors cannot support
+a diagnosis, even if the counts would otherwise permit it.
+Check the reverse direction before fitting the wire report: a
+retained contributor must still have its finding. A redacted
+failure needs a route that supplied that particular diagnosis.
+Legitimate collection limits remove the corresponding contributor
+with the detail. Subsequent wire fitting has its own loss markers.
+
+**Route ownership.** Take route identities by value at admission.
+Freezing a collection does not freeze a caller's network objects.
+Change the caller's address both before and after snapshotting:
+the original work, diagnoses and commitments must not follow it.
+Include equal but distinct inputs and a same-hash substitution.
+Reject IPv6 zone identifiers rather than stripping them. Determine
+redaction from the admitted network, not the caller's cached broadcast
+address. This assumes valid network values and an intact Python
+runtime, including shared standard-library objects.
+
+**Detached draft.** At snapshot time, bind the retained route
+evidence to its original immutable values. Compare by value before
+normalising work or fitting the wire report. Replacing evaluated A
+with attempted but pending B preserves counts and cannot be detected
+by subset checks alone. A mismatch prevents receipt issuance, even
+when a surviving contributor still supports the public diagnosis.
+Preserve supported siblings. An equal copy is not a mismatch.
+Recompute the missing-evidence marker from surviving work, not from
+the original findings. Losing the last attempt can require a new
+marker even when the unsupported timeout was the only diagnosis.
+
+The binding is private, not a new v4 field or a signature. It cannot
+detect a consistent fabrication of both the original and the draft,
+or prove that the producer observed a truthful response.
+
+Compare this with an exact plan where B really timed out: retain
+the partial receipts and the attempt on B. Receivers see aggregate
+counts and commitments for observations and evaluations, not a list
+of attempted identities. They cannot reconstruct this distinction
+from the commitments alone.
+
+Check compatibility before retention. An incompatible
+initial diagnosis leaves only an attempt. Replaying a well-formed
+result with no new reasons must not change output. This includes
 either original batch after two compatible batches were combined.
 The live loop records one interruption code per lookup. If several
 distinct interruption codes are supplied for one route, the producer

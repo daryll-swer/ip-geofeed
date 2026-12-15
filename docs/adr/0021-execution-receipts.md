@@ -34,6 +34,23 @@ For public origin prefixes compare separate commitments to the observed
 and actually evaluated identity sets. Use the existing trusted channel
 for revision checks, not a child-supplied assertion of run identity.
 
+### Clarification: route attempts
+
+The two commitments omit attempted but unevaluated identities.
+An interrupted attempt on a substituted route could therefore look
+identical to one on the required route. Corroborate the plan and
+attempts while the producer still has those identities. On a
+mismatch withhold receipts, but retain independently supported work
+and findings. This does not change what a v4 receiver can prove.
+See [route diagnostic consistency](../evidence-contract.md#route-diagnostic-consistency).
+
+Corroboration alone cannot distinguish two consistent partial reports
+that credit different attempted routes. Keep the original immutable
+route projection in the draft, after collection limits and before
+wire fitting. This checks accidental replacement within the producer
+without duplicating the route ledger or publishing attempt identities.
+Do not use the binding as evidence of external authenticity.
+
 ### Clarification: terminal claims
 
 Individual eligibility is necessary but not sufficient. Two claims

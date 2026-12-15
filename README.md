@@ -58,6 +58,8 @@ The audit and publication commands emit one **version 4** JSON line on stdout. C
 
 Each stage reports execution separately from findings. Evaluating six of seven observed prefixes is incomplete even if all six are valid. The [evidence contract](docs/evidence-contract.md) ties work to the accepted prefixes and policy, groups selected feeds without exposing their URLs and compares the observed and evaluated route sets. Receipts can expose contradictions, not prove that a remote request occurred.
 
+An RPKI timeout counts as an attempt only for the observed route in question. Checking another prefix cannot substitute for it. A mismatch between planned and observed routes makes the report incomplete, even when their counts agree.
+
 A valid BGP snapshot with no observed routes produces a warning. It does not prove an outage or successful RPKI validation. A confirmed invalid route can have both an origin and a length finding. Neither can coexist with NotFound for that same evaluation. Treat conflicting diagnoses as disputed evidence, not a reason to change a ROA. See [routing outcomes](docs/adr/0002-independent-validation-and-publication.md#clarification-corroborating-route-evidence).
 
 An `incomplete` result can include a proven failure. For example, one

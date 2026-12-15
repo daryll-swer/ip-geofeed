@@ -1,21 +1,26 @@
 """Route compatibility across private work and both v4 receivers."""
 
 import unittest
+from dataclasses import replace
 from hashlib import sha256
+from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network
 from itertools import combinations, permutations, product
 from unittest.mock import Mock, patch
 
 from ip_geofeed.domain.common import load_json, object_fields
-from ip_geofeed.domain.execution import Disposition
-from ip_geofeed.domain.networks import network
+from ip_geofeed.domain.execution import Disposition, ReportStage, StageReason, Work
+from ip_geofeed.domain.findings import _NON_RPKI_INTERRUPTS, Finding
+from ip_geofeed.domain.networks import Network, network
 from ip_geofeed.domain.observations import ObservationEvidence
-from ip_geofeed.domain.reports import Report
+from ip_geofeed.domain.reports import Report, corroborated_route_work, qualify_route_findings
 from ip_geofeed.evidence.decoding import decode_report
+from ip_geofeed.evidence.encoding import finalise_report
 from ip_geofeed.evidence.validation import assess_report
 from ip_geofeed.github import issues
+from tests.reference import diagnostics as diagnostic_spec
 from tests.reference.route_findings import Claim, fits
 from tests.support import wire
-from tests.support.fixtures import complete_work, final_pair
+from tests.support.fixtures import complete_work, final_pair, projectable_report
 from tests.support.packed import packed
 from tools import live_checks
 
@@ -102,7 +107,1197 @@ def _producer(routes: tuple[str, ...]) -> Report:
     return report
 
 
+def _projectable_observation(origins: tuple[Network, ...]) -> Report:
+    report = projectable_report("audit", wire.REVISION)
+    report.reset("bgp")
+    evidence = _observation(len(origins))
+    if not origins:
+        evidence["collectors"] = 0
+    report.record_observation(ObservationEvidence.from_document(dict(evidence)), origins)
+    complete_work(report, "bgp")
+    return report
+
+
 class RouteFindingTests(unittest.TestCase):
+    def test_route_labels_use_admitted_value_not_caller_broadcast_cache(self) -> None:
+        for old, prefix, public in (
+            ("10.0.0.0/24", "11.0.0.0/24", True),
+            ("11.0.0.0/24", "10.0.0.0/24", False),
+        ):
+            for batch in (False, True):
+                with self.subTest(prefix=prefix, batch=batch):
+                    route, caller = IPv4Network(prefix), IPv4Network(old)
+                    cached = caller.broadcast_address
+                    caller.network_address = IPv4Address(route.network_address)
+                    self.assertEqual(caller.broadcast_address, cached)
+                    self.assertEqual(caller, route)
+                    report = _projectable_observation((route,))
+                    report.start("rpki", (route,))
+                    report.attempt("rpki", route)
+                    if batch:
+                        report.record_route_result(caller, Disposition.FAILURE, ("rpki-not-found",))
+                    else:
+                        report.add("rpki", "failure", "rpki-not-found", caller)
+                        report.evaluate("rpki", route, Disposition.FAILURE)
+                    report.finish("rpki")
+                    final = finalise_report(report.snapshot())
+                    decoded = decode_report(final.text, "audit", wire.REVISION)
+                    self.assertEqual(final.exit_status, 1 if public else 2)
+                    self.assertEqual(decoded.receipts is not None, public)
+                    actual = {(f.code, f.prefix) for f in decoded.findings if f.stage == "rpki"}
+                    expected = {("rpki-not-found", prefix if public else None)}
+                    self.assertEqual(actual, expected)
+
+    def test_scoped_route_cannot_be_admitted_as_its_unscoped_identity(self) -> None:
+        plain = IPv6Network("2600::/80")
+        scoped = IPv6Network("2600::%eth0/80")
+        evidence = ObservationEvidence.from_document(dict(_observation(1)))
+        for ingress in ("observation", "plan"):
+            with self.subTest(ingress=ingress):
+                report = projectable_report("audit", wire.REVISION)
+                report.reset("bgp")
+                if ingress == "observation":
+                    with self.assertRaisesRegex(ValueError, "invalid RPKI route identity"):
+                        report.record_observation(evidence, (scoped,))
+                    self.assertIsNone(report.observations)
+                report.record_observation(evidence, (plain,))
+                complete_work(report, "bgp")
+                if ingress == "plan":
+                    with self.assertRaisesRegex(ValueError, "invalid RPKI route identity"):
+                        report.start("rpki", (scoped,))
+                report.start("rpki", (plain,))
+                report.attempt("rpki", plain)
+                report.evaluate("rpki", plain)
+                report.finish("rpki")
+                final = finalise_report(report.snapshot())
+                decoded = decode_report(final.text, "audit", wire.REVISION)
+                self.assertEqual(decoded.stages["rpki"].work, Work(1, 1, 1))
+                self.assertEqual((final.exit_status, decoded.outcome), (2, "incomplete"))
+                self.assertIsNone(decoded.receipts)
+
+    def test_same_hash_ipv6_caller_mutation_cannot_change_frozen_route_commitments(self) -> None:
+        route = IPv6Network("2600::/80")
+        substituted = IPv6Network("2600:1fff:ffff:ffff:ffff::/80")
+        self.assertNotEqual(route, substituted)
+        self.assertEqual(hash(route), hash(substituted))
+        report = _projectable_observation((route,))
+        report.start("rpki", (route,))
+        report.attempt("rpki", route)
+        report.record_route_result(route, Disposition.COMPLETE, ())
+        report.finish("rpki")
+        draft = report.snapshot()
+        baseline = finalise_report(draft)
+        self.assertEqual(baseline.exit_status, 0)
+        assert baseline.receipts is not None
+        expected = _commitment(("2600::/80",))
+        self.assertEqual(baseline.receipts.observed_sha256, expected)
+        self.assertEqual(baseline.receipts.rpki_sha256, expected)
+
+        route.network_address = IPv6Address("2600:1fff:ffff:ffff:ffff::")
+        for snapshot in (draft, draft, report.snapshot()):
+            self.assertEqual(finalise_report(snapshot), baseline)
+
+    def test_equal_caller_networks_can_swap_without_reassigning_route_results(self) -> None:
+        for labels in (
+            ("11.0.0.0/24", "11.0.1.0/24"),
+            ("2600::/80", "2600:1fff:ffff:ffff:ffff::/80"),
+        ):
+            for before_snapshot in (False, True):
+                with self.subTest(labels=labels, before_snapshot=before_snapshot):
+                    groups = tuple(tuple(map(network, labels)) for _ in range(5))
+                    origins, planned, attempted, evaluated, diagnosed = groups
+                    report = projectable_report("audit", wire.REVISION)
+                    report.reset("bgp")
+                    report.start("rpki", planned)  # Planning can precede observation.
+                    report.record_observation(
+                        ObservationEvidence.from_document(dict(_observation(2))), origins
+                    )
+                    complete_work(report, "bgp")
+                    for route in attempted:
+                        report.attempt("rpki", route)
+                    report.record_route_result(evaluated[0], Disposition.COMPLETE, ())
+                    report.evaluate("rpki", evaluated[1], Disposition.FAILURE)
+                    report.add("rpki", "failure", "rpki-not-found", diagnosed[1])
+                    report.finish("rpki")
+                    frozen = report.snapshot()
+                    source = frozen.source
+                    assert source.observed is not None and source.rpki.plan is not None
+                    owned = (
+                        *source.observed,
+                        *source.rpki.plan.ids,
+                        *source.rpki.attempted,
+                        *(route for route, _ in source.rpki.results),
+                        *(route for route, _ in source.route_diagnoses),
+                        *(route for _, routes in source.route_contributors for route in routes),
+                    )
+                    self.assertFalse(
+                        any(
+                            route is value for group in groups for route in group for value in owned
+                        )
+                    )
+                    baseline = finalise_report(frozen)
+                    self.assertEqual(baseline.exit_status, 1)
+                    assert baseline.receipts is not None
+                    expected_digest = _commitment(labels)
+                    self.assertEqual(baseline.receipts.rpki_sha256, expected_digest)
+                    for pair in groups:
+                        for route, label in zip(pair, reversed(labels), strict=True):
+                            address = label.split("/", 1)[0]
+                            if isinstance(route, IPv4Network):
+                                route.network_address = IPv4Address(address)
+                            else:
+                                route.network_address = IPv6Address(address)
+                    updated = report.snapshot() if before_snapshot else frozen
+                    for snapshot in (updated, frozen):
+                        final = finalise_report(snapshot)
+                        self.assertEqual(final, baseline)
+                        decoded = decode_report(final.text, "audit", wire.REVISION)
+                        actual = {(f.code, f.prefix) for f in decoded.findings if f.stage == "rpki"}
+                        expected = {("rpki-not-found", labels[1])}
+                        self.assertEqual(actual, expected)
+
+    def test_finalisation_rejects_missing_or_wrong_mode_route_projection(self) -> None:
+        route = network("11.0.0.0/24")
+        report = _projectable_observation((route,))
+        report.start("rpki", (route,))
+        report.attempt("rpki", route)
+        report.record_route_result(route, None, ("dns-timeout",))
+        report.finish("rpki")
+        audit = report.snapshot()
+        lost_attempt = replace(audit.source.rpki, attempted=frozenset())
+        skipped = _projectable_observation(())
+        skipped.add("bgp", "warning", "no-observed-origin-routes")
+        skipped.skip("rpki", StageReason.NO_OBSERVED_ROUTES)
+        publication = projectable_report("publication", wire.REVISION).snapshot()
+        for case, draft in (
+            (
+                "binding and attempt lost",
+                replace(
+                    audit, _route_projection=None, source=replace(audit.source, rpki=lost_attempt)
+                ),
+            ),
+            ("skipped audit without binding", replace(skipped.snapshot(), _route_projection=None)),
+            (
+                "publication with audit binding",
+                replace(publication, _route_projection=audit._route_projection),
+            ),
+        ):
+            with self.subTest(case=case), self.assertRaisesRegex(ValueError, "route projection"):
+                finalise_report(draft)
+
+    def test_detached_timeout_loss_keeps_derived_missing_marker_or_supported_sibling(self) -> None:
+        for labels, kept_prefix in (
+            (("11.0.0.0/24",), None),
+            (("11.0.0.0/24", "11.0.1.0/24"), "11.0.1.0/24"),
+            (("10.0.0.0/24", "10.0.1.0/24"), None),
+        ):
+            with self.subTest(labels=labels):
+                routes = tuple(map(network, labels))
+                report = _projectable_observation(routes)
+                report.start("rpki", routes)
+                for route in routes:
+                    report.attempt("rpki", route)
+                    report.record_route_result(route, None, ("dns-timeout",))
+                report.finish("rpki")
+                draft = report.snapshot()
+                proof = replace(draft.source.rpki, attempted=frozenset(routes[1:]))
+                final = finalise_report(replace(draft, source=replace(draft.source, rpki=proof)))
+                decoded = decode_report(final.text, "audit", wire.REVISION)
+                self.assertEqual((final.exit_status, decoded.outcome), (2, "incomplete"))
+                self.assertIsNone(decoded.receipts)
+                self.assertEqual(decoded.stages["rpki"].work, Work(len(routes), len(routes) - 1, 0))
+                actual = {(f.code, f.prefix) for f in decoded.findings if f.stage == "rpki"}
+                expected = (
+                    {("rpki-evidence-missing", None)}
+                    if len(routes) == 1
+                    else {("dns-timeout", kept_prefix)}
+                )
+                self.assertEqual(actual, expected)
+
+    def test_finalisation_rejects_bad_stage_rosters_but_accepts_reordering(self) -> None:
+        for report in (
+            projectable_report("audit", wire.REVISION),
+            projectable_report("publication", wire.REVISION),
+        ):
+            draft = report.snapshot()
+            missing: ReportStage = "rpki" if report.mode == "audit" else "currency"
+            foreign: ReportStage = "currency" if report.mode == "audit" else "rpki"
+            execution = dict(draft.stages)[missing]
+            remaining = tuple(row for row in draft.stages if row[0] != missing)
+            baseline = finalise_report(draft)
+            reordered = finalise_report(replace(draft, stages=draft.stages[::-1]))
+            decoded = decode_report(reordered.text, report.mode, wire.REVISION)
+            self.assertIsNotNone(decoded.receipts)
+            self.assertEqual(
+                (reordered.exit_status, decoded.receipts), (baseline.exit_status, baseline.receipts)
+            )
+            for case, stages in (
+                ("missing", remaining),
+                ("duplicate", (*draft.stages, draft.stages[0])),
+                ("foreign", (*remaining, (foreign, execution))),
+            ):
+                with (
+                    self.subTest(mode=report.mode, case=case),
+                    self.assertRaisesRegex(ValueError, "invalid report stages"),
+                ):
+                    finalise_report(replace(draft, stages=stages))
+
+    def test_frozen_route_projection_rejects_equal_count_identity_substitution(self) -> None:
+        first, second, sibling = map(network, ("11.0.0.0/24", "11.0.1.0/24", "11.0.2.0/24"))
+        for replace_attempt in (False, True):
+            with self.subTest(replace_attempt=replace_attempt):
+                report = _projectable_observation((first, second, sibling))
+                report.start("rpki", (first, second, sibling))
+                for route in (first, sibling) if replace_attempt else (first, second, sibling):
+                    report.attempt("rpki", route)
+                report.record_route_result(first, Disposition.COMPLETE, ())
+                report.record_route_result(sibling, Disposition.FAILURE, ("rpki-not-found",))
+                report.finish("rpki")
+                draft = report.snapshot()
+                self.assertIsNotNone(finalise_report(draft).receipts)
+                proof = draft.source.rpki
+                substituted = replace(
+                    proof,
+                    attempted=frozenset({second, sibling}) if replace_attempt else proof.attempted,
+                    results=((second, Disposition.COMPLETE), (sibling, Disposition.FAILURE)),
+                )
+                final = finalise_report(
+                    replace(draft, source=replace(draft.source, rpki=substituted))
+                )
+                decoded = decode_report(final.text, "audit", wire.REVISION)
+                self.assertEqual((final.exit_status, decoded.outcome), (2, "incomplete"))
+                self.assertIsNone(decoded.receipts)
+                self.assertEqual(
+                    decoded.stages["rpki"].work, Work(3, 1 if replace_attempt else 3, 1)
+                )
+                actual = {(f.code, f.prefix) for f in decoded.findings if f.stage == "rpki"}
+                expected = {("rpki-not-found", str(sibling))}
+                self.assertEqual(actual, expected)
+
+    def test_frozen_route_projection_detects_partial_loss_of_shared_contradiction(self) -> None:
+        first, second, sibling = map(network, ("11.0.0.0/24", "11.0.1.0/24", "11.0.2.0/24"))
+        report = _projectable_observation((first, second, sibling))
+        report.start("rpki", (first, second, sibling))
+        for route in (first, second, sibling):
+            report.attempt("rpki", route)
+        for route in (first, second):
+            report.record_route_result(
+                route, Disposition.FAILURE, ("rpki-not-found", "rpki-invalid-asn")
+            )
+        report.record_route_result(sibling, Disposition.FAILURE, ("rpki-invalid-length",))
+        report.finish("rpki")
+        draft = report.snapshot()
+        self.assertIsNotNone(finalise_report(draft).receipts)
+        source = draft.source
+        for delete in ("diagnosis", "contributor"):
+            with self.subTest(delete=delete):
+                if delete == "diagnosis":
+                    changed = replace(
+                        source,
+                        route_diagnoses=tuple(
+                            row for row in source.route_diagnoses if row[0] != first
+                        ),
+                    )
+                else:
+                    changed = replace(
+                        source,
+                        route_contributors=tuple(
+                            (f, owners - {first}) for f, owners in source.route_contributors
+                        ),
+                    )
+                final = finalise_report(replace(draft, source=changed))
+                decoded = decode_report(final.text, "audit", wire.REVISION)
+                self.assertEqual((final.exit_status, decoded.outcome), (2, "incomplete"))
+                self.assertIsNone(decoded.receipts)
+                actual = {(f.code, f.prefix) for f in decoded.findings if f.stage == "rpki"}
+                expected = {(_CONTRADICTION, None), ("rpki-invalid-length", str(sibling))}
+                self.assertEqual(actual, expected)
+
+    def test_frozen_route_projection_rejects_paired_deletion_and_reason_substitution(self) -> None:
+        first, sibling = map(network, ("11.0.0.0/24", "11.0.1.0/24"))
+        report = _projectable_observation((first, sibling))
+        report.start("rpki", (first, sibling))
+        for route, code in ((first, "rpki-invalid-length"), (sibling, "rpki-not-found")):
+            report.attempt("rpki", route)
+            report.record_route_result(route, Disposition.FAILURE, (code,))
+        report.finish("rpki")
+        draft = report.snapshot()
+        self.assertIsNotNone(finalise_report(draft).receipts)
+        source = draft.source
+        original = next(f for f in draft.findings if f.prefix == str(first))
+        substituted = replace(original, code="rpki-invalid-asn")
+        deleted = replace(
+            draft,
+            findings=tuple(f for f in draft.findings if f != original),
+            source=replace(
+                source,
+                route_contributors=tuple(
+                    row for row in source.route_contributors if row[0] != original
+                ),
+            ),
+        )
+        changed_reason = replace(
+            draft,
+            findings=tuple(substituted if f == original else f for f in draft.findings),
+            source=replace(
+                source,
+                route_contributors=tuple(
+                    (substituted if f == original else f, owners)
+                    for f, owners in source.route_contributors
+                ),
+                route_diagnoses=tuple(
+                    (
+                        route,
+                        replace(d, reasons=frozenset({substituted.code})) if route == first else d,
+                    )
+                    for route, d in source.route_diagnoses
+                ),
+            ),
+        )
+        extra_reason = replace(
+            draft,
+            source=replace(
+                source,
+                route_diagnoses=tuple(
+                    (
+                        route,
+                        replace(d, reasons=frozenset({original.code, substituted.code}))
+                        if route == first
+                        else d,
+                    )
+                    for route, d in source.route_diagnoses
+                ),
+            ),
+        )
+        for label, modified, retain_original in (
+            ("paired deletion", deleted, False),
+            ("reason substitution", changed_reason, False),
+            ("private reason addition", extra_reason, True),
+        ):
+            with self.subTest(label=label):
+                final = finalise_report(modified)
+                decoded = decode_report(final.text, "audit", wire.REVISION)
+                self.assertEqual((final.exit_status, decoded.outcome), (2, "incomplete"))
+                self.assertIsNone(decoded.receipts)
+                actual = {(f.code, f.prefix) for f in decoded.findings if f.stage == "rpki"}
+                expected: set[tuple[str, str | None]] = {("rpki-not-found", str(sibling))}
+                if retain_original:
+                    expected.add((original.code, original.prefix))
+                self.assertEqual(actual, expected)
+
+    def test_frozen_route_projection_accepts_structural_copies_but_not_projectability_edits(
+        self,
+    ) -> None:
+        report = projectable_report("audit", wire.REVISION)
+        draft = report.snapshot()
+        copied = replace(
+            draft,
+            source=replace(draft.source, rpki=replace(draft.source.rpki)),
+            stages=tuple((stage, replace(row)) for stage, row in draft.stages),
+        )
+        baseline = finalise_report(draft)
+        self.assertEqual(finalise_report(copied), baseline)
+        advisory = Finding("input", "warning", "omitted-fields")
+        amended = finalise_report(replace(copied, findings=(*copied.findings, advisory)))
+        self.assertEqual(amended.receipts, baseline.receipts)
+        self.assertEqual(amended.exit_status, 0)
+        observations = draft.observations
+        assert observations is not None
+        modified_observation = replace(observations, snapshot_rows=observations.snapshot_rows + 1)
+        changed = finalise_report(replace(draft, observations=modified_observation))
+        self.assertEqual(changed.exit_status, 2)
+        self.assertIsNone(decode_report(changed.text, "audit", wire.REVISION).receipts)
+        with self.assertRaisesRegex(ValueError, "cannot attempt terminal work"):
+            report.attempt("rpki", network("11.0.1.0/24"))
+        rejected = report.snapshot()
+        modified = replace(
+            rejected, source=replace(rejected.source, route_findings_projectable=True)
+        )
+        final = finalise_report(modified)
+        decoded = decode_report(final.text, "audit", wire.REVISION)
+        self.assertEqual((final.exit_status, decoded.outcome), (2, "incomplete"))
+        self.assertIsNone(decoded.receipts)
+
+    def test_reserved_route_interruption_exclusions_match_the_independent_vocabulary(self) -> None:
+        expected = {
+            code
+            for code, rules in diagnostic_spec.rules().items()
+            if not diagnostic_spec.allowed(rules, "audit", "rpki", "incomplete", True)
+        }
+        self.assertSetEqual(set(_NON_RPKI_INTERRUPTS), expected)
+
+    def test_caught_rpki_errors_withhold_receipts_after_completion_or_skip(self) -> None:
+        first, foreign = map(network, ("11.0.0.0/24", "11.0.1.0/24"))
+        for skipped, (operation, error) in product(
+            (False, True),
+            (
+                ("attempt", "cannot attempt terminal work"),
+                ("marker", "invalid diagnostic code"),
+                ("start", "stage already planned"),
+                ("skip", "cannot skip planned work"),
+            ),
+        ):
+            with self.subTest(operation=operation, skipped=skipped):
+                report = (
+                    _projectable_observation(())
+                    if skipped
+                    else projectable_report("audit", wire.REVISION)
+                )
+                if skipped:
+                    report.add("bgp", "warning", "no-observed-origin-routes")
+                    report.skip("rpki", StageReason.NO_OBSERVED_ROUTES)
+                before = finalise_report(report.snapshot())
+                self.assertEqual(before.exit_status, 0)
+                self.assertIsNotNone(before.receipts)
+                with self.assertRaisesRegex(ValueError, error):
+                    if operation == "attempt":
+                        report.attempt("rpki", foreign)
+                    elif operation == "marker":
+                        report.add("rpki", "incomplete", "finding-limit", first)
+                    elif operation == "start":
+                        report.start("rpki", (first,))
+                    else:
+                        report.skip("rpki", StageReason.NO_OBSERVED_ROUTES)
+                final = finalise_report(report.snapshot())
+                decoded = decode_report(final.text, "audit", wire.REVISION)
+                self.assertEqual(final.stages, before.stages)
+                self.assertEqual(final.exit_status, 2)
+                self.assertIsNone(decoded.receipts)
+
+    def test_detached_duplicate_route_diagnosis_cannot_select_a_winner_by_order(self) -> None:
+        first, sibling = map(network, ("11.0.0.0/24", "11.0.1.0/24"))
+        report = _projectable_observation((first, sibling))
+        report.start("rpki", (first, sibling))
+        for route, code in ((first, "rpki-not-found"), (sibling, "rpki-invalid-asn")):
+            report.attempt("rpki", route)
+            report.record_route_result(route, Disposition.FAILURE, (code,))
+        report.finish("rpki")
+        draft = report.snapshot()
+        baseline = finalise_report(draft)
+        self.assertIsNotNone(baseline.receipts)
+        diagnoses = draft.source.route_diagnoses
+        original = dict(diagnoses)[first]
+        conflicting = (first, replace(original, reasons=frozenset({"rpki-invalid-length"})))
+        for earlier in (False, True):
+            with self.subTest(earlier=earlier):
+                duplicates = (conflicting, *diagnoses) if earlier else (*diagnoses, conflicting)
+                final = finalise_report(
+                    replace(draft, source=replace(draft.source, route_diagnoses=duplicates))
+                )
+                decoded = decode_report(final.text, "audit", wire.REVISION)
+                self.assertEqual(final.exit_status, 2)
+                self.assertIsNone(decoded.receipts)
+                self.assertEqual(final.stages, baseline.stages)
+                actual = {(f.code, f.prefix) for f in decoded.findings if f.stage == "rpki"}
+                expected = {("rpki-invalid-asn", str(sibling))}
+                self.assertEqual(actual, expected)
+
+    def test_redacted_interruption_requires_its_exact_private_reason(self) -> None:
+        first, sibling = map(network, ("10.0.0.0/24", "10.0.1.0/24"))
+        report = _projectable_observation((first, sibling))
+        report.start("rpki", (first, sibling))
+        for route, code in ((first, "dns-timeout"), (sibling, "http-timeout")):
+            report.attempt("rpki", route)
+            report.record_route_result(route, None, (code,))
+        report.finish("rpki")
+        draft = report.snapshot()
+        for substitute in (False, True):
+            with self.subTest(substitute=substitute):
+                contributors = tuple(
+                    (
+                        finding,
+                        frozenset({sibling})
+                        if substitute and finding.code == "dns-timeout"
+                        else owners,
+                    )
+                    for finding, owners in draft.source.route_contributors
+                )
+                final = finalise_report(
+                    replace(draft, source=replace(draft.source, route_contributors=contributors))
+                )
+                decoded = decode_report(final.text, "audit", wire.REVISION)
+                self.assertEqual(final.exit_status, 2)
+                self.assertIsNone(
+                    decoded.receipts
+                )  # Private route commitments are not publishable.
+                actual = {(f.code, f.prefix) for f in decoded.findings if f.stage == "rpki"}
+                expected = {("http-timeout", None)}
+                if not substitute:
+                    expected.add(("dns-timeout", None))
+                self.assertEqual(actual, expected)
+
+    def test_detached_route_contributors_require_one_record_for_each_retained_finding(self) -> None:
+        target, sibling = map(network, ("11.0.0.0/24", "11.0.1.0/24"))
+        for result, code in ((Disposition.FAILURE, "rpki-not-found"), (None, "dns-timeout")):
+            report = _projectable_observation((target, sibling))
+            report.start("rpki", (target, sibling))
+            report.attempt("rpki", target)
+            report.attempt("rpki", sibling)
+            report.record_route_result(sibling, Disposition.FAILURE, ("rpki-invalid-asn",))
+            report.record_route_result(target, result, (code,))
+            report.finish("rpki")
+            draft = report.snapshot()
+            baseline = finalise_report(draft)
+            self.assertIsNotNone(baseline.receipts)
+            entry = next(row for row in draft.source.route_contributors if row[0].code == code)
+            without_finding = replace(
+                draft, findings=tuple(f for f in draft.findings if f != entry[0])
+            )
+            with_duplicate = replace(
+                draft,
+                source=replace(
+                    draft.source, route_contributors=(*draft.source.route_contributors, entry)
+                ),
+            )
+            for case, malformed in (
+                ("missing finding", without_finding),
+                ("duplicate record", with_duplicate),
+            ):
+                with self.subTest(code=code, case=case):
+                    final = finalise_report(malformed)
+                    decoded = decode_report(final.text, "audit", wire.REVISION)
+                    self.assertEqual(final.exit_status, 2)
+                    self.assertIsNone(decoded.receipts)
+                    self.assertEqual(final.stages, baseline.stages)
+                    actual = {(f.code, f.prefix) for f in decoded.findings if f.stage == "rpki"}
+                    expected = {("rpki-invalid-asn", str(sibling))}
+                    self.assertEqual(actual, expected)
+
+    def test_route_finding_limits_do_not_invalidate_detached_contributors(self) -> None:
+        routes = tuple(map(network, ("11.0.0.0/24", "11.0.1.0/24", "11.0.2.0/24")))
+        for collect_limit, wire_limit in ((2, 3), (3, 2)):
+            with self.subTest(collect_limit=collect_limit, wire_limit=wire_limit):
+                report = _projectable_observation(routes)
+                report.start("rpki", routes)
+                with patch("ip_geofeed.domain.reports.MAX_FINDINGS", collect_limit):
+                    for route in routes:
+                        report.attempt("rpki", route)
+                        report.record_route_result(route, Disposition.FAILURE, ("rpki-not-found",))
+                report.finish("rpki")
+                draft = report.snapshot()
+                self.assertEqual(len(draft.source.route_contributors), collect_limit)
+                with patch("ip_geofeed.evidence.encoding.MAX_FINDINGS", wire_limit):
+                    final = finalise_report(draft)
+                decoded = decode_report(final.text, "audit", wire.REVISION)
+                self.assertEqual((final.exit_status, decoded.outcome), (2, "incomplete"))
+                self.assertIsNotNone(decoded.receipts)
+                self.assertEqual(decoded.stages["rpki"].work, Work(3, 3, 3))
+                actual = {f.code for f in decoded.findings}
+                expected = {"rpki-not-found", "finding-limit"}
+                self.assertEqual(actual, expected)
+
+    def test_rejected_nonconclusive_route_evaluation_taints_later_success(self) -> None:
+        route = network("11.0.0.0/24")
+        for operation, status in (("clean", 0), ("direct", 2), ("batch", 2)):
+            with self.subTest(operation=operation):
+                report = _projectable_observation((route,))
+                report.start("rpki", (route,))
+                report.attempt("rpki", route)
+                if operation == "direct":
+                    with self.assertRaisesRegex(ValueError, "evaluation must be conclusive"):
+                        report.evaluate("rpki", route, Disposition.INCOMPLETE)
+                elif operation == "batch":
+                    report.record_route_result(route, Disposition.INCOMPLETE, ())
+                self.assertEqual(report.execution("rpki").work, Work(1, 1, 0))
+                report.evaluate("rpki", route)
+                report.finish("rpki")
+                final = finalise_report(report.snapshot())
+                decoded = decode_report(final.text, "audit", wire.REVISION)
+                self.assertEqual(final.exit_status, status)
+                self.assertEqual(decoded.receipts is not None, operation == "clean")
+                self.assertEqual(decoded.stages["rpki"].work, Work(1, 1, 1))
+
+    def test_redacted_failure_contributor_cannot_borrow_another_routes_reason(self) -> None:
+        first, sibling = map(network, ("10.0.0.0/24", "10.0.1.0/24"))
+        report = _projectable_observation((first, sibling))
+        report.start("rpki", (first, sibling))
+        for route, code in ((first, "rpki-not-found"), (sibling, "rpki-invalid-asn")):
+            report.attempt("rpki", route)
+            report.record_route_result(route, Disposition.FAILURE, (code,))
+        report.finish("rpki")
+        draft = report.snapshot()
+        contributors = tuple(
+            (finding, frozenset({sibling}) if finding.code == "rpki-not-found" else owners)
+            for finding, owners in draft.source.route_contributors
+        )
+        final = finalise_report(
+            replace(draft, source=replace(draft.source, route_contributors=contributors))
+        )
+        decoded = decode_report(final.text, "audit", wire.REVISION)
+        self.assertEqual(final.exit_status, 2)
+        self.assertIsNone(decoded.receipts)
+        self.assertEqual(decoded.stages["rpki"].work, Work(2, 2, 2))
+        actual = {(f.code, f.prefix) for f in decoded.findings if f.stage == "rpki"}
+        expected = {("rpki-invalid-asn", None)}
+        self.assertEqual(actual, expected)
+
+    def test_new_result_on_frozen_contradiction_withdraws_receipts(self) -> None:
+        route = network("11.0.0.0/24")
+        for batch in (False, True):
+            with self.subTest(batch=batch):
+                report = _projectable_observation((route,))
+                report.start("rpki", (route,))
+                report.attempt("rpki", route)
+                report.record_route_result(
+                    route, Disposition.FAILURE, ("rpki-not-found", "rpki-invalid-asn")
+                )
+                report.finish("rpki")
+                before = finalise_report(report.snapshot())
+                self.assertIsNotNone(before.receipts)
+                if batch:
+                    report.record_route_result(route, Disposition.COMPLETE, ())
+                else:
+                    report.evaluate("rpki", route, Disposition.COMPLETE)
+                final = finalise_report(report.snapshot())
+                decoded = decode_report(final.text, "audit", wire.REVISION)
+                self.assertEqual(final.exit_status, 2)
+                self.assertEqual(final.stages, before.stages)
+                self.assertIsNone(decoded.receipts)
+                actual = {f.code for f in decoded.findings if f.stage == "rpki"}
+                expected = {_CONTRADICTION}
+                self.assertEqual(actual, expected)
+
+    def test_unattempted_result_does_not_freeze_an_attempted_sibling(self) -> None:
+        first, sibling = map(network, ("11.0.0.0/24", "11.0.1.0/24"))
+        for batch, result in product((False, True), (Disposition.COMPLETE, Disposition.FAILURE)):
+            with self.subTest(batch=batch, result=result):
+                report = _projectable_observation((first, sibling))
+                report.start("rpki", (first, sibling))
+                report.attempt("rpki", sibling)
+                if batch:
+                    codes = ("rpki-not-found",) if result is Disposition.FAILURE else ()
+                    report.record_route_result(first, result, codes)
+                else:
+                    report.evaluate("rpki", first, result)
+                report.add("rpki", "failure", "rpki-invalid-asn", sibling)
+                report.evaluate("rpki", sibling, Disposition.FAILURE)
+                report.finish("rpki")
+                final = finalise_report(report.snapshot())
+                decoded = decode_report(final.text, "audit", wire.REVISION)
+                self.assertEqual(final.exit_status, 2)
+                self.assertEqual(decoded.stages["rpki"].work, Work(2, 1, 1))
+                self.assertEqual(decoded.stages["rpki"].reason, StageReason.WORK_INCOMPLETE)
+                self.assertIsNone(decoded.receipts)
+                assessment = assess_report(decoded, wire.MANAGED_OBLIGATIONS)
+                actual = {(f.code, f.prefix) for f in assessment.findings if f.stage == "rpki"}
+                expected = {("rpki-invalid-asn", str(sibling))}
+                self.assertEqual(actual, expected)
+
+    def test_shared_redacted_failure_cannot_hide_detached_disposition_substitution(self) -> None:
+        first, second = map(network, ("10.0.0.0/24", "10.0.1.0/24"))
+        report = _projectable_observation((first, second))
+        report.start("rpki", (first, second))
+        for route in (first, second):
+            report.attempt("rpki", route)
+            report.record_route_result(route, Disposition.FAILURE, ("rpki-not-found",))
+        report.finish("rpki")
+        draft = report.snapshot()
+        source = draft.source
+        damaged = replace(
+            source.rpki, results=((first, Disposition.COMPLETE), (second, Disposition.FAILURE))
+        )
+        # Check the private predicate separately: redacted identities cannot be committed anyway.
+        for proof, expected_support in ((source.rpki, True), (damaged, False)):
+            with self.subTest(expected_support=expected_support):
+                rows, supported = qualify_route_findings(
+                    draft.findings,
+                    dict(source.route_contributors),
+                    corroborated_route_work(source.observed, proof),
+                    report.execution("rpki"),
+                    dict(source.route_diagnoses),
+                )
+                self.assertEqual(supported, expected_support)
+                actual = {(f.code, f.prefix) for f in rows if f.stage == "rpki"}
+                expected = {("rpki-not-found", None)}
+                self.assertEqual(actual, expected)
+        final = finalise_report(replace(draft, source=replace(source, rpki=damaged)))
+        decoded = decode_report(final.text, "audit", wire.REVISION)
+        self.assertIsNone(decoded.receipts)
+        self.assertEqual(final.exit_status, 2)
+        actual = {(f.code, f.prefix) for f in decoded.findings if f.stage == "rpki"}
+        expected = {("rpki-not-found", None)}
+        self.assertEqual(actual, expected)
+
+    def test_route_interruption_placement_matches_independent_vocabulary(self) -> None:
+        target, sibling = map(network, ("11.0.0.0/24", "11.0.1.0/24"))
+        placements = diagnostic_spec.rules() | {"future-route-interruption": frozenset()}
+        for (code, rules), batch in product(placements.items(), (False, True)):
+            with self.subTest(code=code, batch=batch):
+                allowed = not rules or diagnostic_spec.allowed(
+                    rules, "audit", "rpki", "incomplete", True
+                )
+                report = _projectable_observation((target, sibling))
+                report.start("rpki", (target, sibling))
+                for route in (target, sibling):
+                    report.attempt("rpki", route)
+                report.record_route_result(sibling, Disposition.FAILURE, ("rpki-not-found",))
+                if batch:
+                    report.record_route_result(target, None, (code,))
+                elif code in diagnostic_spec.RETENTION | {"rpki-evidence-missing", _CONTRADICTION}:
+                    with self.assertRaisesRegex(ValueError, "invalid diagnostic code"):
+                        report.add("rpki", "incomplete", code, target)
+                else:
+                    report.add("rpki", "incomplete", code, target)
+                report.finish("rpki")
+                final = finalise_report(report.snapshot())
+                self.assertEqual(final.exit_status, 2)
+                decoded = decode_report(final.text, "audit", wire.REVISION)
+                self.assertEqual(decoded.stages["rpki"].work, Work(2, 2, 1))
+                self.assertEqual(decoded.receipts is not None, allowed)
+                assessment = assess_report(decoded, wire.MANAGED_OBLIGATIONS)
+                self.assertIsNone(assessment.route_problem)
+                expected = {("rpki-not-found", str(sibling))}
+                if allowed:
+                    expected.add((code, str(target)))
+                actual = {(f.code, f.prefix) for f in assessment.findings if f.stage == "rpki"}
+                self.assertEqual(actual, expected)
+
+    def test_direct_route_evaluation_and_batch_agree_on_warning_and_late_conflict(self) -> None:
+        target, sibling, pending = map(network, ("11.0.0.0/24", "11.0.1.0/24", "11.0.2.0/24"))
+        prior_states = (
+            (None, ()),
+            (Disposition.COMPLETE, ()),
+            (Disposition.FAILURE, ("rpki-not-found",)),
+            (Disposition.FAILURE, ("rpki-invalid-length",)),
+            (None, ("dns-timeout",)),
+        )
+        for (prior, codes), proposed, frozen in product(
+            prior_states, (Disposition.WARNING, Disposition.COMPLETE), (False, True)
+        ):
+            with self.subTest(codes=codes, prior=prior, proposed=proposed, frozen=frozen):
+                outputs = []
+                for batch in (False, True):
+                    report = _projectable_observation((target, sibling, pending))
+                    report.start("rpki", (target, sibling, pending))
+                    report.attempt("rpki", target)
+                    report.attempt("rpki", sibling)
+                    report.record_route_result(sibling, Disposition.FAILURE, ("rpki-invalid-asn",))
+                    if prior is not None or codes:
+                        report.record_route_result(target, prior, codes)
+                    if frozen:
+                        report.finish("rpki")
+                    if batch:
+                        report.record_route_result(target, proposed, ())
+                    else:
+                        report.evaluate("rpki", target, proposed)
+                    report.finish("rpki")
+                    final = finalise_report(report.snapshot())
+                    decoded = decode_report(final.text, "audit", wire.REVISION)
+                    self.assertEqual(final.exit_status, 2)
+                    actual = {(f.code, f.prefix) for f in decoded.findings}
+                    self.assertIn(("rpki-invalid-asn", str(sibling)), actual)
+                    if proposed == Disposition.WARNING:
+                        self.assertIsNone(decoded.receipts)
+                        self.assertEqual(
+                            decoded.stages["rpki"].work, Work(3, 2, 1 + int(prior is not None))
+                        )
+                    elif codes:
+                        actual_codes = {f.code for f in decoded.findings}
+                        self.assertIn(_CONTRADICTION, actual_codes)
+                        self.assertFalse(any(f.prefix == str(target) for f in decoded.findings))
+                    outputs.append(final.text)
+                self.assertEqual(outputs[0], outputs[1])
+
+    def test_detached_route_finding_requires_a_contributor_for_its_public_label(self) -> None:
+        target, sibling = map(network, ("11.0.0.0/24", "11.0.1.0/24"))
+        report = _projectable_observation((target, sibling))
+        report.start("rpki", (target, sibling))
+        report.attempt("rpki", target)
+        report.attempt("rpki", sibling)
+        report.record_route_result(target, Disposition.FAILURE, ("rpki-not-found",))
+        report.record_route_result(sibling, Disposition.FAILURE, ("rpki-invalid-asn",))
+        report.finish("rpki")
+        draft = report.snapshot()
+        owner_cases: tuple[frozenset[Network], ...] = (frozenset(), frozenset({sibling}))
+        for owners in owner_cases:
+            with self.subTest(owners=owners):
+                contributors = tuple(
+                    (finding, owners if finding.prefix == str(target) else routes)
+                    for finding, routes in draft.source.route_contributors
+                    if owners or finding.prefix != str(target)
+                )
+                final = finalise_report(
+                    replace(draft, source=replace(draft.source, route_contributors=contributors))
+                )
+                self.assertEqual(final.exit_status, 2)
+                decoded = decode_report(final.text, "audit", wire.REVISION)
+                self.assertIsNone(decoded.receipts)
+                self.assertEqual(decoded.stages["rpki"].work, Work(2, 2, 2))
+                actual = {(f.code, f.prefix) for f in decoded.findings if f.stage == "rpki"}
+                expected = {("rpki-invalid-asn", str(sibling))}
+                self.assertEqual(actual, expected)
+
+    def test_incremental_route_diagnosis_never_advances_work(self) -> None:
+        route = network("11.0.0.0/24")
+        for steps in permutations(("evaluate", "rpki-invalid-asn", "rpki-invalid-length")):
+            with self.subTest(steps=steps):
+                report = _projectable_observation((route,))
+                report.start("rpki", (route,))
+                report.attempt("rpki", route)
+                for step in steps:
+                    if step == "evaluate":
+                        report.evaluate("rpki", route, Disposition.FAILURE)
+                    else:
+                        before = report.execution("rpki")
+                        report.add("rpki", "failure", step, route)
+                        self.assertEqual(report.execution("rpki"), before)
+                        if not before.work.evaluated:
+                            draft = finalise_report(report.snapshot())
+                            self.assertIsNone(draft.receipts)
+                            self.assertEqual(draft.exit_status, 2)
+                            self.assertFalse(any(f.severity == "failure" for f in draft.findings))
+                report.finish("rpki")
+                final = finalise_report(report.snapshot())
+                self.assertEqual(final.exit_status, 1)
+                decoded = decode_report(final.text, "audit", wire.REVISION)
+                self.assertEqual(decoded.stages["rpki"].work, Work(1, 1, 1))
+                self.assertIsNotNone(decoded.receipts)
+                actual = {(f.code, f.prefix) for f in decoded.findings if f.stage == "rpki"}
+                expected = {("rpki-invalid-asn", str(route)), ("rpki-invalid-length", str(route))}
+                self.assertEqual(actual, expected)
+
+    def test_equal_size_route_plan_cannot_credit_an_unobserved_pending_attempt(self) -> None:
+        first, required, foreign = map(network, ("11.0.0.0/24", "11.0.1.0/24", "11.0.2.0/24"))
+        for pending, supported in ((required, True), (foreign, False)):
+            with self.subTest(supported=supported):
+                report = _projectable_observation((first, required))
+                report.start("rpki", (first, pending))
+                report.attempt("rpki", pending)
+                report.attempt("rpki", first)
+                report.record_route_result(first, Disposition.COMPLETE, ())
+                report.finish("rpki")
+                final = finalise_report(report.snapshot())
+                decoded = decode_report(final.text, "audit", wire.REVISION)
+                self.assertEqual((final.exit_status, decoded.outcome), (2, "incomplete"))
+                self.assertEqual(decoded.receipts is not None, supported)
+                self.assertEqual(report.execution("rpki"), decoded.stages["rpki"])
+                self.assertEqual(decoded.stages["rpki"].work, Work(2, 2 if supported else 1, 1))
+                self.assertEqual(
+                    decoded.stages["rpki"].reason,
+                    StageReason.WORK_INCOMPLETE if supported else StageReason.WORK_ID_UNKNOWN,
+                )
+
+    def test_illegal_route_transition_withholds_receipts_without_crediting_extra_work(self) -> None:
+        first, second, foreign = map(network, ("11.0.0.0/24", "11.0.1.0/24", "11.0.2.0/24"))
+        for operation, result in product(
+            ("partial", "foreign-attempt", "unattempted-result"),
+            (None, Disposition.COMPLETE, Disposition.FAILURE),
+        ):
+            with self.subTest(operation=operation, result=result):
+                report = _projectable_observation((first, second))
+                report.start("rpki", (first, second))
+                expected: set[tuple[str, str | None]] = set()
+                if result is not None:
+                    report.attempt("rpki", first)
+                    negative = result == Disposition.FAILURE
+                    report.record_route_result(
+                        first, result, ("rpki-not-found",) if negative else ()
+                    )
+                    if negative:
+                        expected.add(("rpki-not-found", str(first)))
+                else:
+                    expected.add(("rpki-evidence-missing", None))
+                if operation == "foreign-attempt":
+                    report.attempt("rpki", foreign)
+                elif operation == "unattempted-result":
+                    report.evaluate("rpki", second)
+                report.finish("rpki")
+                final = finalise_report(report.snapshot())
+                decoded = decode_report(final.text, "audit", wire.REVISION)
+                self.assertEqual((final.exit_status, decoded.outcome), (2, "incomplete"))
+                legal = operation == "partial"
+                self.assertEqual(decoded.receipts is not None, legal)
+                execution = decoded.stages["rpki"]
+                count = int(result is not None)
+                self.assertEqual(execution.work, Work(2, count, count))
+                self.assertEqual(
+                    execution.reason,
+                    StageReason.WORK_ID_UNKNOWN
+                    if operation == "foreign-attempt"
+                    else StageReason.WORK_INCOMPLETE,
+                )
+                if not legal:
+                    expected.add(("receipt-evidence-unavailable", None))
+                actual = {(f.code, f.prefix) for f in decoded.findings}
+                self.assertEqual(actual, expected)
+
+    def test_route_scope_mismatch_retains_stage_deadline_but_not_an_unbound_lookup_stop(
+        self,
+    ) -> None:
+        first, second, foreign = map(network, ("11.0.0.0/24", "11.0.1.0/24", "11.0.2.0/24"))
+        for attempts in (0, 1):
+            with self.subTest(attempts=attempts):
+                report = _projectable_observation((first, second))
+                report.start("rpki", (first, foreign))
+                if attempts:
+                    report.attempt("rpki", first)
+                    report.record_route_result(first, Disposition.COMPLETE, ())
+                report.add("rpki", "incomplete", "deadline-exceeded")
+                report.add("rpki", "incomplete", "dns-timeout")
+                report.add("rpki", "failure", "deadline-exceeded")  # Still needs a route.
+                report.add("authority", "info", "geofeed-signature-not-verified")
+                report.finish("rpki")
+                final = finalise_report(report.snapshot())
+                decoded = decode_report(final.text, "audit", wire.REVISION)
+                self.assertEqual((final.exit_status, decoded.outcome), (2, "incomplete"))
+                self.assertIsNone(decoded.receipts)
+                self.assertEqual(decoded.stages["rpki"].work, Work(2, attempts, attempts))
+                actual = {(f.stage, f.severity, f.code, f.prefix) for f in decoded.findings}
+                expected = {
+                    ("rpki", "incomplete", "deadline-exceeded", None),
+                    ("bgp", "incomplete", "receipt-evidence-unavailable", None),
+                    ("authority", "info", "geofeed-signature-not-verified", None),
+                }
+                self.assertEqual(actual, expected)
+                self.assertIsNone(assess_report(decoded, None).route_problem)
+
+    def test_route_diagnostics_require_binding_or_an_incomplete_stage_deadline(self) -> None:
+        first, second, foreign = map(network, ("11.0.0.0/24", "11.0.1.0/24", "11.0.2.0/24"))
+        for planned, evaluated, rejected, code, retained, receipts in (
+            ((first, second), (first,), False, "http-timeout", None, False),
+            ((first, second), (first,), True, "http-timeout", None, False),
+            ((first, foreign), (), False, "dns-timeout", "rpki-evidence-missing", False),
+            ((first, second), (), False, "deadline-exceeded", "deadline-exceeded", True),
+            ((first, second), (first, second), False, "deadline-exceeded", None, False),
+            ((first, second), (first, second), False, "dns-timeout", None, False),
+        ):
+            with self.subTest(planned=planned, evaluated=evaluated, rejected=rejected, code=code):
+                report = _projectable_observation((first, second))
+                report.start("rpki", planned)
+                for route in evaluated:
+                    report.attempt("rpki", route)
+                    report.record_route_result(route, Disposition.COMPLETE, ())
+                if rejected:
+                    report.attempt("rpki", foreign)
+                report.add("rpki", "incomplete", code)
+                report.finish("rpki")
+                final = finalise_report(report.snapshot())
+                decoded = decode_report(final.text, "audit", wire.REVISION)
+                self.assertEqual(final.exit_status, 2)
+                self.assertEqual(decoded.receipts is not None, receipts)
+                assessment = assess_report(decoded, wire.MANAGED_OBLIGATIONS)
+                self.assertIsNone(assessment.route_problem)
+                expected = {retained} if retained is not None else set()
+                for findings in (decoded.findings, assessment.findings):
+                    actual = {f.code for f in findings if f.stage == "rpki"}
+                    self.assertEqual(actual, expected)
+
+    def test_late_route_transitions_distinguish_frozen_replays_from_new_work(self) -> None:
+        first, second, foreign = map(network, ("11.0.0.0/24", "11.0.1.0/24", "11.0.2.0/24"))
+        for operation, pending, legal in (
+            ("retry", False, True),
+            ("retry", True, True),
+            ("same-result", False, True),
+            ("foreign-attempt", False, False),
+            ("unattempted-result", False, False),
+            ("pending-result", True, False),
+        ):
+            with self.subTest(operation=operation, pending=pending):
+                report = _projectable_observation((first, second))
+                report.start("rpki", (first, second))
+                report.attempt("rpki", first)
+                report.record_route_result(first, Disposition.FAILURE, ("rpki-not-found",))
+                if pending:
+                    report.attempt("rpki", second)
+                    report.record_route_result(second, None, ("dns-timeout",))
+                report.finish("rpki")
+                before = report.snapshot()
+                if operation == "retry":
+                    report.attempt("rpki", second if pending else first)
+                elif operation == "same-result":
+                    report.evaluate("rpki", first, Disposition.FAILURE)
+                elif operation == "foreign-attempt":
+                    report.attempt("rpki", foreign)
+                else:
+                    report.evaluate("rpki", second)
+                after = report.snapshot()
+                self.assertEqual(
+                    (after.stages, after.source.rpki), (before.stages, before.source.rpki)
+                )
+                final = finalise_report(after)
+                decoded = decode_report(final.text, "audit", wire.REVISION)
+                self.assertEqual(final.exit_status, 2)
+                self.assertEqual(decoded.receipts is not None, legal)
+                assessment = assess_report(decoded, wire.MANAGED_OBLIGATIONS)
+                self.assertIsNone(assessment.route_problem)
+                expected: set[tuple[str, str | None]] = {("rpki-not-found", str(first))}
+                if operation == "pending-result":
+                    expected.add((_CONTRADICTION, None))
+                elif pending:
+                    expected.add(("dns-timeout", str(second)))
+                actual = {(f.code, f.prefix) for f in assessment.findings if f.stage == "rpki"}
+                self.assertEqual(actual, expected)
+
+    def test_detached_route_proof_keeps_only_failures_with_a_supported_contributor(self) -> None:
+        first, public, hidden = map(network, ("11.0.0.0/24", "11.0.1.0/24", "10.0.0.0/24"))
+        for (sibling, retained), drop_result in product(
+            ((None, None), (public, str(public)), (hidden, None)), (False, True)
+        ):
+            with self.subTest(sibling=sibling, drop_result=drop_result):
+                routes = (first,) if sibling is None else (first, sibling)
+                report = _projectable_observation(routes)
+                report.start("rpki", routes)
+                for route in routes:
+                    report.attempt("rpki", route)
+                    report.record_route_result(route, Disposition.FAILURE, ("rpki-not-found",))
+                report.finish("rpki")
+                draft = report.snapshot()
+                evidence = draft.source.rpki
+                proof = replace(
+                    evidence,
+                    results=tuple(
+                        (route, Disposition.COMPLETE if route == first else result)
+                        for route, result in evidence.results
+                        if route != first or not drop_result
+                    ),
+                )
+                final = finalise_report(replace(draft, source=replace(draft.source, rpki=proof)))
+                self.assertEqual(final.exit_status, 2)
+                decoded = decode_report(final.text, "audit", wire.REVISION)
+                self.assertIsNone(decoded.receipts)
+                assessment = assess_report(decoded, wire.MANAGED_OBLIGATIONS)
+                self.assertIsNone(assessment.route_problem)
+                expected = {("rpki-not-found", retained)} if sibling is not None else set()
+                for findings in (decoded.findings, assessment.findings):
+                    actual = {(f.code, f.prefix) for f in findings if f.stage == "rpki"}
+                    self.assertEqual(actual, expected)
+
+    def test_route_scope_mismatch_retains_only_supported_work_and_diagnostics(self) -> None:
+        for labels, visible in (
+            (("11.0.0.0/24", "11.0.1.0/24", "11.0.2.0/24"), True),
+            (("2001:4860::/48", "2001:4860:1::/48", "2001:4860:2::/48"), True),
+            (("10.0.0.0/24", "10.0.1.0/24", "10.0.2.0/24"), False),
+            (("fd00::/48", "fd00:0:1::/48", "fd00:0:2::/48"), False),
+        ):
+            first, required, foreign = map(network, labels)
+            for plan, extra, attempts, evaluated in (
+                ((first, foreign), "untouched", 1, 1),
+                ((first, foreign), "evaluated", 1, 1),
+                ((first,), "untouched", 1, 1),
+                ((first, required, foreign), "interrupted", 2, 1),
+                ((foreign,), "evaluated", 0, 0),
+            ):
+                with self.subTest(family=first.version, visible=visible, plan=plan, extra=extra):
+                    report = _projectable_observation((first, required))
+                    expected: set[tuple[str, str | None]] = {("receipt-evidence-unavailable", None)}
+                    report.start("rpki", plan)
+                    if first in plan:
+                        report.attempt("rpki", first)
+                        report.record_route_result(first, Disposition.FAILURE, ("rpki-not-found",))
+                        expected.add(("rpki-not-found", str(first) if visible else None))
+                    if extra == "evaluated":
+                        report.attempt("rpki", foreign)
+                        report.evaluate("rpki", foreign, Disposition.FAILURE)
+                        report.add("rpki", "failure", "rpki-invalid-asn", foreign)
+                    elif extra == "interrupted":
+                        report.attempt("rpki", foreign)
+                        report.record_route_result(foreign, None, ("dns-timeout",))
+                        report.attempt("rpki", required)
+                        report.record_route_result(required, None, ("dns-timeout",))
+                        expected.add(("dns-timeout", str(required) if visible else None))
+                    report.add("rpki", "incomplete", "connect-unavailable")  # No route binding.
+                    active = report.execution("rpki")
+                    report.finish("rpki")
+                    if not attempts:
+                        expected.add(("rpki-evidence-missing", None))
+                    final = finalise_report(report.snapshot())
+                    decoded = decode_report(final.text, "audit", wire.REVISION)
+                    self.assertEqual((final.exit_status, decoded.outcome), (2, "incomplete"))
+                    self.assertIsNone(decoded.receipts)
+                    execution = decoded.stages["rpki"]
+                    self.assertEqual((active, report.execution("rpki")), (execution, execution))
+                    self.assertEqual(execution.work, Work(2, attempts, evaluated))
+                    self.assertEqual(
+                        execution.reason,
+                        StageReason.WORK_ID_UNKNOWN
+                        if attempts
+                        else StageReason.WORK_SCOPE_MISMATCH,
+                    )
+                    actual = {(f.code, f.prefix) for f in decoded.findings}
+                    self.assertEqual(actual, expected)
+
+    def test_route_plan_absence_and_empty_observations_preserve_valid_fallbacks(self) -> None:
+        route = network("11.0.0.0/24")
+        for origins, foreign_plan, reason, expected, status in (
+            ((route,), False, StageReason.WORK_INCOMPLETE, 1, 2),
+            ((), False, StageReason.NO_OBSERVED_ROUTES, 0, 0),
+            ((), True, StageReason.WORK_SCOPE_MISMATCH, None, 2),
+            (None, False, StageReason.BGP_UNAVAILABLE, None, 2),
+            (None, True, StageReason.WORK_SCOPE_MISMATCH, None, 2),
+        ):
+            with self.subTest(origins=origins, foreign_plan=foreign_plan):
+                report = _projectable_observation(origins or ())
+                if origins is None:
+                    report.reset("bgp")
+                    report.start("bgp", ("snapshot",))
+                    report.attempt("bgp", "snapshot")
+                    report.add("bgp", "incomplete", "dns-timeout")
+                if foreign_plan:
+                    report.start("rpki", (route,))
+                    report.attempt("rpki", route)
+                    report.finish("rpki")
+                elif reason == StageReason.NO_OBSERVED_ROUTES:
+                    report.add("bgp", "warning", "no-observed-origin-routes")
+                    report.skip("rpki", reason)
+                elif reason == StageReason.BGP_UNAVAILABLE:
+                    report.skip("rpki", reason)
+                final = finalise_report(report.snapshot())
+                decoded = decode_report(final.text, "audit", wire.REVISION)
+                self.assertEqual(final.exit_status, status)
+                self.assertEqual(decoded.receipts is None, foreign_plan)
+                self.assertEqual(decoded.stages["rpki"].work, Work(expected, 0, 0))
+                self.assertEqual(decoded.stages["rpki"].reason, reason)
+
+    def test_detached_route_proof_cannot_turn_malformed_results_or_counts_into_a_pass(self) -> None:
+        first, second = map(network, ("11.0.0.0/24", "2001:4860::/48"))
+        report = _projectable_observation((first, second))
+        report.start("rpki", (first, second))
+        for route in (first, second):
+            report.attempt("rpki", route)
+            report.record_route_result(route, Disposition.COMPLETE, ())
+        report.finish("rpki")
+        snapshot = report.snapshot()
+        baseline = finalise_report(snapshot)
+        self.assertEqual(baseline.exit_status, 0)
+        self.assertIsNotNone(decode_report(baseline.text, "audit", wire.REVISION).receipts)
+        work = snapshot.source.rpki
+        first_result, second_result = work.results
+        mismatched_counts = replace(
+            snapshot,
+            stages=tuple(
+                (stage, replace(row, work=Work(1, 1, 1)) if stage == "rpki" else row)
+                for stage, row in snapshot.stages
+            ),
+        )
+        for label, detached, counts in (
+            (
+                "duplicate",
+                replace(work, results=(first_result, first_result, second_result)),
+                Work(2, 2, 1),
+            ),
+            (
+                "conflicting duplicate",
+                replace(work, results=(first_result, (first, Disposition.FAILURE), second_result)),
+                Work(2, 2, 1),
+            ),
+            (
+                "inconclusive",
+                replace(work, results=(first_result, (second, Disposition.INCOMPLETE))),
+                Work(2, 2, 1),
+            ),
+            ("missing result", replace(work, results=(first_result,)), Work(2, 2, 1)),
+            ("missing attempt", replace(work, attempted=frozenset({first})), Work(2, 1, 1)),
+            ("stale counts", work, Work(2, 2, 2)),
+        ):
+            with self.subTest(label=label):
+                draft = mismatched_counts if label == "stale counts" else snapshot
+                final = finalise_report(replace(draft, source=replace(draft.source, rpki=detached)))
+                decoded = decode_report(final.text, "audit", wire.REVISION)
+                self.assertEqual((final.exit_status, decoded.outcome), (2, "incomplete"))
+                self.assertIsNone(decoded.receipts)
+                self.assertEqual(decoded.stages["rpki"].work, counts)
+                self.assertEqual(decoded.stages["rpki"].reason, StageReason.WORK_ID_UNKNOWN)
+
     def assert_disputed_handoff(
         self, audit: str, retained: tuple[Claim, ...], *, status: int
     ) -> None:
@@ -723,6 +1918,34 @@ class RouteFindingTests(unittest.TestCase):
                 body = client.write.call_args.args[1]["body"]
                 self.assertEqual(str(first) in body, not contradicted)
                 self.assertIn(f"`rpki-invalid-length` (`{sibling}`)", body)
+
+    def test_frozen_negative_batch_replay_still_requires_a_diagnosis(self) -> None:
+        first, other = map(network, ("11.0.0.0/24", "11.0.1.0/24"))
+        for origins, status in (((first,), 1), ((first, other), 2)):
+            with self.subTest(origins=origins):
+                report = _projectable_observation(origins)
+                report.start("rpki", origins)
+                report.attempt("rpki", first)
+                report.record_route_result(first, Disposition.FAILURE, ("rpki-not-found",))
+                report.finish("rpki")
+                original = finalise_report(report.snapshot())
+                self.assertEqual(original.exit_status, status)
+                self.assertIsNotNone(original.receipts)
+                report.evaluate("rpki", first, Disposition.FAILURE)
+                self.assertEqual(finalise_report(report.snapshot()), original)
+                report.record_route_result(first, Disposition.FAILURE, ("rpki-not-found",))
+                self.assertEqual(finalise_report(report.snapshot()), original)
+
+                report.record_route_result(first, Disposition.FAILURE, ())
+                rejected = finalise_report(report.snapshot())
+                decoded = decode_report(rejected.text, "audit", wire.REVISION)
+                self.assertEqual((rejected.exit_status, decoded.outcome), (2, "incomplete"))
+                self.assertIsNone(decoded.receipts)
+                self.assertEqual(rejected.stages, original.stages)
+                supported = assess_report(decoded, wire.MANAGED_OBLIGATIONS).findings
+                actual = {(f.code, f.prefix) for f in supported if f.stage == "rpki"}
+                expected = {("rpki-not-found", str(first))}
+                self.assertEqual(actual, expected)
 
     def test_terminal_replays_normalise_reasons_without_reopening_work(self) -> None:
         mixed = (("rpki-invalid-asn",), ("rpki-invalid-length",))
