@@ -4,11 +4,11 @@ from ip_geofeed.domain.obligations import InputObligations
 from ip_geofeed.domain.reports import SEVERITY, STAGES, ReportOutcome, ReportStage, StageState
 from ip_geofeed.evidence.validation import DecodedReport as DecodedReport
 from ip_geofeed.evidence.validation import EvidenceProblem as EvidenceProblem
+from ip_geofeed.evidence.validation import RouteFindingProblem, verified_findings
 from ip_geofeed.evidence.validation import ScopeProblem as ScopeProblem
 from ip_geofeed.evidence.validation import authority_scope_problem as authority_scope_problem
 from ip_geofeed.evidence.validation import decode_report as decode_report
 from ip_geofeed.evidence.validation import validate_report as validate_report
-from ip_geofeed.evidence.validation import verified_findings
 
 
 def render_issue_lines(
@@ -16,20 +16,22 @@ def render_issue_lines(
     mode: str,
     *,
     problem: EvidenceProblem | None = None,
+    route_problem: RouteFindingProblem | None = None,
     obligations: InputObligations | None = None,
 ) -> list[str]:
     """Render already validated evidence, or a fixed safe message when unavailable."""
+    lines: list[str] = []
     if problem in {"authority-scope-unavailable", "authority-scope-mismatch"}:
-        return [f"- `{mode}/authority`: **incomplete** (`{problem}`)"] + (
-            _render_lines(report, obligations) if report is not None else []
-        )
-    if report is None or problem is not None:
+        lines.append(f"- `{mode}/authority`: **incomplete** (`{problem}`)")
+    elif report is None or problem is not None:
         if mode not in STAGES:
             return ["- **incomplete** (invalid report mode)"]
         return [f"- `{mode}`: **incomplete** (missing or invalid report)"]
-    if report.outcome == "superseded":
-        return []
-    return _render_lines(report, obligations)
+    if report is None or report.outcome == "superseded":
+        return lines
+    if route_problem is not None:
+        lines.append(f"- `{mode}/rpki`: **incomplete** (`{route_problem}`)")
+    return [*lines, *_render_lines(report, obligations)]
 
 
 def _render_lines(report: DecodedReport, obligations: InputObligations | None) -> list[str]:

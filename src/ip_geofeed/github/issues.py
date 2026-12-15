@@ -18,8 +18,10 @@ from ip_geofeed.domain.reports import SHA, ReportMode, RunBinding
 from ip_geofeed.evidence.validation import (
     DecodedReport,
     EvidenceProblem,
+    RouteFindingProblem,
     authority_scope_problem,
     decode_report,
+    route_finding_problem,
 )
 from ip_geofeed.geofeed.scope import revision_obligations
 from ip_geofeed.github.client import (
@@ -266,6 +268,7 @@ class Recovery:
     audit_problem: EvidenceProblem | None = None
     publication_problem: EvidenceProblem | None = None
     in_attempt: bool = True
+    audit_route_problem: RouteFindingProblem | None = None
 
 
 def decide_recovery(
@@ -284,13 +287,20 @@ def decide_recovery(
         if audit is None or not in_attempt
         else authority_scope_problem(audit, obligations)
     )
+    audit_route_problem = None if audit is None or not in_attempt else route_finding_problem(audit)
     publication_problem = (
         "missing-or-invalid-report"
         if publication is None
         else authority_scope_problem(publication, obligations)
     )
-    if audit_problem or publication_problem:
-        return Recovery("invalid-evidence", audit_problem, publication_problem, in_attempt)
+    if audit_problem or publication_problem or audit_route_problem:
+        return Recovery(
+            "invalid-evidence",
+            audit_problem,
+            publication_problem,
+            in_attempt,
+            audit_route_problem,
+        )
     if (
         audit is not None
         and publication is not None
@@ -309,7 +319,11 @@ def _issue_body(
     if recovery.decision == "recover":
         return ""
     lines = render_issue_lines(
-        audit, "audit", problem=recovery.audit_problem, obligations=obligations
+        audit,
+        "audit",
+        problem=recovery.audit_problem,
+        route_problem=recovery.audit_route_problem,
+        obligations=obligations,
     ) + render_issue_lines(
         publication, "publication", problem=recovery.publication_problem, obligations=obligations
     )

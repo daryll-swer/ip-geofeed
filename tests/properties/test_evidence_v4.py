@@ -352,8 +352,8 @@ class EvidenceV4Tests(unittest.TestCase):
         report.start("rpki", (first,))
         report.attempt("rpki", first)
         report.evaluate("rpki", first, Disposition.FAILURE)
-        report.finish("rpki")
         report.add("rpki", "failure", "rpki-invalid-asn", first)
+        report.finish("rpki")
         feed = parse_feed(b"11.0.0.0/24,,,,\r\n11.0.1.0/24,,,,\r\n", own=True)
         evidence = fake_evidence()
         deadline = Timer().deadline

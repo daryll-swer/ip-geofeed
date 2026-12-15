@@ -142,16 +142,13 @@ def _audit_rpki(
             state = evidence.rpki(route, deadline)
         except (FetchError, OSError) as exc:
             code = exc.code if isinstance(exc, FetchError) else "network-io-unavailable"
-            report.add("rpki", "incomplete", code, route)
+            report.record_route_result(route, None, (code,))
             if deadline.clock.now() >= deadline.end:
                 break
         else:
-            for code in _RPKI_FAILURE_CODES[state]:
-                report.add("rpki", "failure", code, route)
-            report.evaluate(
-                "rpki",
-                route,
-                Disposition.FAILURE if _RPKI_FAILURE_CODES[state] else Disposition.COMPLETE,
+            codes = _RPKI_FAILURE_CODES[state]
+            report.record_route_result(
+                route, Disposition.FAILURE if codes else Disposition.COMPLETE, codes
             )
     report.finish("rpki")
 

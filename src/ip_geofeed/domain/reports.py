@@ -4,6 +4,7 @@ import json
 import re
 from collections.abc import Collection, Hashable, Iterable, Mapping
 from dataclasses import dataclass, field
+from enum import Enum, auto
 from typing import Literal
 
 from ip_geofeed.domain.execution import (
@@ -30,6 +31,7 @@ from ip_geofeed.domain.findings import FINDING_LIMIT as FINDING_LIMIT
 from ip_geofeed.domain.findings import NO_MANAGED as NO_MANAGED
 from ip_geofeed.domain.findings import OWNED_UNDISCOVERABLE as OWNED_UNDISCOVERABLE
 from ip_geofeed.domain.findings import RPKI_EVIDENCE_MISSING as RPKI_EVIDENCE_MISSING
+from ip_geofeed.domain.findings import RPKI_FINDING_CONTRADICTION
 from ip_geofeed.domain.findings import SEVERITY as SEVERITY
 from ip_geofeed.domain.findings import SIZE_LIMIT as SIZE_LIMIT
 from ip_geofeed.domain.findings import Finding as Finding
@@ -60,6 +62,54 @@ REPORT_VERSION = 4
 MAX_CANDIDATES = 1024
 MAX_SELECTIONS = 4096
 SHA = re.compile(r"[0-9a-f]{40}")
+_RPKI_INVALID_CODES = frozenset({"rpki-invalid-asn", "rpki-invalid-length"})
+_RPKI_FAILURE_CODES = _RPKI_INVALID_CODES | {"rpki-not-found"}
+_REPORT_ONLY_CODES = frozenset(
+    {
+        FINDING_LIMIT,
+        SIZE_LIMIT,
+        RPKI_EVIDENCE_MISSING,
+        RPKI_FINDING_CONTRADICTION,
+    }
+)
+
+
+class _RouteClaim(Enum):
+    NOT_FOUND = auto()
+    INVALID = auto()
+    INTERRUPTED = auto()
+    CONTRADICTED = auto()
+
+
+@dataclass(frozen=True, slots=True)
+class _RouteDiagnosis:
+    claim: _RouteClaim
+    # Exact membership permits replay while retained. An interruption is
+    # bounded to one reason; discarding membership requires receipt fallback.
+    reasons: frozenset[str] | None
+
+
+def _route_batch_fits(result: Disposition | None, codes: frozenset[str]) -> bool:
+    if result is Disposition.COMPLETE:
+        return not codes
+    if result is Disposition.FAILURE:
+        return bool(codes) and _RPKI_FAILURE_CODES.issuperset(codes)
+    if result is not None or len(codes) != 1:
+        return False
+    (code,) = codes
+    return CODE.fullmatch(code) is not None and code not in (
+        _RPKI_FAILURE_CODES | _REPORT_ONLY_CODES | {"receipt-evidence-unavailable"}
+    )
+
+
+def _route_finding_claim(finding: Finding) -> _RouteClaim | None:
+    if finding.severity == "incomplete" and finding.code not in _RPKI_FAILURE_CODES:
+        return _RouteClaim.INTERRUPTED
+    if finding.severity == "failure" and finding.code == "rpki-not-found":
+        return _RouteClaim.NOT_FOUND
+    if finding.severity == "failure" and finding.code in _RPKI_INVALID_CODES:
+        return _RouteClaim.INVALID
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,6 +169,7 @@ class ReceiptSource:
     input: IdentityEvidence
     bgp: IdentityEvidence
     currency: IdentityEvidence
+    route_findings_projectable: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,6 +213,7 @@ def _eviction_index(findings: list[Finding]) -> int:
             SIZE_LIMIT,
             FINDING_LIMIT,
             RPKI_EVIDENCE_MISSING,
+            RPKI_FINDING_CONTRADICTION,
             EMPTY_BGP,
             NO_MANAGED,
             "receipt-evidence-unavailable",
@@ -228,6 +280,13 @@ class Report:
     _scope: AuthorityScope | None = field(default=None, init=False)
     _prefixes: dict[Network, PrefixWitness] = field(default_factory=dict, init=False)
     _observed: frozenset[Network] | None = field(default=None, init=False)
+    _route_claims: dict[Hashable, _RouteDiagnosis] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _opaque_routes: dict[Finding, set[Hashable]] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _unsupported_route_finding: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.revision is not None and not SHA.fullmatch(self.revision):
@@ -291,6 +350,13 @@ class Report:
                 raise ValueError("cannot evaluate terminal work")
             return
         if (
+            stage == "rpki"
+            and isinstance(progress, Active)
+            and work_id in progress.attempted
+            and not self._accept_route_result(progress, work_id, result)
+        ):
+            return
+        if (
             isinstance(progress, Active)
             and work_id in progress.attempted
             and progress.results.get(work_id, result) == result
@@ -349,6 +415,10 @@ class Report:
             self._observed = None
             self.observations.clear()
             self.reset("rpki")
+        elif stage == "rpki":
+            self._route_claims.clear()
+            self._opaque_routes.clear()
+            self._unsupported_route_finding = False
 
     def record_prefix(self, witness: PrefixWitness, result: Disposition) -> None:
         """Commit one actual query, only after its entire registration coverage."""
@@ -411,11 +481,145 @@ class Report:
             for finding in self._findings[stage]
         )
 
+    def _reject_route(self, route: Hashable) -> None:
+        """Dispute findings without changing execution that was already recorded."""
+        self._route_claims[route] = _RouteDiagnosis(_RouteClaim.CONTRADICTED, None)
+        # A redacted finding can still have support from another private route.
+        label = str(route)
+        for finding in self._findings["rpki"][:]:
+            if supports := self._opaque_routes.get(finding):
+                supports.discard(route)
+                if not supports:
+                    del self._opaque_routes[finding]
+                    self._findings["rpki"].remove(finding)
+            elif finding.prefix == label:
+                self._findings["rpki"].remove(finding)
+
+    def _accept_route_result(self, progress: Active, route: Hashable, result: Disposition) -> bool:
+        if self._observed is None or route not in self._observed:
+            return True
+        diagnosis = self._route_claims.get(route)
+        claim = diagnosis.claim if diagnosis is not None else None
+        if claim is _RouteClaim.CONTRADICTED:
+            return False
+        if (
+            claim == _RouteClaim.INTERRUPTED
+            or (claim is not None and result != Disposition.FAILURE)
+            or progress.results.get(route, result) != result
+        ):
+            self._reject_route(route)
+            return False
+        return True
+
+    def _accept_route_finding(self, route: Network, finding: Finding) -> bool:
+        progress = self._progress["rpki"]
+        if (
+            self._observed is None
+            or route not in self._observed
+            or not isinstance(progress, (Active, Terminal))
+            or route not in progress.attempted
+        ):
+            self._unsupported_route_finding = True
+            return False
+        previous = self._route_claims.get(route)
+        if previous is not None and previous.claim is _RouteClaim.CONTRADICTED:
+            return False
+        claim = _route_finding_claim(finding)
+        if claim is None:
+            self._unsupported_route_finding = True
+            return False
+        if isinstance(progress, Terminal):
+            result = None if claim is _RouteClaim.INTERRUPTED else Disposition.FAILURE
+            self._check_late_route_batch(route, result, frozenset({finding.code}), progress)
+            return False
+        result = progress.results.get(route)
+        if (previous is not None and previous.claim is not claim) or (
+            result is not None
+            and (claim == _RouteClaim.INTERRUPTED or result != Disposition.FAILURE)
+        ):
+            self._reject_route(route)
+            return False
+        reasons = frozenset() if previous is None else previous.reasons
+        if reasons is not None:
+            reasons = reasons | {finding.code}
+            if claim is _RouteClaim.INTERRUPTED and len(reasons) > 1:
+                self._unsupported_route_finding = True
+                reasons = None
+        self._route_claims[route] = _RouteDiagnosis(claim, reasons)
+        return True
+
+    def record_route_result(
+        self, route: Network, result: Disposition | None, codes: tuple[str, ...]
+    ) -> None:
+        """Record one attempted route's complete diagnosis before committing work."""
+        progress = self._progress["rpki"]
+        reasons = frozenset(codes)
+        if (
+            not isinstance(progress, (Active, Terminal))
+            or self._observed is None
+            or route not in self._observed
+            or route not in progress.attempted
+            or not _route_batch_fits(result, reasons)
+        ):
+            self._unsupported_route_finding = True
+            return
+        if isinstance(progress, Terminal):
+            self._check_late_route_batch(route, result, reasons, progress)
+            return
+        if "rpki-not-found" in codes and _RPKI_INVALID_CODES.intersection(codes):
+            self._reject_route(route)
+            return
+        if result is None:
+            for code in codes:
+                self.add("rpki", "incomplete", code, route)
+        else:
+            for code in codes:
+                self.add("rpki", "failure", code, route)
+            self.evaluate("rpki", route, result)
+
+    def _check_late_route_batch(
+        self,
+        route: Network,
+        result: Disposition | None,
+        codes: frozenset[str],
+        progress: Terminal,
+    ) -> None:
+        previous = self._route_claims.get(route)
+        actual = next((state for identity, state in progress.results if identity == route), None)
+        if actual is result and (
+            (previous is None and result is Disposition.COMPLETE)
+            or (
+                previous is not None
+                and previous.claim is not _RouteClaim.CONTRADICTED
+                and previous.reasons is not None
+                and codes <= previous.reasons
+            )
+        ):
+            return
+        # A new batch cannot add work or reasons to frozen evidence.
+        self._unsupported_route_finding = True
+        if previous is not None and previous.claim is _RouteClaim.CONTRADICTED:
+            return
+        if result is None:
+            proposed = _RouteClaim.INTERRUPTED
+        elif result is Disposition.COMPLETE:
+            proposed = None
+        elif "rpki-not-found" in codes:
+            proposed = _RouteClaim.NOT_FOUND
+        else:
+            proposed = _RouteClaim.INVALID
+        if (
+            (previous is not None and previous.claim is not proposed)
+            or (actual is not None and actual is not result)
+            or (proposed is _RouteClaim.NOT_FOUND and _RPKI_INVALID_CODES.intersection(codes))
+        ):
+            self._reject_route(route)
+
     def add(
         self, stage: ReportStage, severity: ReportSeverity, code: str, prefix: Network | None = None
     ) -> None:
         """Record a classified finding without changing execution progress."""
-        if not CODE.fullmatch(code) or code in {FINDING_LIMIT, SIZE_LIMIT, RPKI_EVIDENCE_MISSING}:
+        if not CODE.fullmatch(code) or code in _REPORT_ONLY_CODES:
             raise ValueError("invalid diagnostic code")
         if severity not in {"info", "warning", "failure", "incomplete", "superseded"}:
             raise ValueError("invalid finding severity")
@@ -427,11 +631,27 @@ class Report:
         ):
             safe_prefix = str(prefix)
         finding = Finding(stage, severity, code, safe_prefix)
-        rows = self._findings[stage]
+        if stage == "rpki":
+            if prefix is None and severity == "failure":
+                self._unsupported_route_finding = True
+                return
+            if prefix is not None and not self._accept_route_finding(prefix, finding):
+                return
+            if safe_prefix is None:
+                origin = prefix if self._observed is not None and prefix in self._observed else None
+                self._opaque_routes.setdefault(finding, set()).add(origin)
+        self._retain_finding(finding)
+
+    def _retain_finding(self, finding: Finding) -> None:
+        rows = self._findings[finding.stage]
         if finding not in rows:
             rows.append(finding)
-            if len(rows) > MAX_FINDINGS and rows.pop(_eviction_index(rows)).severity != "info":
-                self._lost.add(stage)
+            if len(rows) > MAX_FINDINGS:
+                removed = rows.pop(_eviction_index(rows))
+                if finding.stage == "rpki":
+                    self._opaque_routes.pop(removed, None)
+                if removed.severity != "info":
+                    self._lost.add(finding.stage)
 
     def _known_scope(self, stage: ReportStage) -> int | None:
         if stage == "rpki":
@@ -584,10 +804,60 @@ class Report:
             )
         )
 
+    def _route_snapshot(self, rpki: IdentityEvidence) -> tuple[list[Finding], bool]:
+        # Check late findings against frozen results once. No claim can rewrite
+        # an evaluation or borrow another route's conclusive disposition.
+        results = dict(rpki.results)
+        contradicted = {
+            route
+            for route, diagnosis in self._route_claims.items()
+            if diagnosis.claim is _RouteClaim.CONTRADICTED
+            or (
+                route in results
+                and (
+                    diagnosis.claim is _RouteClaim.INTERRUPTED
+                    or results[route] != Disposition.FAILURE
+                )
+            )
+        }
+        unsupported = {
+            route
+            for route, diagnosis in self._route_claims.items()
+            if diagnosis.claim in {_RouteClaim.NOT_FOUND, _RouteClaim.INVALID}
+            and route not in results
+        }
+        rejected = contradicted | unsupported
+        labels = {str(route) for route in rejected}
+        findings = [
+            finding
+            for finding in self._findings.get("rpki", ())
+            if finding.prefix not in labels
+            and (finding.prefix is not None or self._opaque_routes.get(finding, {None}) - rejected)
+        ]
+        if contradicted:
+            findings.append(Finding("rpki", "incomplete", RPKI_FINDING_CONTRADICTION))
+        missing_failure = any(
+            result == Disposition.FAILURE and route not in self._route_claims
+            for route, result in results.items()
+        )
+        projectable = not (
+            self._unsupported_route_finding
+            or unsupported
+            or contradicted & results.keys()
+            or missing_failure
+        )
+        return findings, projectable
+
     def snapshot(self) -> ReportSnapshot:
         """Copy the final execution and bound findings without mutating execution."""
         stages = tuple((stage, self.execution(stage)) for stage in self._progress)
-        findings = [finding for rows in self._findings.values() for finding in rows]
+        rpki_evidence = freeze(self._progress.get("rpki"))
+        route_findings, route_projectable = self._route_snapshot(rpki_evidence)
+        findings = [
+            finding
+            for stage, rows in self._findings.items()
+            for finding in (route_findings if stage == "rpki" else rows)
+        ]
         if self.mode == "audit":
             rpki = self.execution("rpki")
             if rpki.work.expected and not rpki.work.attempted and not self._findings["rpki"]:
@@ -602,10 +872,11 @@ class Report:
             freeze(self._progress["authority"]),
             freeze(self._progress[downstream]),
             self._observed,
-            freeze(self._progress.get("rpki")),
+            rpki_evidence,
             freeze(self._progress["input"]),
             freeze(self._progress.get("bgp")),
             freeze(self._progress.get("currency")),
+            route_projectable,
         )
 
         def build(observations: tuple[tuple[str, int | str], ...]) -> ReportSnapshot:
