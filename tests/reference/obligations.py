@@ -14,6 +14,22 @@ type Interval = tuple[int, int]  # Half-open, even at the last IPv6 address.
 type Partition = tuple[tuple[Interval, ...], tuple[Interval, ...]]
 type Kind = Literal["managed", "delegated"]
 type Disposition = Literal["reference", "absent", "denied", "unknown"]
+type Admission = Literal["admitted", "conflict", "limit"]
+
+
+def admission(candidates: Iterable[str], delegations: Iterable[str]) -> Admission:
+    """Classify independently after both inputs have passed their own validation."""
+    rows = {ip_network(label) for label in candidates}
+    policy = {ip_network(label) for label in delegations}
+    if len(rows | policy) > 1024:
+        return "limit"
+    if any(
+        row.prefixlen >= block.prefixlen and row.network_address in block
+        for row in rows
+        for block in policy
+    ):
+        return "conflict"
+    return "admitted"
 
 
 @dataclass(frozen=True)

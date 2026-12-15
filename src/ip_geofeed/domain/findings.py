@@ -23,6 +23,8 @@ SIZE_LIMIT = "report-size-limit"
 EMPTY_BGP = "no-observed-origin-routes"
 NO_MANAGED = "no-managed-publications"
 OWNED_UNDISCOVERABLE = "owned-reference-undiscoverable"
+CANDIDATE_DELEGATION_CONFLICT = "candidate-delegation-conflict"
+CANDIDATE_SCOPE_LIMIT = "candidate-scope-limit"
 CODE = re.compile(r"[a-z][a-z0-9-]{0,62}")
 
 

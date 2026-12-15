@@ -12,6 +12,7 @@ from ip_geofeed.github import issues
 from ip_geofeed.github.reporting import authority_scope_problem, decode_report
 from tests.reference.obligations import accepted_inputs
 from tests.support import wire
+from tests.support.packed import packed
 from tests.support.scope import (
     _CLOSE,
     _EMPTY_OBSERVATION,
@@ -23,7 +24,287 @@ from tests.support.scope import (
 from tools import live_checks
 
 
+def _input_refusal(
+    mode: wire.Mode,
+    status: int,
+    code: str,
+    *,
+    prefix: str | None = None,
+    sibling: dict[str, str] | None = None,
+) -> wire.Object:
+    failure = status == 1
+    severity = "failure" if failure else "incomplete"
+    skip = "invalid-input" if failure else "unreadable-input"
+    finding = {"stage": "input", "severity": severity, "code": code}
+    if prefix is not None:
+        finding["prefix"] = prefix
+    names = (
+        ("bgp", "rpki", "authority", "feeds")
+        if mode == "audit"
+        else ("currency", "authority", "publication")
+    )
+    document = wire.document(mode, observations={})
+    document.update(
+        outcome=severity,
+        discovery=None,
+        findings=[finding] if sibling is None else [finding, sibling],
+        stages={
+            "input": wire.complete(1)
+            if failure
+            else wire.execution("incomplete", "work-incomplete", 1, 1, 0),
+            **{name: wire.execution("skipped", skip, None, 0, 0) for name in names},
+        },
+    )
+    return document
+
+
 class RevisionScopeTests(RevisionScopeFixture):
+    def test_both_receivers_check_candidate_refusal_evidence(self) -> None:
+        for code, status, feed, delegation in (
+            ("candidate-delegation-conflict", 1, _feed(1), "11.0.0.0/32"),
+            ("candidate-scope-limit", 2, _feed(1024), "12.0.0.0/32"),
+        ):
+            policy = f'{{"version":1,"delegations":["{delegation}"],"https_ports":[]}}'.encode(
+                "ascii"
+            )
+            with patch(
+                "ip_geofeed.geofeed.scope.read_revision_inputs", return_value=(feed, policy)
+            ):
+                obligations = revision_obligations(wire.REVISION)
+                for prefix in (None, "11.0.0.0/32"):
+                    with self.subTest(code=code, unexpected_prefix=prefix):
+                        forwarded = []
+                        modes: tuple[wire.Mode, ...] = ("audit", "publication")
+                        for mode in modes:
+                            document = _input_refusal(mode, status, code, prefix=prefix)
+                            forwarded.append(wire.forwarded(document))
+                            raw = wire.child_output(wire.encode(document))
+                            if prefix is None:
+                                self.assertEqual(
+                                    live_checks._report(
+                                        raw,
+                                        mode,
+                                        wire.REVISION,
+                                        status,
+                                        obligations=obligations,
+                                        run=wire.BINDING,
+                                    ),
+                                    forwarded[-1],
+                                )
+                            else:
+                                with self.assertRaises(ValueError):
+                                    live_checks._report(
+                                        raw, mode, wire.REVISION, status, obligations=obligations
+                                    )
+                        client = Mock()
+                        client.find.return_value = _OPEN
+                        result = issues.update(
+                            client,
+                            lambda: wire.ATTEMPT,
+                            forwarded[0],
+                            forwarded[1],
+                            wire.REVISION,
+                            run=wire.BINDING,
+                        )
+                        self.assertEqual(result, "updated")
+                        client.write.assert_called_once()
+                        body = client.write.call_args.args[1]["body"]
+                        self.assertEqual(body.count(f"`{code}`"), 2 if prefix is None else 0)
+                        self.assertEqual(
+                            body.count("missing or invalid report"), 0 if prefix is None else 2
+                        )
+
+    def test_receivers_qualify_refusals_disproved_by_accepted_inputs(self) -> None:
+        sibling = {"stage": "input", "severity": "warning", "code": "omitted-fields"}
+        audit = _input_refusal("audit", 1, "candidate-delegation-conflict", sibling=sibling)
+        publication = _input_refusal("publication", 2, "candidate-scope-limit", sibling=sibling)
+        reports: tuple[tuple[wire.Mode, int, wire.Object], ...] = (
+            ("audit", 1, audit),
+            ("publication", 2, publication),
+        )
+        disjoint = b'{"version":1,"delegations":["11.0.0.1/32"],"https_ports":[]}'
+        overflow = b'{"version":1,"delegations":["11.0.0.0/32","12.0.0.0/8"],"https_ports":[]}'
+        for context, feed, policy in (
+            ("unavailable", b"", disjoint),
+            ("oversized", _feed(1024), overflow),
+            ("bounded", _feed(1), disjoint),
+        ):
+            bounded = context == "bounded"
+            with (
+                self.subTest(accepted_context=context),
+                patch(
+                    "ip_geofeed.geofeed.scope.read_revision_inputs",
+                    return_value=(feed, policy),
+                ),
+                patch.object(live_checks, "_stderr") as diagnostics,
+            ):
+                obligations = revision_obligations(wire.REVISION)
+                for mode, status, document in reports:
+                    self.assertEqual(
+                        live_checks._report(
+                            wire.child_output(wire.encode(document)),
+                            mode,
+                            wire.REVISION,
+                            status,
+                            obligations=obligations,
+                            run=wire.BINDING,
+                        ),
+                        wire.forwarded(document),
+                    )
+                adapter_lines = "\n".join(call.args[0] for call in diagnostics.call_args_list)
+                self.assertEqual(adapter_lines.count("unverified detail"), 2 if bounded else 0)
+                self.assertEqual(adapter_lines.count("`omitted-fields`"), 2 if bounded else 0)
+                self.assertNotIn("`candidate-", adapter_lines)
+                client = Mock()
+                client.find.return_value = _OPEN
+                result = issues.update(
+                    client,
+                    lambda: wire.ATTEMPT,
+                    wire.forwarded(audit),
+                    wire.forwarded(publication),
+                    wire.REVISION,
+                    run=wire.BINDING,
+                )
+                self.assertEqual(result, "updated")
+                client.write.assert_called_once()
+                body = client.write.call_args.args[1]["body"]
+                self.assertEqual(body.count("unverified detail"), 2 if bounded else 1)
+                self.assertEqual(body.count("`authority-scope-mismatch`"), 2 if bounded else 0)
+                self.assertNotIn("`candidate-delegation-conflict`", body)
+                self.assertEqual(body.count("`candidate-scope-limit`"), 0 if bounded else 1)
+                self.assertEqual(body.count("`omitted-fields`"), 2)
+
+    def test_receivers_require_exact_candidate_refusal_work_and_skips(self) -> None:
+        modes: tuple[wire.Mode, ...] = ("audit", "publication")
+        for mode in modes:
+            for status, code, change in (
+                (1, "candidate-delegation-conflict", "unfinished"),
+                (2, "candidate-scope-limit", "unattempted"),
+                (2, "candidate-scope-limit", "unskipped"),
+            ):
+                with self.subTest(mode=mode, change=change):
+                    document = _input_refusal(mode, status, code)
+                    stages = object_fields(document["stages"])
+                    exit_status = status
+                    if change == "unfinished":
+                        stages["input"] = wire.execution("incomplete", "work-unfinished", 1, 1, 1)
+                        document.update(outcome="incomplete")
+                        exit_status = 2
+                    elif change == "unattempted":
+                        stages["input"] = wire.execution("incomplete", "work-incomplete", 1, 0, 0)
+                    else:
+                        for stage in stages.keys() - {"input"}:
+                            stages[stage] = wire.execution("incomplete", "work-unknown", None, 0, 0)
+                    with self.assertRaises(ValueError):
+                        live_checks._report(
+                            wire.child_output(wire.encode(document)),
+                            mode,
+                            wire.REVISION,
+                            exit_status,
+                            obligations=None,
+                        )
+                    self.assertIsNone(
+                        issues._decode(wire.forwarded(document), mode, wire.REVISION, wire.BINDING)
+                    )
+
+    def test_skipped_authority_cannot_claim_a_discovery_generation(self) -> None:
+        modes: tuple[wire.Mode, ...] = ("audit", "publication")
+        for mode in modes:
+            for status, code in (
+                (1, "invalid-policy"),
+                (1, "candidate-delegation-conflict"),
+                (2, "candidate-scope-limit"),
+            ):
+                document = _input_refusal(mode, status, code)
+                for generation in range(2 if mode == "audit" else 3):
+                    with self.subTest(mode=mode, code=code, generation=generation):
+                        document["receipts"] = packed(document, None) | {"generation": generation}
+                        raw = wire.child_output(wire.encode(document))
+                        forwarded = wire.forwarded(document)
+                        decoded = issues._decode(forwarded, mode, wire.REVISION, wire.BINDING)
+                        if generation:
+                            with self.assertRaises(ValueError):
+                                live_checks._report(
+                                    raw, mode, wire.REVISION, status, obligations=None
+                                )
+                            self.assertIsNone(decoded)
+                        else:
+                            self.assertEqual(
+                                live_checks._report(
+                                    raw,
+                                    mode,
+                                    wire.REVISION,
+                                    status,
+                                    obligations=None,
+                                    run=wire.BINDING,
+                                ),
+                                forwarded,
+                            )
+                            self.assertIsNotNone(decoded)
+
+    def test_receivers_reject_competing_input_stop_causes(self) -> None:
+        cases: tuple[tuple[wire.Mode, int, str, str], ...] = (
+            ("audit", 1, "failure", "invalid-prefix"),
+            ("audit", 1, "incomplete", "candidate-scope-limit"),
+            ("audit", 2, "incomplete", "policy-unavailable"),
+            ("publication", 1, "failure", "candidate-not-accepted-revision"),
+            ("publication", 1, "failure", "policy-not-accepted-revision"),
+            ("publication", 2, "incomplete", "accepted-feed-unavailable"),
+            ("publication", 2, "incomplete", "accepted-policy-unavailable"),
+        )
+        with patch(
+            "ip_geofeed.geofeed.scope.read_revision_inputs", return_value=(b"", _EMPTY_POLICY)
+        ):
+            for mode, status, severity, competing in cases:
+                code = "candidate-delegation-conflict" if status == 1 else "candidate-scope-limit"
+                with self.subTest(mode=mode, code=code, competing=competing):
+                    report = _input_refusal(
+                        mode,
+                        status,
+                        code,
+                        sibling={
+                            "stage": "input",
+                            "severity": severity,
+                            "code": competing,
+                        },
+                    )
+                    if status == 1 and severity == "incomplete":
+                        stages = object_fields(report["stages"])
+                        stages["input"] = wire.execution("incomplete", "work-unfinished", 1, 1, 1)
+                        report.update(outcome="incomplete")
+                    raw = wire.child_output(wire.encode(report))
+                    with self.assertRaises(ValueError):
+                        live_checks._report(
+                            raw,
+                            mode,
+                            wire.REVISION,
+                            2 if severity == "incomplete" else status,
+                            obligations=None,
+                        )
+                    suspect = wire.forwarded(report)
+                    other: wire.Mode = "publication" if mode == "audit" else "audit"
+                    control = wire.forwarded(_input_refusal(other, 1, "invalid-policy"))
+                    audit, publication = (
+                        (suspect, control) if mode == "audit" else (control, suspect)
+                    )
+                    client = Mock()
+                    client.find.return_value = _OPEN
+                    self.assertEqual(
+                        issues.update(
+                            client,
+                            lambda: wire.ATTEMPT,
+                            audit,
+                            publication,
+                            wire.REVISION,
+                            run=wire.BINDING,
+                        ),
+                        "updated",
+                    )
+                    client.write.assert_called_once()
+                    body = client.write.call_args.args[1]["body"]
+                    self.assertIn(f"`{mode}`: **incomplete** (missing or invalid report)", body)
+                    self.assertIn(f"`{other}/input`: `invalid-policy`", body)
+
     def test_policy_partitions_exact_prefixes_at_delegation_endpoints(self) -> None:
         feed = b"2001:4860:0000:0000::/32,,,,\r\n8.8.8.0/24,,,,\r\n"
         policy = (

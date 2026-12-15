@@ -60,6 +60,15 @@ These are descriptive links, not validator inputs or fallback URLs. Discover app
 
 ## Validation Boundaries
 
+Check the [candidate and policy together](docs/evidence-contract.md#candidate-admission)
+in both offline commands and before either live operation. Count
+canonical prefixes, not addresses. Test exact equality, both directions
+of containment and disjoint ranges. Keep historical and fetched inputs
+outside this local rule. A successful admission is not registry proof.
+For `candidate-scope-limit`, count the distinct union before testing
+containment. For `candidate-delegation-conflict`, compare the row with
+each individual delegation, not their collapsed address coverage.
+
 After pinned tools are installed, `validate` runs offline. External audits are separate and non-blocking; never restore the dependency requiring proposed rows to exist in production before merge.
 
 A live audit checks discovered authority, selected feeds and observed routes. Publication verification checks managed feeds against accepted raw bytes, allowing up to two hours for convergence. Delegated publications are not byte-compared with this repository. Superseded runs cannot replace newer findings.

@@ -34,6 +34,49 @@ The publisher checks both reports against its **own** environment. The
 same commit in a different run or attempt cannot establish recovery.
 Reserve 65 characters for this addition (two 20-digit numbers).
 
+## Candidate admission
+
+The candidate is the proposed local CSV paired with the reviewed
+policy. Parse both. Publication must also compare both byte strings
+with the accepted Git revision before applying the combined check.
+Do not apply candidate admission to historical or remote feeds.
+
+| First applicable condition | Offline validation and comparison | Live input and dependent stages |
+|---|---|---|
+| Confirmed publication byte drift | Not applicable | Failure; invalid-input skips |
+| More than 1,024 distinct prefixes in the union | Reject | Incomplete; unreadable-input skips, no claim about conflicts |
+| A row equals or is contained by one independent delegation | Reject | Failure; invalid-input skips |
+| None of these, with valid available inputs | Admit | Continue; no conclusion about external authority |
+
+An unreadable-input skip includes resource limits, not just file errors.
+An attempt starts with input evaluation. Only an established invalid
+pair or a fully checked valid one is conclusive. Neither an interruption
+nor an unsupported size establishes compatibility. Admission precedes
+network I/O and the advisory comparison. A disjoint delegation adds
+one obligation. Equal canonical prefixes count once but still conflict.
+An aggregate may contain multiple adjacent independent children.
+Receivers check the skip evidence and independently derive scope from
+accepted Git inputs before trusting positive results. A digest or
+successful parse alone cannot establish authority.
+
+The input codes `candidate-scope-limit` (incomplete) and
+`candidate-delegation-conflict` (failure) describe the pair, not a
+public prefix. Neither can coincide with a different stop in the
+same sequential input evaluation. A reconstructed, bounded Git scope
+disproves a size refusal for that revision. A scope without conflicting
+rows also disproves a delegation refusal. Qualify contradicted details
+without erasing unrelated evidence. Missing Git inputs are not proof
+of a contradiction and never authorise recovery.
+
+Require input work (expected, attempted, evaluated) of (1, 1, 0)
+with incomplete execution for the limit, or (1, 1, 1) with complete
+execution for a conflict. Require every dependent skip in the table;
+unknown work cannot stand in for a skip. A skipped authority stage
+has no discovery generation (zero). Without bounded Git obligations,
+treat a conflict as unverified: the union might have exceeded the
+limit before containment was inspected. Preserve the reported resource
+refusal and independent findings.
+
 ## Execution
 
 Each stage records `state`, `reason` and `work`. A complete stage needs a

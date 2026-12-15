@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from ip_geofeed.authority.evidence import Evidence
 from ip_geofeed.domain.common import InputError
+from ip_geofeed.domain.networks import network
 from ip_geofeed.domain.observations import ObservationEvidence
 from ip_geofeed.domain.policy import Policy
 from ip_geofeed.domain.reports import Report, ReportMode
@@ -31,6 +32,68 @@ class AuthorityCommandTests(unittest.TestCase):
     revision = "a" * 40
     raw = b"8.8.8.0/24,US,,,\r\n"
     policy_raw = b'{"version":1,"delegations":[],"https_ports":[]}'
+
+    def test_inadmissible_candidates_never_construct_live_transport(self) -> None:
+        raw = b"".join(f"11.0.{i // 256}.{i % 256}/32,,,,\r\n".encode("ascii") for i in range(1024))
+        for delegations, status, code in (
+            (("11.0.0.0/32",), 1, "candidate-delegation-conflict"),
+            (("11.0.0.0/31",), 2, "candidate-scope-limit"),
+        ):
+            policy = Policy(tuple(map(network, delegations)), frozenset())
+            policy_raw = json.dumps(
+                {"version": 1, "delegations": delegations, "https_ports": []}
+            ).encode("ascii")
+            modes: tuple[ReportMode, ...] = ("audit", "publication")
+            for mode in modes:
+                with (
+                    self.subTest(mode=mode, code=code),
+                    patch(f"{self.command}.load_policy", return_value=policy),
+                    patch(f"{self.command}.read_policy", return_value=policy_raw),
+                    patch(f"{self.command}.read_bounded", return_value=raw),
+                    patch(f"{self.command}.require_accepted_inputs"),
+                    patch(
+                        f"{self.command}.Transport",
+                        side_effect=AssertionError("live transport reached"),
+                    ) as transport,
+                    patch("builtins.print") as output,
+                ):
+                    self.assertEqual(main(mode, ["--revision", self.revision]), status)
+                    transport.assert_not_called()
+                    report = json.loads(output.call_args.args[0])
+                    self.assertEqual([finding["code"] for finding in report["findings"]], [code])
+
+    def test_admitted_aggregate_still_requires_independent_registry_evidence(self) -> None:
+        child = network("8.8.8.0/25")
+        policy_raw = b'{"version":1,"delegations":["8.8.8.0/25"],"https_ports":[]}'
+        modes: tuple[ReportMode, ...] = ("audit", "publication")
+        for mode in modes:
+            with (
+                self.subTest(mode=mode),
+                patch(f"{self.command}.load_policy", return_value=Policy((child,), frozenset())),
+                patch(f"{self.command}.read_policy", return_value=policy_raw),
+                patch(f"{self.command}.read_bounded", return_value=self.raw),
+                patch(f"{self.command}.require_accepted_inputs"),
+                patch(f"{self.command}.Transport"),
+                patch(f"{self.command}.current_main", return_value=True),
+                patch(f"{self.command}.Evidence") as evidence,
+                patch("builtins.print") as output,
+            ):
+                evidence.return_value.observations.side_effect = FetchError("http-timeout")
+                evidence.return_value.as_registrant.side_effect = FetchError("http-timeout")
+                self.assertEqual(main(mode, ["--revision", self.revision]), 2)
+            evidence.return_value.as_registrant.assert_called_once()
+            raw = output.call_args.args[0]
+            self.assertEqual(validate_report(raw, mode, self.revision), "incomplete")
+            report = json.loads(raw)
+            self.assertEqual(report["stages"]["input"]["state"], "complete")
+            self.assertEqual(
+                report["stages"]["authority"]["work"],
+                {"expected": 2, "attempted": 0, "evaluated": 0},
+            )
+            self.assertIn(
+                {"stage": "authority", "severity": "incomplete", "code": "http-timeout"},
+                report["findings"],
+            )
 
     def test_positive_bgp_without_rpki_exits_incomplete_despite_unrelated_warning(self) -> None:
         def interrupted_audit(

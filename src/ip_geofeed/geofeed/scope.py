@@ -1,11 +1,13 @@
-"""Derive required authority independently of registration plans and report claims."""
+"""Admit local candidate scope and independently reconstruct accepted obligations."""
 
 from collections.abc import Collection
 from pathlib import Path
 
 from ip_geofeed.domain.common import InputError
-from ip_geofeed.domain.networks import Network
+from ip_geofeed.domain.findings import CANDIDATE_DELEGATION_CONFLICT, CANDIDATE_SCOPE_LIMIT
+from ip_geofeed.domain.networks import Network, Span
 from ip_geofeed.domain.obligations import InputObligations
+from ip_geofeed.domain.policy import Policy
 from ip_geofeed.domain.reports import MAX_CANDIDATES
 from ip_geofeed.geofeed.files import (
     FEED_NAME,
@@ -26,6 +28,19 @@ def required_prefixes(
         return None
     scope = frozenset(prefixes).union(delegations)
     return scope if len(scope) <= MAX_CANDIDATES else None
+
+
+def admit_candidate(prefixes: Collection[Network], policy: Policy) -> None:
+    """Raise a structured input error if the parsed pair cannot enter discovery."""
+    if required_prefixes(prefixes, policy.delegations) is None:
+        raise InputError(CANDIDATE_SCOPE_LIMIT, severity="incomplete")
+    # Bound the union before any containment work. A row covering a delegated
+    # child is allowed; equality and a row inside one delegation are not.
+    if policy.delegations:
+        delegations = tuple(map(Span.of, policy.delegations))
+        for row in map(Span.of, prefixes):
+            if any(span.covers(row) for span in delegations):
+                raise InputError(CANDIDATE_DELEGATION_CONFLICT)
 
 
 def matches_working_inputs(obligations: InputObligations, working_tree: Path) -> bool:

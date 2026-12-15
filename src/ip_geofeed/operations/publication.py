@@ -32,7 +32,7 @@ from ip_geofeed.geofeed.files import (
     require_accepted_inputs,
 )
 from ip_geofeed.geofeed.parser import Feed, parse_feed
-from ip_geofeed.geofeed.scope import required_prefixes
+from ip_geofeed.geofeed.scope import admit_candidate, required_prefixes
 from ip_geofeed.github.currency import PUBLICATION_REPOSITORY, current_main, repository_name
 from ip_geofeed.github.ref_channel import MainRefChecks, inherited_main_ref
 from ip_geofeed.networking.deadlines import Clock, Deadline, FetchError
@@ -124,6 +124,7 @@ def _read_inputs(
     feed = parse_feed(raw, own=True, check_budget=deadline.remaining)
     if policy_raw is not None:
         require_accepted_inputs(args.revision or "", raw, policy_raw)
+    admit_candidate(feed.rows, policy)
     return policy, raw, feed
 
 
