@@ -144,6 +144,14 @@ another URL's disposition. A combined byte-mismatch finding may cover
 several responses only if those responses actually mismatched.
 Reset this support with its work, even if a URL recurs.
 
+Independent drafts must own their network values. Frozen containers
+alone leave these objects shared and mutable. Copy network values at
+the snapshot boundary without copying opaque identity keys. Check
+each contributor before collapsing equal public findings for fitting.
+On interruption, a selection note still requires room for a selection
+after accounting for cells that stopped before selection. Dispute
+competing claims together when the known scope cannot fit both.
+
 Use one retention policy during collection and final fitting. Protect
 decisive representatives, prerequisites and loss markers. Check the
 frozen draft, project receipts and fit the complete line **before**

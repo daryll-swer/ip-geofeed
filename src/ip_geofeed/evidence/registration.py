@@ -234,8 +234,9 @@ def _slot_mask(cohort: SlotPattern, patterns: tuple[SlotPattern, ...]) -> int:
 def _receipt_slots_fit(demand: Counter[int], capacities: tuple[int, ...]) -> bool:
     if 0 in demand:
         return False
-    # There are at most seven attempted receipt classes: pending, and each
-    # evaluated disposition with or without a committed selection.
+    # At most nine eligibility classes: pending, two failure patterns,
+    # and three patterns each for complete and warning (none, delegated
+    # only, managed). The subset bound never grows with the prefix count.
     for subset in range(1, 1 << len(capacities)):
         required = sum(count for options, count in demand.items() if options & subset == options)
         capacity = sum(count for i, count in enumerate(capacities) if subset & 1 << i)
@@ -1115,6 +1116,146 @@ def _opaque_has_slack(
     # Test the whole domain and individual classes only; a saturated bound
     # still requires the bounded solver.
     return has_slack(eligible) or any(has_slack({pool: count}) for pool, count in eligible.items())
+
+
+@dataclass(frozen=True, slots=True)
+class CellSlot:
+    """Interchangeable queries must agree on eligibility *and* remaining cells."""
+
+    eligible: SlotPattern
+    remaining: tuple[int, int] | None
+    width: int
+    selected: bool
+    managed_selected: bool = False
+
+    @property
+    def label(self) -> str | None:
+        # Slots are built from a non-empty cohort with one public label.
+        return next(iter(self.eligible)).finding.prefix
+
+    def fits(self, rows: SlotPattern) -> bool:
+        # Lease interruption consumes an address, not a conclusive absence.
+        # An owned miss cannot supply evidence for a third-party lease.
+        stops = [c for c in rows if c.role not in {"selection", "irr", "stop"}]
+        managed = sum(c.partition == "managed" for c in stops)
+        delegated = sum(c.partition == "delegated" for c in stops)
+        selection = not self.selected and any(c.role == "selection" for c in rows)
+        roles = {c.role for c in rows}
+        if "irr" in roles and "missing" not in roles and not self.managed_selected:
+            # An uncommitted selection can itself be the leased address.
+            managed += 1
+            selection = False
+        if self.remaining is None:
+            return managed + delegated + selection <= self.width
+        m, d = self.remaining
+        return managed <= m and delegated <= d and managed + delegated + selection <= m + d
+
+
+type _CellAssignment = tuple[tuple[CellSlot, SlotPattern], ...]
+
+
+def _cell_witness(
+    claims: tuple[RegistrationClaim, ...],
+    slots: Counter[CellSlot],
+    attempted: int,
+    probes: Iterator[bool],
+    accepts: Callable[[_CellAssignment], bool],
+) -> bool | None:
+    """Try opaque contributors jointly. Never expand an address range into cells."""
+
+    def place(index: int, used: _CellAssignment) -> bool | None:
+        if index == len(claims):
+            return accepts(used)
+        claim = claims[index]
+        for trial in _cell_placements(claim, used, slots, attempted):
+            if not next(probes, False):
+                return None
+            result = place(index + 1, trial)
+            if result is not False:
+                return result
+        return False
+
+    return place(0, ())
+
+
+def _cell_placements(
+    claim: RegistrationClaim,
+    used: _CellAssignment,
+    slots: Counter[CellSlot],
+    attempted: int,
+) -> Iterator[_CellAssignment]:
+    for i, (slot, rows) in enumerate(used):
+        if claim not in slot.eligible or not all(_compatible(c.role, claim.role) for c in rows):
+            continue
+        combined = rows | {claim}
+        if slot.fits(combined):
+            yield (*used[:i], (slot, combined), *used[i + 1 :])
+    if len(used) >= attempted:
+        return
+    taken = Counter(slot for slot, _ in used)
+    single = frozenset({claim})
+    for slot, count in slots.items():
+        if claim in slot.eligible and taken[slot] < count and slot.fits(single):
+            yield (*used, (slot, single))
+
+
+def allocate_cells(
+    claims: tuple[RegistrationClaim, ...],
+    work: Work,
+    slots: Counter[CellSlot],
+    receipts: Counter[SlotPattern] | None,
+) -> TerminalDisputes:
+    """Refine viable operations with one common witness for eligibility and capacity.
+
+    The operation pass has already bounded distinct stops by pending work.
+    Here each named query reserves one attempt; only hidden queries need search.
+    """
+    # If even the union fits each slot, capacity cannot narrow the existing
+    # assignment. Preserve that proof without consuming a search budget.
+    if all(slot.fits(slot.eligible) for slot in slots):
+        return TerminalDisputes()
+    named = {slot.label: slot for slot in slots if slot.label is not None}
+    hidden = Counter({s: n for s, n in slots.items() if s.label is None})
+    # With no anonymous receipt pressure and enough attempts even for
+    # separate placements, hidden search cannot implicate a fitting name.
+    maximum_hidden = min(hidden.total(), sum(c.finding.prefix is None for c in claims))
+    if receipts is None and len(named) + maximum_hidden <= work.attempted:
+        independent = {label for label, slot in named.items() if slot.fits(slot.eligible)}
+        claims = tuple(c for c in claims if c.finding.prefix not in independent)
+    probes = repeat(True, _REGISTRATION_PROBES)
+
+    def probe(counts: tuple[int, ...]) -> bool | None:
+        required: dict[str, set[RegistrationClaim]] = {}
+        opaque: list[RegistrationClaim] = []
+        for c, count in zip(claims, counts, strict=True):
+            if not count:
+                continue
+            if (label := c.finding.prefix) is None:
+                opaque.append(c)
+            else:
+                required.setdefault(label, set()).add(c)
+        if any(not named[k].fits(frozenset(rows)) for k, rows in required.items()):
+            return False
+
+        def accepts(used: _CellAssignment) -> bool:
+            if receipts is None:
+                return True
+            # Anonymous receipts constrain the same assignment, even though
+            # their positions cannot be bound to particular policy queries.
+            cohorts = tuple(map(frozenset, required.values())) + tuple(rows for _, rows in used)
+            return _named_slots_fit(cohorts, receipts)
+
+        return _cell_witness(tuple(opaque), hidden, work.attempted - len(required), probes, accepts)
+
+    fits = _cached_probe(probe, repeat(True, _REGISTRATION_SUBSETS), {})
+    limits = (1,) * len(claims)
+    proved, pending = _conflict_regions(
+        limits, tuple(range(len(claims))), fits, _REGISTRATION_SUBSETS
+    )
+    return TerminalDisputes(
+        frozenset(claims[i].finding for i in proved),
+        frozenset(claims[i].finding for i in pending),
+    )
 
 
 def allocate_anonymous(

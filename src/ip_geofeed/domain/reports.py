@@ -5,7 +5,6 @@ from collections.abc import Collection, Hashable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from ipaddress import IPv4Network, IPv6Network
-from itertools import chain
 from typing import Literal
 
 from ip_geofeed.domain.execution import (
@@ -50,7 +49,6 @@ from ip_geofeed.domain.retention import MAX_FINDINGS as MAX_FINDINGS
 from ip_geofeed.domain.retention import PREREQUISITES, REFERENCE_COLLISION, discard_optional
 
 type ReportMode = Literal["audit", "publication"]
-type _NetworkValue = tuple[int, int, int, int, int]
 REPORT_EXIT: dict[ReportOutcome, int] = {
     "pass": 0,
     "warning": 0,
@@ -256,61 +254,113 @@ class ReceiptSource:
     route_contributors: tuple[tuple[Finding, frozenset[Hashable]], ...]
     work_findings: tuple[tuple[ReportStage, WorkFindings], ...]
 
+    def detached(self) -> tuple[ReceiptSource, bool]:
+        """Copy network values and report whether all source attributes agreed with them."""
+        copier = _ReceiptCopy()
+        return copier.source(self), copier.intact
 
-def _receipt_networks(source: ReceiptSource) -> Iterable[Network]:
-    def work_ids(work: IdentityEvidence) -> Iterable[Hashable]:
-        return chain(
-            work.plan.ids if work.plan is not None else (),
-            work.attempted,
-            (identity for identity, _ in work.results),
+
+@dataclass(slots=True)
+class _ReceiptCopy:
+    """Copy known mutable network leaves, not opaque logical work IDs."""
+
+    prefixes: dict[tuple[int, int, int], Network] = field(default_factory=dict)
+    intact: bool = True
+
+    def prefix(self, prefix: Network) -> Network:
+        key = net_key(prefix)
+        if (copy := self.prefixes.get(key)) is None:
+            version, address, length = key
+            network_type = IPv4Network if version == 4 else IPv6Network
+            # Clearing host bits could turn a different attempt into a match.
+            copy = network_type((address, length))
+            self.prefixes[key] = copy
+        # Share values within one copy, never across snapshots. Even a cache
+        # hit must validate bounds: network equality omits the cached broadcast.
+        self.intact &= (
+            prefix == copy
+            and prefix.netmask == copy.netmask
+            and prefix.broadcast_address == copy.broadcast_address
+        )
+        return copy
+
+    def identity(self, identity: Hashable) -> Hashable:
+        return (
+            self.prefix(identity) if isinstance(identity, (IPv4Network, IPv6Network)) else identity
         )
 
-    if source.scope is not None:
-        yield from source.scope.candidate_prefixes
-        yield from source.scope.delegation_prefixes
-        yield from source.scope.required_prefixes
-        yield from (partition.prefix for partition in source.scope.partitions)
-    yield from (witness.prefix for witness in source.prefixes)
-    yield from source.observed or ()
-    stages = (
-        source.authority,
-        source.downstream,
-        source.rpki,
-        source.input,
-        source.bgp,
-        source.currency,
-    )
-    keys = chain(
-        chain.from_iterable(work_ids(work) for work in stages),
-        (
-            identity
-            for _, evidence in source.work_findings
-            for identity, _ in evidence.representatives
-        ),
-        (
-            identity
-            for _, evidence in source.work_findings
-            for _, owners in evidence.contributors
-            for identity in owners
-        ),
-    )
-    yield from (key for key in keys if isinstance(key, (IPv4Network, IPv6Network)))
-    for _, evidence in source.work_findings:
-        for _, claims in evidence.urls:
-            if claims.terminal is not None and claims.terminal[2] is not None:
-                yield claims.terminal[2]
-            if claims.warning_owner is not None and claims.warning_owner[1] is not None:
-                yield claims.warning_owner[1]
+    def identities(self, ids: frozenset[Hashable]) -> frozenset[Hashable]:
+        if not any(isinstance(identity, (IPv4Network, IPv6Network)) for identity in ids):
+            return ids
+        return frozenset(map(self.identity, ids))
 
+    def contributors(
+        self, rows: tuple[tuple[Finding, frozenset[Hashable]], ...]
+    ) -> tuple[tuple[Finding, frozenset[Hashable]], ...]:
+        return tuple((finding, self.identities(owners)) for finding, owners in rows)
 
-def _network_values(source: ReceiptSource) -> frozenset[_NetworkValue]:
-    # Network equality omits the cached broadcast address. Check each
-    # instance, including distinct equal prefixes in different work sets.
-    distinct = {id(prefix): prefix for prefix in _receipt_networks(source)}
-    return frozenset(
-        (*net_key(prefix), int(prefix.netmask), int(prefix.broadcast_address))
-        for prefix in distinct.values()
-    )
+    def work(self, work: IdentityEvidence) -> IdentityEvidence:
+        return IdentityEvidence(
+            Plan(self.identities(work.plan.ids)) if work.plan is not None else None,
+            self.identities(work.attempted),
+            tuple((self.identity(key), result) for key, result in work.results),
+        )
+
+    def scope(self, scope: AuthorityScope) -> AuthorityScope:
+        return replace(
+            scope,
+            candidate_prefixes=frozenset(map(self.prefix, scope.candidate_prefixes)),
+            delegation_prefixes=frozenset(map(self.prefix, scope.delegation_prefixes)),
+            required_prefixes=tuple(map(self.prefix, scope.required_prefixes)),
+            partitions=tuple(
+                replace(part, prefix=self.prefix(part.prefix)) for part in scope.partitions
+            ),
+        )
+
+    def claims(self, claims: UrlClaims) -> UrlClaims:
+        terminal, owner = claims.terminal, claims.warning_owner
+        if terminal is not None and terminal[2] is not None:
+            terminal = (terminal[0], terminal[1], self.prefix(terminal[2]))
+        if owner is not None and owner[1] is not None:
+            owner = (owner[0], self.prefix(owner[1]))
+        return replace(claims, terminal=terminal, warning_owner=owner)
+
+    def findings(self, work: WorkFindings) -> WorkFindings:
+        return replace(
+            work,
+            representatives=tuple(
+                (self.identity(key), finding) for key, finding in work.representatives
+            ),
+            contributors=self.contributors(work.contributors),
+            urls=tuple((self.identity(key), self.claims(claims)) for key, claims in work.urls),
+        )
+
+    def source(self, source: ReceiptSource) -> ReceiptSource:
+        return replace(
+            source,
+            scope=self.scope(source.scope) if source.scope is not None else None,
+            prefixes=tuple(
+                replace(witness, prefix=self.prefix(witness.prefix)) for witness in source.prefixes
+            ),
+            authority=self.work(source.authority),
+            downstream=self.work(source.downstream),
+            observed=(
+                frozenset(map(self.prefix, source.observed))
+                if source.observed is not None
+                else None
+            ),
+            rpki=self.work(source.rpki),
+            input=self.work(source.input),
+            bgp=self.work(source.bgp),
+            currency=self.work(source.currency),
+            route_diagnoses=tuple(
+                (self.identity(key), diagnosis) for key, diagnosis in source.route_diagnoses
+            ),
+            route_contributors=self.contributors(source.route_contributors),
+            work_findings=tuple(
+                (stage, self.findings(work)) for stage, work in source.work_findings
+            ),
+        )
 
 
 def corroborated_route_work(
@@ -448,7 +498,7 @@ def _route_finding_supported(
 
 @dataclass(frozen=True, slots=True, repr=False)
 class _RouteProjection:
-    """Original post-retention RPKI evidence, sharing the draft's immutable values."""
+    """Original post-retention RPKI evidence from the private snapshot."""
 
     observations: ObservationEvidence | None
     observed: frozenset[Network] | None
@@ -510,16 +560,15 @@ class _DraftBaseline:
     observations: ObservationEvidence | None
     discovery: DiscoveryCounts | None
     source: ReceiptSource
-    networks: frozenset[_NetworkValue]
+    source_intact: bool
 
     def matches(self, draft: ReportDraft) -> bool:
         original = {finding for finding in self.findings if finding.severity != "info"}
         current = {finding for finding in draft.findings if finding.severity != "info"}
         # Additive input advisories cannot erase a collected finding or improve a verdict.
         return (
-            self.source == draft.source
-            and _network_values(draft.source) == self.networks
-            and (draft.source is self.source or _network_values(self.source) == self.networks)
+            self.source_intact
+            and self.source == draft.source
             and dict(self.stages) == dict(draft.stages)
             and self.observations == draft.observations
             and self.discovery == draft.discovery
@@ -1450,15 +1499,17 @@ class Report:
 
         observations = self.observations
         frozen_findings = tuple(findings)
-        # Freeze mutable network values without copying or interpreting opaque work IDs.
+        # The public draft and its private proof must not share mutable networks.
+        source, source_intact = source.detached()
+        private_source, _ = source.detached()
         baseline = _DraftBaseline(
             self._identity,
             stages,
             frozen_findings,
             observations,
             self._discovery,
-            source,
-            _network_values(source),
+            private_source,
+            source_intact,
         )
         original = (
             _RouteProjection(

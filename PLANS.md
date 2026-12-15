@@ -4,9 +4,61 @@ Read [AGENTS.md](AGENTS.md), [architecture](ARCHITECTURE.md) and the applicable 
 
 ## Semantic consistency
 
-**Release status:** [#37 verified](https://github.com/daryll-swer/ip-geofeed/pull/37#issuecomment-7738735484)
-at `7a3fcf2`. Follow up [report identity and commitments](#report-identity-and-commitments).
-Neither partial audit of this revision is a clean acceptance review.
+**Release status:** [#38 verified](https://github.com/daryll-swer/ip-geofeed/pull/38#issuecomment-7751302943)
+at `a5dc154`. Both hosted validations passed 774 tests. The accepted
+audit covered nine authority queries and seven observed origins.
+Publication matched and the issue was unchanged. Neither partial
+repository audit is a clean acceptance review.
+
+### Detached evidence ownership
+
+Reproduced offline on the accepted tree:
+
+- Two snapshots shared mutable IP networks. Changing one invalidated
+  an untouched sibling, not an already finalised report.
+- Repeating one advisory 101 times in a detached draft consumed the
+  finding limit and changed warning to incomplete.
+- A pending single-address query admitted both a denial and a
+  selection note. Qualification silently preferred the denial.
+  Neither claim is independently preferable.
+
+The candidate detaches network values, counts distinct public
+findings after checking contributors and disputes incompatible claims
+on interrupted queries. In isolated tests, disabling those guards
+broke four snapshot cases, one retention case and 140 registration
+cases respectively. All controls passed with the guards enabled.
+All 774 baseline test identities remain; thirteen regressions were added.
+
+Review caught two intermediate defects. A draft with an address
+outside its network family could raise before preserving supersession.
+Also, a spare address on an unrelated hidden query could hide a
+conflict on the only pending query. Check capacity and eligibility
+on the same assignment. Preserve unrelated findings and test a
+two-address control as well as the singleton rejection.
+Do not restore withdrawn attempts when an unrelated network value is
+invalid. Distinguish leased and owned misses when charging IRR evidence.
+Exhaustion must not hide an independently supported named denial.
+Restoring a supersession decision cannot restore withdrawn work.
+Never normalise a malformed address into a matching attempt. For a
+warning, IRR support requires a managed selection even when the
+receipt cannot be bound to a prefix. Confirm that removing work
+and its contributor record together cannot revive an unsupported
+finding. Retain a collision only with surviving evidence on both sides.
+
+Local checkpoint only. Validation, base comparison, the 787-test
+gate (93.6% statements), strict tools and diff checks passed before
+this status update. No release approval from review. Resolve:
+
+- With no policy, a named single-address miss and a selected warning
+  receipt can compete for the same address. The bound receiver
+  detects this. Test the anonymous assignment and a /31 control.
+- Withdrawing an unrelated partition must not erase a genuine
+  collision. Test surviving partitions, not whole-scope equality.
+
+An inserted unbound guard survived producer rendering on both trees
+but the decoder rejected the report. Do not claim a publisher write.
+Next: integrate the separate workflow fix after its verification,
+resolve review findings and repeat all gates on the new base.
 
 ### Report identity and commitments
 
@@ -46,10 +98,8 @@ work identities. Two IPv4/IPv6 matrices rejected or flagged all 880
 observation and 742 evaluation substitutions, with 278 valid controls
 per matrix. These are synthetic checks, not live incidents.
 
-Next: verify the strict gates and independent reviews before protected release.
-Check the tested tree, both production reports and issue handoff.
-Record hosted evidence on the PR. Repeat both whole-repository
-audits on one unchanged accepted revision before sign-off.
+Protected release verification is recorded on PR #38. Repeat both
+whole-repository audits on one unchanged accepted revision before sign-off.
 
 Baseline: [PR #28](https://github.com/daryll-swer/ip-geofeed/pull/28#issuecomment-7677403161)
 at `bbc9268`. Local validation, comparison and strict checks passed:

@@ -332,8 +332,9 @@ def authority_attribution(
         selected = (
             bound.attached.keys() if bound is not None else {r.prefix for r in receipts.selections}
         )
+        managed = {r.prefix for r in receipts.selections if not r.delegated} - invalid
         slots = tuple(
-            AuthoritySlot(state, i in selected and i not in invalid)
+            AuthoritySlot(state, i in selected and i not in invalid, i in managed)
             for i, state in enumerate(receipts.authority)
         )
     aggregate = slots if bound is None else None
@@ -345,12 +346,17 @@ def authority_attribution(
     for i, part in enumerate(scope.obligations.partitions):
         if i in invalid:
             continue
+        remaining = list(part.address_capacity)
+        if bound is not None:
+            for j, (_, delegated) in enumerate(bound.partitions[i]):
+                remaining[int(delegated)] -= bound.counts.get((i, j), 0)
         query = AuthorityQuery(
             Span.of(part.prefix),
             bool(part.managed),
             bool(part.delegated),
             part.prefix in conflicts,
             slots[i] if bound is not None and slots is not None else None,
+            (remaining[0], remaining[1]),
         )
         label = scope.labels[part.prefix]
         if label is None:

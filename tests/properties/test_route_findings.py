@@ -119,6 +119,24 @@ def _projectable_observation(origins: tuple[Network, ...]) -> Report:
 
 
 class RouteFindingTests(unittest.TestCase):
+    def test_generic_extension_is_not_a_second_recognised_lookup_stop(self) -> None:
+        prefix = "11.0.0.0/24"
+        interruption = _row((prefix, "interrupted"))
+        dns = interruption | {"code": "dns-timeout"}
+        for code in ("http-timeout", "example-extension", "connect-unavailable"):
+            other = interruption | {"code": code}
+            for rows in ((dns, other), (other, dns)):
+                with self.subTest(rows=rows):
+                    document = _audit((), (), (prefix,)) | {"findings": rows}
+                    report = decode_report(wire.encode(document), "audit", wire.REVISION)
+                    result = assess_report(report, wire.MANAGED_OBLIGATIONS)
+                    conflict = code == "connect-unavailable"
+                    self.assertEqual(result.route_problem is not None, conflict)
+                    self.assertEqual(
+                        {f.code for f in result.findings},
+                        set() if conflict else {code, "dns-timeout"},
+                    )
+
     def test_route_labels_use_admitted_value_not_caller_broadcast_cache(self) -> None:
         for old, prefix, public in (
             ("10.0.0.0/24", "11.0.0.0/24", True),

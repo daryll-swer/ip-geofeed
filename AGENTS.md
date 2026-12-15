@@ -113,6 +113,11 @@ Check that neither a collector nor a draft can relabel completed work.
 Also copy the public evidence from a passing draft into an unplanned
 draft for another revision, without changing either identity. Check
 that this cannot issue passing receipts. Retain a value-copy control.
+Change a network through one snapshot and finalise a separate
+snapshot from the same collector. Only the changed draft should lose
+receipts. Compare one warning with 101 copies and 101 distinct rows.
+For interrupted registration, pair a denial with selection notes on
+one and two addresses, with and without the receipt projection.
 With two evaluations and one named failure, substitute the singleton
 digest for both commitments. Keep the true two-route digest as a
 control. A mismatch with a partial list alone proves no exclusion.

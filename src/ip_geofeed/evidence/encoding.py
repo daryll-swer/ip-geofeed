@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 
 from ip_geofeed.domain.common import load_json, object_fields
 from ip_geofeed.domain.execution import Disposition, IdentityEvidence
-from ip_geofeed.domain.obligations import cover
+from ip_geofeed.domain.obligations import PrefixWitness, cover
 from ip_geofeed.domain.observations import ObservationEvidence
 from ip_geofeed.domain.reports import (
     FINDING_LIMIT,
@@ -21,6 +21,7 @@ from ip_geofeed.domain.reports import (
     DiscoveryCounts,
     Execution,
     Finding,
+    ReceiptSource,
     ReportDraft,
     ReportMode,
     ReportOutcome,
@@ -188,9 +189,21 @@ def _supports_work(finding: Finding, disposition: Disposition | None, byte_misma
     )
 
 
+type _Binding = tuple[Hashable, Finding]
+
+
+@dataclass(frozen=True, slots=True)
+class _WorkSupport:
+    scrutinised: frozenset[Finding]
+    contributors: frozenset[_Binding]
+    representatives: tuple[_Binding, ...]
+    guards: frozenset[Finding]
+    valid: bool
+
+
 def _qualified_stage(
     work: IdentityEvidence, evidence: WorkFindings
-) -> tuple[set[Finding], set[Finding], tuple[Finding, ...], bool]:
+) -> tuple[set[_Binding], tuple[_Binding, ...], bool]:
     results = dict(work.results)
     urls = dict(evidence.urls)
     byte_mismatches = {
@@ -218,41 +231,96 @@ def _qualified_stage(
         for identity, disposition in results.items()
         if disposition in {Disposition.FAILURE, Disposition.WARNING}
     )
-    rejected: set[Finding] = set()
-    qualified = {finding for _, finding in supported}
+    qualified = set(supported)
     for finding, contributors in evidence.contributors:
-        good = sum(supports(identity, finding) for identity in contributors)
-        valid &= good == len(contributors)
-        if good:
-            qualified.add(finding)
-        elif finding not in qualified:
-            rejected.add(finding)
-    return rejected, qualified, tuple(finding for _, finding in supported), valid
+        for identity in contributors:
+            if supports(identity, finding):
+                qualified.add((identity, finding))
+            else:
+                valid = False
+    return qualified, supported, valid
 
 
-def _qualify_work(snapshot: ReportDraft) -> tuple[list[Finding], bool]:
+def _work_support(
+    source: ReceiptSource, stages: tuple[tuple[ReportStage, Execution], ...]
+) -> _WorkSupport:
+    executions = dict(stages)
+    scrutinised: set[Finding] = set()
+    pairs: set[_Binding] = set()
+    representatives: list[_Binding] = []
+    guards: set[Finding] = set()
     valid = True
-    rejected: set[Finding] = set()
-    representatives: dict[tuple[ReportStage, str], Finding] = {}
-    stages = dict(snapshot.stages)
-    for stage, evidence in snapshot.source.work_findings:
-        work = snapshot.source.authority if stage == "authority" else snapshot.source.downstream
-        invalid, qualified, supported, backed = _qualified_stage(work, evidence)
+    for stage, evidence in source.work_findings:
+        work = source.authority if stage == "authority" else source.downstream
+        qualified, supported, backed = _qualified_stage(work, evidence)
         valid &= backed
-        guards: set[Finding] = set()
-        invalid_guards: set[Finding] = set()
+        scrutinised.update(row for _, row in evidence.representatives)
+        scrutinised.update(row for row, _ in evidence.contributors)
+        pairs.update(qualified)
+        representatives.extend(supported)
         for code in evidence.guards:
-            row = Finding(stage, "incomplete", code)
-            (guards if supports_url_guard(code, work, stages[stage]) else invalid_guards).add(row)
-        # Public deduplication can merge a guard and a work diagnostic.
-        # A bad contributor poisons receipts, not another contributor's proof.
-        valid &= not invalid_guards
-        rejected.update((invalid - guards) | (invalid_guards - qualified))
-        for finding in supported:
-            representatives.setdefault((stage, finding.severity), finding)
-    if snapshot.source.scope is not None:
+            guard = Finding(stage, "incomplete", code)
+            scrutinised.add(guard)
+            if supports_url_guard(code, work, executions[stage]):
+                guards.add(guard)
+            else:
+                valid = False
+    return _WorkSupport(
+        frozenset(scrutinised), frozenset(pairs), tuple(representatives), frozenset(guards), valid
+    )
+
+
+def _completed_witnesses(source: ReceiptSource) -> dict[PrefixWitness, Disposition]:
+    """A collision needs completed, uniquely witnessed registration attempts."""
+    work = source.authority
+    if work.plan is None or source.scope is None:
+        return {}
+    counts = Counter(key for key, _ in work.results)
+    results = dict(work.results)
+    witnesses = Counter(w.prefix for w in source.prefixes)
+    return {
+        w: results[w.prefix]
+        for w in source.prefixes
+        if w.prefix in work.plan.ids
+        and w.prefix in work.attempted
+        and witnesses[w.prefix] == counts[w.prefix] == 1
+        and results[w.prefix].evaluated
+    }
+
+
+def _surviving_collision(snapshot: ReportDraft) -> bool:
+    original = snapshot._baseline.source
+    current = snapshot.source
+    if current.scope != original.scope or current.generation != original.generation:
+        return False
+    retained = _completed_witnesses(original).items() & _completed_witnesses(current).items()
+    return authority_collision(witness for witness, _ in retained)
+
+
+def _qualify_work(
+    snapshot: ReportDraft, supplied_stages: tuple[tuple[ReportStage, Execution], ...]
+) -> tuple[list[Finding], bool]:
+    original = snapshot._baseline
+    current = _work_support(snapshot.source, supplied_stages)
+    before = (
+        current
+        if snapshot.source == original.source and supplied_stages == original.stages
+        else _work_support(original.source, original.stages)
+    )
+    # Omitting a binding cannot exempt its finding from scrutiny. Intersect
+    # contributors before redaction; a stage guard is a separate proof.
+    surviving = before.contributors & current.contributors
+    accepted = {row for _, row in surviving} | (current.guards & before.guards)
+    rejected = set(before.scrutinised | current.scrutinised) - accepted
+    valid = current.valid and before.valid and not rejected
+    representatives: dict[tuple[ReportStage, str], Finding] = {}
+    for pair in before.representatives:
+        if pair in surviving:
+            finding = pair[1]
+            representatives.setdefault((finding.stage, finding.severity), finding)
+    if snapshot.source.scope is not None or snapshot._baseline.source.scope is not None:
         collision = Finding("authority", "failure", REFERENCE_COLLISION)
-        if authority_collision(snapshot.source.prefixes) != (collision in snapshot.findings):
+        if _surviving_collision(snapshot) != (collision in snapshot.findings):
             valid = False
             rejected.add(collision)
     rows = [finding for finding in snapshot.findings if finding not in rejected]
@@ -469,23 +537,35 @@ def finalise_report(snapshot: ReportDraft) -> FinalReport:
     ):
         raise ValueError("invalid report stages")
     _check_observations(snapshot)
-    intact = original.matches(snapshot)
+    try:
+        source, source_intact = snapshot.source.detached()
+    except ValueError:
+        # A mutated address may no longer fit its IP family. Qualify the
+        # remaining draft as-is: restoring the baseline could revive lost work.
+        source, source_intact = snapshot.source, False
+    if source_intact:
+        snapshot = replace(snapshot, source=source)
+    supplied_stages = snapshot.stages
+    intact = source_intact and original.matches(snapshot)
     if not intact and (
         _outcome(original.stages, original.findings) == "superseded"
         or _outcome(snapshot.stages, snapshot.findings) == "superseded"
     ):
         # Supersession is a stop decision, not just a more severe diagnostic.
-        # Use only the original currency state if the draft disagrees with it.
+        # Restore its currency decision, never a withdrawn work attempt.
         snapshot = replace(
             snapshot,
             stages=original.stages,
             findings=original.findings,
             observations=original.observations,
             discovery=original.discovery,
-            source=original.source,
         )
     snapshot, routes_match = _route_execution(snapshot)
-    rows, supported = _qualify_work(snapshot)
+    rows, supported = _qualify_work(snapshot, supplied_stages)
+    # Multiple contributors can support the same public finding. Validate
+    # ownership first, then count and serialise each finding only once.
+    distinct: dict[Finding, None] = dict.fromkeys(rows)
+    rows = list(distinct)
     try:
         receipts = (
             _project_receipts(snapshot, rows) if intact and supported and routes_match else None

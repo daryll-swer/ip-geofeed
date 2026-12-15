@@ -524,6 +524,221 @@ class TerminalFindingsTests(unittest.TestCase):
                     invalid=index == 2,
                 )
 
+    def test_interrupted_selection_requires_a_cell_that_reached_selection(self) -> None:
+        cases = (
+            ("8.8.8.8/32", False, 1),
+            ("8.8.8.8/31", False, 2),
+            ("2600::1/128", False, 1),
+            ("2600::/127", False, 2),
+            ("10.0.0.1/32", True, 1),
+            ("10.0.0.0/31", True, 2),
+        )
+        for cidr, hidden, cells in cases:
+            label = None if hidden else cidr
+            inputs = _inputs((cidr,))
+            denial = _finding("authority", "lease-invalid", label)
+            missing = _finding(
+                "authority", "owned-reference-undiscoverable", label, severity="warning"
+            )
+            binding = _finding("authority", "plaintext-whois-url-binding", label, severity="info")
+            media = _finding(
+                "authority", "rdap-geofeed-media-type-missing", label, severity="warning"
+            )
+            late = _finding("authority", "deadline-exceeded", severity="incomplete")
+            stopped = _finding(
+                "authority", "lease-evidence-unavailable", label, severity="incomplete"
+            )
+            for stops, notes, reverse in product(
+                ((), (denial,), (missing,), (stopped,), (denial, missing), (stopped, missing)),
+                ((binding,), (media,), (binding, media)),
+                (False, True),
+            ):
+                rows = (*stops, *notes, late)
+                doc = _frame("publication", (1,), (), (), rows[::-1] if reverse else rows)
+                doc["discovery"] = None
+                stages = object_fields(doc["stages"])
+                stages["authority"] = wire.execution("incomplete", "work-incomplete", 1, 1, 0)
+                stages["publication"] = wire.execution("skipped", "authority-blocked", None, 0, 0)
+                with self.subTest(cidr=cidr, stops=stops, notes=notes, reverse=reverse):
+                    conflict = len(stops) >= cells
+                    self.assert_handoff(
+                        "publication", doc, inputs, (late,) if conflict else rows, invalid=conflict
+                    )
+
+    def test_delegated_selection_respects_static_and_projected_query_capacity(self) -> None:
+        for cidr in ("8.8.8.8/32", "8.8.8.8/31", "2600::1/128", "10.0.0.1/32"):
+            prefix = network(cidr)
+            inputs = InputObligations.derive(frozenset(), frozenset({prefix}), b"", b"")
+            label = None if cidr.startswith("10.") else cidr
+            denial = _finding("authority", "delegated-reference-missing", label)
+            note = _finding("authority", "plaintext-whois-url-binding", label, severity="info")
+            late = _finding("authority", "deadline-exceeded", severity="incomplete")
+            doc = _frame("publication", (1,), (), (), (denial, note, late))
+            doc["discovery"] = None
+            stages = object_fields(doc["stages"])
+            stages["authority"] = wire.execution("incomplete", "work-incomplete", 1, 1, 0)
+            stages["publication"] = wire.execution("skipped", "authority-blocked", None, 0, 0)
+            for bound, projected in product((False, True), repeat=2):
+                with self.subTest(cidr=cidr, bound=bound, projected=projected):
+                    raw = wire.encode(doc) if projected else wire.unprojectable(doc)
+                    report = decode_report(raw, "publication", wire.REVISION)
+                    result = assess_report(report, inputs if bound else None)
+                    conflict = prefix.num_addresses == 1 and (bound or label is not None)
+                    self.assertEqual(result.terminal_problem is not None, conflict)
+                    self.assertEqual(
+                        {f.code for f in result.terminal_disputes.incompatible},
+                        {denial["code"], note["code"]} if conflict else set(),
+                    )
+
+    def test_hidden_pending_query_cannot_borrow_a_failed_or_unattempted_address(self) -> None:
+        late = _finding("authority", "deadline-exceeded", severity="incomplete")
+        stopped = _finding("authority", "lease-evidence-unavailable", severity="incomplete")
+        note = _finding("authority", "plaintext-whois-url-binding", severity="info")
+        denial = _finding("authority", "lease-invalid")
+        for projected, pending, extra, reverse in product(
+            (False, True), (1, 2), (1, 2), (False, True)
+        ):
+            first = "10.0.0.0/32" if pending == 1 else "10.0.0.0/31"
+            second = "10.0.0.4/31" if projected else "10.0.0.4/32"
+            inputs = _inputs((first, second))
+            failed = projected and extra == 1
+            rows = (late, stopped, note, denial) if failed else (late, stopped, note)
+            doc = _frame(
+                "publication", (1, 3 if failed else 1), (), (), rows[::-1] if reverse else rows
+            )
+            doc["discovery"] = None
+            stages = object_fields(doc["stages"])
+            stages["authority"] = wire.execution(
+                "incomplete", "work-incomplete", 2, 2 if projected else extra, int(failed)
+            )
+            stages["publication"] = wire.execution("skipped", "authority-blocked", None, 0, 0)
+            with self.subTest(projected=projected, pending=pending, extra=extra, reverse=reverse):
+                raw = wire.encode(doc) if projected else wire.unprojectable(doc)
+                result = assess_report(decode_report(raw, "publication", wire.REVISION), inputs)
+                conflict = pending == 1 and extra == 1
+                self.assertEqual(
+                    {f.code for f in result.terminal_disputes.incompatible},
+                    {note["code"], stopped["code"]} if conflict else set(),
+                )
+                self.assertFalse(result.terminal_disputes.unverified)
+                if failed:
+                    self.assertIn(denial["code"], {f.code for f in result.findings})
+
+    def test_hidden_cell_assignment_matches_explicit_address_choices(self) -> None:
+        stopped = _finding("authority", "lease-evidence-unavailable", severity="incomplete")
+        missing = _finding("authority", "owned-reference-undiscoverable", severity="warning")
+        note = _finding("authority", "plaintext-whois-url-binding", severity="info")
+        for left, right, attempts, include_miss in product((1, 2), (1, 2), (1, 2), (False, True)):
+            inputs = _inputs((f"10.0.0.0/{33 - left}", f"10.0.0.4/{33 - right}"))
+            claims = (stopped, note, missing) if include_miss else (stopped, note)
+            # Each of these three outcomes needs its own address. Enumerate
+            # physical choices directly, independently of receipt grouping.
+            owners = (0,) * left + (1,) * right
+            possible = any(
+                len({owners[i] for i in chosen}) <= attempts
+                for chosen in combinations(range(len(owners)), len(claims))
+            )
+            doc = _frame("publication", (1, 1), (), (), claims)
+            doc["discovery"] = None
+            stages = object_fields(doc["stages"])
+            stages["authority"] = wire.execution("incomplete", "work-incomplete", 2, attempts, 0)
+            stages["publication"] = wire.execution("skipped", "authority-blocked", None, 0, 0)
+            report = decode_report(wire.unprojectable(doc), "publication", wire.REVISION)
+            with self.subTest(left=left, right=right, attempts=attempts, miss=include_miss):
+                result = assess_report(report, inputs)
+                self.assertEqual(result.terminal_problem is None, possible)
+                self.assertFalse(result.terminal_disputes.unverified)
+
+    def test_irr_support_needs_a_lease_cell_not_an_owned_miss(self) -> None:
+        for width, hidden, leased in product((1, 2), (False, True), (False, True)):
+            cidr = ("10.0.0.0" if hidden else "8.8.8.8") + f"/{33 - width}"
+            label = None if hidden else cidr
+            support = _finding("authority", "lease-supported-by-apnic-irr", label, severity="info")
+            miss = (
+                _finding("authority", "leased-reference-missing", label)
+                if leased
+                else _finding(
+                    "authority", "owned-reference-undiscoverable", label, severity="warning"
+                )
+            )
+            late = _finding("authority", "deadline-exceeded", severity="incomplete")
+            rows = (support, miss, late)
+            doc = _frame("publication", (1,), (), (), rows)
+            doc["discovery"] = None
+            stages = object_fields(doc["stages"])
+            stages["authority"] = wire.execution("incomplete", "work-incomplete", 1, 1, 0)
+            stages["publication"] = wire.execution("skipped", "authority-blocked", None, 0, 0)
+            conflict = width == 1 and not leased
+            with self.subTest(width=width, hidden=hidden, leased=leased):
+                self.assert_handoff(
+                    "publication",
+                    doc,
+                    _inputs((cidr,)),
+                    (late,) if conflict else rows,
+                    invalid=conflict,
+                )
+
+    def test_cell_search_exhaustion_preserves_independent_named_denial(self) -> None:
+        denial = _finding("authority", "lease-invalid", "8.8.8.0/24")
+        stopped = _finding("authority", "lease-evidence-unavailable", severity="incomplete")
+        note = _finding("authority", "plaintext-whois-url-binding", severity="info")
+        late = _finding("authority", "deadline-exceeded", severity="incomplete")
+        doc = _frame("publication", (3, 1), (), (), (denial, stopped, note, late))
+        doc["discovery"] = None
+        stages = object_fields(doc["stages"])
+        stages["authority"] = wire.execution("incomplete", "work-incomplete", 2, 2, 1)
+        stages["publication"] = wire.execution("skipped", "authority-blocked", None, 0, 0)
+        report = decode_report(wire.encode(doc), "publication", wire.REVISION)
+        for budget in (0, 1):
+            with (
+                self.subTest(budget=budget),
+                patch.object(registration, "_REGISTRATION_SUBSETS", budget),
+            ):
+                result = assess_report(report, _inputs(("8.8.8.0/24", "10.0.0.0/32")))
+                self.assertEqual(result.terminal_problem, "terminal-finding-unverified")
+                self.assertCountEqual([f.document() for f in result.findings], (late, denial))
+
+    def test_completed_irr_needs_managed_selection_unless_a_lease_could_have_failed(self) -> None:
+        for hidden, selected in product((False, True), repeat=2):
+            label = None if hidden else "8.8.8.8/31"
+            inputs = _inputs((label or "10.0.0.0/31", "11.0.0.0/24"))
+            support = _finding("authority", "lease-supported-by-apnic-irr", label, severity="info")
+            miss = _finding(
+                "authority", "owned-reference-undiscoverable", label, severity="warning"
+            )
+            rows = (support, miss)
+            doc = _frame("publication", (4, 2), ((0, 1) if selected else (1,),), (2,), rows)
+            if not selected:
+                object_fields(doc["receipts"])["absent_sha256"] = sha256(
+                    pack("!HH", 0, 0)
+                ).hexdigest()
+            with self.subTest(hidden=hidden, selected=selected):
+                unbound = decode_report(wire.encode(doc), "publication", wire.REVISION)
+                # A named miss and support must occupy the same receipt.
+                # Hidden findings can use different anonymous receipts.
+                self.assertEqual(
+                    assess_report(unbound, None).terminal_problem is None, selected or hidden
+                )
+                if selected:
+                    self.assert_handoff("publication", doc, inputs, rows, invalid=False)
+                    continue
+                # The adapter must not forward disputed exit-zero reports.
+                raw = wire.encode(doc)
+                with patch.object(live_checks, "_stderr"), self.assertRaises(ValueError):
+                    live_checks._validated_report(
+                        wire.child_output(raw),
+                        "publication",
+                        wire.REVISION,
+                        0,
+                        obligations=inputs,
+                        audit_window=wire.ATTEMPT,
+                        run=wire.BINDING,
+                    )
+                received = decode_report(raw, "publication", wire.REVISION)
+                result = assess_report(received, inputs)
+                self.assertEqual(result.terminal_problem, "terminal-finding-contradiction")
+                self.assertEqual([f.document() for f in result.findings], [miss])
+
     def test_receiptless_registration_notes_still_need_attempted_work(self) -> None:
         missing = _finding("authority", "receipt-evidence-unavailable", severity="incomplete")
         for code, attempted, opaque in product(

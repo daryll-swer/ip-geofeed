@@ -5,6 +5,7 @@ import unittest
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import replace
+from ipaddress import IPv4Network, IPv6Network
 from typing import Never
 from unittest.mock import Mock, patch
 
@@ -161,6 +162,225 @@ class ReportTests(unittest.TestCase):
                 self.assertEqual(final.outcome, "incomplete")
                 self.assertIsNone(final.receipts)
         self.assertEqual(finalise_report(draft), original)
+
+    def test_independent_snapshots_own_their_public_and_private_networks(self) -> None:
+        for mode in ("audit", "publication"):
+            for label in ("11.0.0.0/24", "2600::/48"):
+                with self.subTest(mode=mode, label=label):
+                    report = projectable_report(mode, REVISION)
+                    prefix = network(label)
+                    if mode == "audit":
+                        observations = report.observations
+                        assert observations is not None
+                        report.reset("bgp")
+                        report.record_observation(replace(observations), (prefix,))
+                        complete_work(report, "bgp")
+                        report.start("rpki", (network(label),))
+                        report.attempt("rpki", network(label))
+                        report.record_route_result(
+                            network(label), Disposition.FAILURE, ("rpki-not-found",)
+                        )
+                        report.finish("rpki")
+                    else:
+                        report.reset("authority")
+                        scope = partition_scope(frozenset({prefix}), frozenset())
+                        report.plan_authority(
+                            frozenset({network(label)}), (network(label),), scope=scope
+                        )
+                        report.attempt("authority", network(label))
+                        (part,) = scope.partitions
+                        area = Span.of(prefix)
+                        url = "https://managed.example/evidence"
+                        witness = cover(part, (CellWitness(area, False, url, area),))
+                        report.record_prefix(
+                            replace(witness, prefix=network(label)), Disposition.COMPLETE
+                        )
+                        report.finish("authority")
+                        report.record_discovery(1, 1)
+                        complete_work(report, "publication", url)
+
+                    draft, sibling = report.snapshot(), report.snapshot()
+                    baseline = finalise_report(sibling)
+                    self.assertIsNotNone(baseline.receipts)
+                    self.assertEqual(finalise_report(draft), baseline)
+                    self.assertEqual(
+                        validate_report(baseline.text, mode, REVISION), baseline.outcome
+                    )
+                    source = draft.source
+                    bad_broadcast = prefix.network_address
+                    if mode == "audit":
+                        assert source.observed is not None and source.rpki.plan is not None
+                        projection = draft._route_projection
+                        assert projection is not None and projection.observed is not None
+                        fields = {
+                            "observed": next(iter(source.observed)),
+                            "planned": next(iter(source.rpki.plan.ids)),
+                            "attempted": next(iter(source.rpki.attempted)),
+                            "evaluated": source.rpki.results[0][0],
+                            "diagnosed": source.route_diagnoses[0][0],
+                            "contributor": next(iter(source.route_contributors[0][1])),
+                        }
+                        private = next(iter(projection.observed))
+                    else:
+                        assert source.scope is not None and source.authority.plan is not None
+                        private_scope = draft._baseline.source.scope
+                        assert private_scope is not None
+                        fields = {
+                            "policy prefix": next(iter(source.scope.candidate_prefixes)),
+                            "partition": source.scope.partitions[0].prefix,
+                            "witness": source.prefixes[0].prefix,
+                            "planned": next(iter(source.authority.plan.ids)),
+                            "attempted": next(iter(source.authority.attempted)),
+                            "evaluated": source.authority.results[0][0],
+                        }
+                        private = next(iter(private_scope.candidate_prefixes))
+                    self.assertEqual(len({id(value) for value in fields.values()}), 1)
+                    for field, value in fields.items():
+                        with self.subTest(field=field):
+                            self.assertIsInstance(value, (IPv4Network, IPv6Network))
+                            self.assertIsNot(value, private)
+                            with patch.object(value, "broadcast_address", bad_broadcast):
+                                corrupted = finalise_report(draft)
+                                self.assertIsNone(corrupted.receipts)
+                                self.assertEqual(corrupted.outcome, "incomplete")
+                                self.assertEqual(finalise_report(sibling), baseline)
+                                self.assertEqual(finalise_report(report.snapshot()), baseline)
+                                if mode == "audit":
+                                    self.assertIn(
+                                        "rpki-not-found", {f.code for f in corrupted.findings}
+                                    )
+                            self.assertEqual(finalise_report(draft), baseline)
+
+    def test_unrepresentable_network_preserves_original_stop_and_withholds_receipts(self) -> None:
+        cases: tuple[tuple[ReportMode, bool], ...] = (
+            ("audit", False),
+            ("publication", False),
+            ("publication", True),
+        )
+        for mode, obsolete in cases:
+            report = projectable_report(mode, REVISION)
+            if obsolete:
+                report.supersede()
+            draft = report.snapshot()
+            prefix = draft.source.prefixes[0].prefix
+            with (
+                self.subTest(mode=mode, obsolete=obsolete),
+                patch.object(prefix, "network_address", network("2600::1").network_address),
+            ):
+                result = finalise_report(draft)
+                self.assertIsNone(result.receipts)
+                self.assertEqual(result.outcome, "superseded" if obsolete else "incomplete")
+
+    def test_bad_witness_cannot_restore_unrelated_removed_attempts(self) -> None:
+        cases: tuple[tuple[ReportMode, bool], ...] = (
+            ("audit", False),
+            ("publication", False),
+            ("publication", True),
+        )
+        for mode, obsolete in cases:
+            report = projectable_report(mode, REVISION)
+            report.reset("authority")
+            scope = partition_scope(frozenset({PREFIX}), frozenset())
+            report.plan_authority(frozenset({PREFIX}), (PREFIX,), scope=scope)
+            report.attempt("authority", PREFIX)
+            report.add("authority", "failure", "lease-invalid", PREFIX)
+            cell = CellWitness(Span.of(PREFIX), False, None)
+            report.record_prefix(cover(scope.partitions[0], (cell,)), Disposition.FAILURE)
+            report.finish("authority")
+            if obsolete:
+                report.supersede()
+            draft = report.snapshot()
+            source = draft.source
+            removed = replace(source.authority, attempted=frozenset())
+            for work in (source.authority, removed):
+                without_bindings = replace(source, authority=work, work_findings=())
+                result = finalise_report(replace(draft, source=without_bindings))
+                with self.subTest(mode=mode, obsolete=obsolete, bindings=False):
+                    self.assertNotIn("lease-invalid", {f.code for f in result.findings})
+                    self.assertIsNone(result.receipts)
+                    self.assertEqual(result.outcome, "superseded" if obsolete else "incomplete")
+            unaligned = network("8.8.8.0/24")
+            damaged = replace(source.prefixes[0], prefix=network("9.9.9.0/24"))
+            with (
+                patch.object(damaged.prefix, "network_address", network("2600::1").network_address),
+                patch.object(unaligned, "network_address", network("8.8.8.1").network_address),
+            ):
+                substitute = replace(source.authority, attempted=frozenset({unaligned}))
+                for work in (source.authority, removed, substitute):
+                    for witness in (source.prefixes[0], damaged):
+                        with self.subTest(
+                            mode=mode,
+                            obsolete=obsolete,
+                            removed=work is removed,
+                            bad=witness is damaged,
+                        ):
+                            changed = replace(source, authority=work, prefixes=(witness,))
+                            result = finalise_report(replace(draft, source=changed))
+                            self.assertEqual(
+                                "lease-invalid" in {f.code for f in result.findings},
+                                work is source.authority,
+                            )
+                            if witness is damaged or work is not source.authority:
+                                self.assertIsNone(result.receipts)
+                                self.assertEqual(
+                                    result.outcome, "superseded" if obsolete else "incomplete"
+                                )
+
+    def test_collision_requires_both_surviving_attempts_and_witnesses(self) -> None:
+        other = network("9.9.9.0/24")
+        collision = "managed-and-delegated-reference-collision"
+        for obsolete in (False, True):
+            report = projectable_report("publication", REVISION)
+            report.reset("authority")
+            scope = partition_scope(frozenset({PREFIX}), frozenset({other}))
+            required = scope.required_prefixes
+            report.plan_authority(frozenset(required), required, scope=scope)
+            for part in scope.partitions:
+                area = Span.of(part.prefix)
+                report.attempt("authority", part.prefix)
+                cell = CellWitness(area, part.prefix == other, "https://example.net/feed", area)
+                report.record_prefix(cover(part, (cell,)), Disposition.COMPLETE)
+            report.add("authority", "failure", collision)
+            report.finish("authority")
+            report.record_discovery(1, 1)
+            if obsolete:
+                report.supersede()
+            draft = report.snapshot()
+            source = draft.source
+            missing = replace(source.authority, attempted=frozenset({PREFIX}))
+            for work in (source.authority, missing):
+                for witnesses in (source.prefixes, source.prefixes[:1]):
+                    supported = work is source.authority and len(witnesses) == 2
+                    changed = replace(source, authority=work, prefixes=witnesses)
+                    result = finalise_report(replace(draft, source=changed))
+                    with self.subTest(obsolete=obsolete, supported=supported):
+                        self.assertEqual(collision in {f.code for f in result.findings}, supported)
+                        if not supported:
+                            self.assertIsNone(result.receipts)
+                            self.assertEqual(
+                                result.outcome, "superseded" if obsolete else "incomplete"
+                            )
+
+    def test_public_fitting_counts_distinct_findings_before_either_limit(self) -> None:
+        draft = projectable_report("publication", REVISION).snapshot()
+        warning = Finding("input", "warning", "omitted-fields")
+        other = Finding("input", "warning", "independent-advisory")
+        single = finalise_report(replace(draft, findings=(warning,)))
+        pair = finalise_report(replace(draft, findings=(warning, other)))
+        self.assertIsNotNone(single.receipts)
+        self.assertEqual(
+            finalise_report(replace(draft, findings=(warning,) * (MAX_FINDINGS + 1))), single
+        )
+        cap = len(pair.text) + RUN_BINDING_RESERVE
+        with patch("ip_geofeed.evidence.encoding.MAX_REPORT_CHARS", cap):
+            repeated = replace(draft, findings=(warning, other, warning))
+            self.assertEqual(finalise_report(repeated), pair)
+        distinct = tuple(replace(warning, code=f"advisory-{i}") for i in range(MAX_FINDINGS + 1))
+        overflow = finalise_report(replace(draft, findings=distinct))
+        self.assertEqual((overflow.outcome, overflow.exit_status), ("incomplete", 2))
+        self.assertIn("finding-limit", {f.code for f in overflow.findings})
+        self.assertLessEqual(len(overflow.findings), MAX_FINDINGS)
+        self.assertLessEqual(len(overflow.text), MAX_REPORT_CHARS - RUN_BINDING_RESERVE)
 
     def test_detached_removal_of_collected_adverse_finding_cannot_enable_recovery(self) -> None:
         for mode in ("audit", "publication"):

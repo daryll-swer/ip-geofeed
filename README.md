@@ -97,7 +97,10 @@ must fit that policy, but cannot prove which reference served each range.
 Check [competing diagnoses](docs/evidence-contract.md#terminal-diagnostic-compatibility)
 before acting on them: a shared feed is downloaded once per sweep, even
 if several prefixes refer to it. A status error and a byte mismatch
-cannot both describe that one response.
+cannot both describe that one response. Similarly, a single address
+cannot both fail authorisation and reach reference selection for the
+same query. Repeated identical findings count once.
+
 Receivers check the source and severity of [recognised diagnostics](docs/evidence-contract.md#recognised-diagnostics).
 For example, an invalid prefix in a downloaded feed is a failure,
 not an interoperability warning.
