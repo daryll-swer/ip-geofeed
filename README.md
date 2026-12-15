@@ -57,6 +57,12 @@ Each stage reports execution separately from findings. Evaluating six of seven o
 
 A valid BGP snapshot with no observed routes produces a warning. It does not prove an outage or successful RPKI validation. A confirmed invalid route can have both an origin and a length finding. Neither can coexist with NotFound for that same evaluation. Treat conflicting diagnoses as disputed evidence, not a reason to change a ROA. See [routing outcomes](docs/adr/0002-independent-validation-and-publication.md#clarification-corroborating-route-evidence).
 
+An `incomplete` result can include a proven failure. For example, one
+feed may return an HTTP error while another times out. Check the
+retained findings before retrying. Missing proof or lost actionable
+detail cannot turn the [final result](docs/evidence-contract.md#producer-finalisation)
+into a pass.
+
 To inspect a captured report offline, run
 `./geofeed inspect-evidence PATH` with the path to one JSON report.
 It shows the recorded outcome and decodes the receipts. A successful

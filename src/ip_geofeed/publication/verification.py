@@ -199,8 +199,9 @@ class _Execution:
 
     def _assess(self, urls: tuple[str, ...]) -> None:
         # Record exact-byte evidence first so it survives if other findings fill the report.
-        if any(verdict.byte_mismatch for verdict in self.results.values()):
-            self.report.add(_STAGE, "failure", "publication-byte-mismatch")
+        for url in urls:
+            if (verdict := self.results.get(url)) is not None and verdict.byte_mismatch:
+                self.report.add(_STAGE, "failure", "publication-byte-mismatch", work_id=url)
         for url in urls:
             self._record(url)
         self.report.finish(_STAGE)
@@ -219,7 +220,7 @@ class _Execution:
         if verdict.outcome != "pass":
             # A diagnostic parse does not invalidate a full body that proved divergence.
             severity = "warning" if verdict.byte_mismatch else verdict.outcome
-            self.report.add(_STAGE, severity, verdict.code)
+            self.report.add(_STAGE, severity, verdict.code, work_id=url)
 
     def run(self, schedule: Schedule) -> None:
         state = schedule.begin()

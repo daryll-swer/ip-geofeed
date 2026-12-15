@@ -8,13 +8,13 @@ from unittest.mock import Mock, patch
 from ip_geofeed.domain.common import load_json, object_fields
 from ip_geofeed.domain.execution import Disposition
 from ip_geofeed.domain.networks import network
+from ip_geofeed.domain.observations import ObservationEvidence
 from ip_geofeed.domain.reports import Report
-from ip_geofeed.evidence.encoding import serialise_report
 from ip_geofeed.evidence.validation import decode_report, route_finding_problem, verified_findings
 from ip_geofeed.github import issues
 from tests.reference.route_findings import Claim, fits
 from tests.support import wire
-from tests.support.fixtures import complete_work
+from tests.support.fixtures import complete_work, final_pair
 from tests.support.packed import packed
 from tools import live_checks
 
@@ -91,9 +91,10 @@ def _producer(routes: tuple[str, ...]) -> Report:
     report = Report("audit", wire.REVISION)
     complete_work(report, "input")
     complete_work(report, "bgp")
-    report.observations = _observation(len(routes))
     origins = tuple(map(network, routes))
-    report.record_origins(origins)
+    report.record_observation(
+        ObservationEvidence.from_document(dict(_observation(len(routes)))), origins
+    )
     report.start("rpki", origins)
     for route in origins:
         report.attempt("rpki", route)
@@ -433,12 +434,12 @@ class RouteFindingTests(unittest.TestCase):
         report.finish("rpki")
         snapshot = report.snapshot()
         report.record_route_result(network(target), Disposition.FAILURE, ("rpki-not-found",))
-        self.assertEqual(serialise_report(report.snapshot()), serialise_report(snapshot))
+        self.assertEqual(final_pair(report.snapshot()), final_pair(snapshot))
         before = snapshot.source.rpki
         report.add("rpki", "failure", "rpki-invalid-asn", network(target))
         report.add("input", "warning", "omitted-fields")
         self.assertEqual(report.snapshot().source.rpki, before)
-        raw, result = serialise_report(report.snapshot())
+        raw, result = final_pair(report.snapshot())
         decoded = decode_report(raw, "audit", wire.REVISION)
         self.assertEqual(result, "incomplete")
         self.assertEqual(decoded.stages["rpki"].work.evaluated, len(siblings) + 1)
@@ -464,7 +465,7 @@ class RouteFindingTests(unittest.TestCase):
                 report = _producer((str(route),))
                 report.record_route_result(route, result, codes)
                 report.finish("rpki")
-                raw, outcome = serialise_report(report.snapshot())
+                raw, outcome = final_pair(report.snapshot())
                 decoded = decode_report(raw, "audit", wire.REVISION)
                 self.assertEqual(outcome, "incomplete")
                 self.assertIsNone(decoded.receipts)
@@ -545,7 +546,7 @@ class RouteFindingTests(unittest.TestCase):
                         report.add("rpki", "incomplete", "http-timeout", route)
                 report.evaluate("rpki", route, Disposition.FAILURE)
                 report.finish("rpki")
-                raw, _ = serialise_report(report.snapshot())
+                raw, _ = final_pair(report.snapshot())
                 decoded = decode_report(raw, "audit", wire.REVISION)
                 self.assertIsNotNone(decoded.receipts)
                 self.assertEqual(
@@ -561,7 +562,7 @@ class RouteFindingTests(unittest.TestCase):
                 report = _producer((str(route),))
                 report.record_route_result(route, Disposition.FAILURE, codes)
                 report.finish("rpki")
-                raw, outcome = serialise_report(report.snapshot())
+                raw, outcome = final_pair(report.snapshot())
                 decoded = decode_report(raw, "audit", wire.REVISION)
                 self.assertEqual(outcome, "incomplete")
                 self.assertIsNotNone(decoded.receipts)
@@ -643,7 +644,7 @@ class RouteFindingTests(unittest.TestCase):
                     (after.source.rpki, after.stages), (before.source.rpki, before.stages)
                 )
                 self.assertEqual(after, report.snapshot())
-                raw, outcome = serialise_report(after)
+                raw, outcome = final_pair(after)
                 decoded = decode_report(raw, "audit", wire.REVISION)
                 self.assertEqual(outcome, "incomplete")
                 self.assertIsNone(decoded.receipts)
@@ -677,9 +678,9 @@ class RouteFindingTests(unittest.TestCase):
                     (after.source.rpki, after.stages), (before.source.rpki, before.stages)
                 )
                 if not contradicted:
-                    self.assertEqual(serialise_report(after), serialise_report(before))
+                    self.assertEqual(final_pair(after), final_pair(before))
                     continue
-                raw, status = serialise_report(after)
+                raw, status = final_pair(after)
                 self.assertEqual(status, "incomplete")
                 decoded = decode_report(raw, "audit", wire.REVISION)
                 self.assertIsNone(decoded.receipts)
@@ -738,7 +739,7 @@ class RouteFindingTests(unittest.TestCase):
                         report.record_route_result(route, result, batch)
                     report.finish("rpki")
                     before = report.snapshot()
-                    original_bytes = serialise_report(before)
+                    original_bytes = final_pair(before)
                     before_decoded = decode_report(original_bytes[0], "audit", wire.REVISION)
                     # Non-public observations have always lacked a publishable commitment.
                     self.assertEqual(before_decoded.receipts is None, prefix.startswith("10."))
@@ -747,11 +748,11 @@ class RouteFindingTests(unittest.TestCase):
                             "rpki", "incomplete" if result is None else "failure", code, route
                         )
                     self.assertEqual(report.snapshot(), before)
-                    self.assertEqual(serialise_report(report.snapshot()), original_bytes)
+                    self.assertEqual(final_pair(report.snapshot()), original_bytes)
                     report.record_route_result(route, result, reasons)
                     after = report.snapshot()
                     self.assertEqual(after, before)
-                    self.assertEqual(serialise_report(after), original_bytes)
+                    self.assertEqual(final_pair(after), original_bytes)
 
     def test_interruption_reason_overflow_is_already_unprojectable_before_replay(self) -> None:
         sibling, target = network("11.0.0.0/24"), network("11.0.100.0/24")
@@ -768,7 +769,7 @@ class RouteFindingTests(unittest.TestCase):
                     report.record_route_result(target, None, (second,))
                     report.finish("rpki")
                     before = report.snapshot()
-                    raw, outcome = serialise_report(before)
+                    raw, outcome = final_pair(before)
                     decoded = decode_report(raw, "audit", wire.REVISION)
                     self.assertEqual(before.source.rpki.results, ((sibling, Disposition.FAILURE),))
                     self.assertEqual(outcome, "incomplete")
@@ -792,7 +793,7 @@ class RouteFindingTests(unittest.TestCase):
                                     (after.source.rpki, after.stages),
                                     (before.source.rpki, before.stages),
                                 )
-                                self.assertEqual(serialise_report(after), (raw, outcome))
+                                self.assertEqual(final_pair(after), (raw, outcome))
                     self.assertIsNone(decoded.receipts)
                     self.assertIn(
                         "receipt-evidence-unavailable", {f.code for f in decoded.findings}
@@ -818,7 +819,7 @@ class RouteFindingTests(unittest.TestCase):
                     (after.stages, after.source.rpki), (before.stages, before.source.rpki)
                 )
                 self.assertEqual(after.findings, before.findings)
-                decoded = decode_report(serialise_report(after)[0], "audit", wire.REVISION)
+                decoded = decode_report(final_pair(after)[0], "audit", wire.REVISION)
                 self.assertIsNone(decoded.receipts)
                 self.assertEqual(
                     {f.code for f in decoded.findings},
@@ -837,7 +838,7 @@ class RouteFindingTests(unittest.TestCase):
         report.attempt("rpki", sibling)
         report.record_route_result(sibling, Disposition.FAILURE, ("rpki-invalid-length",))
         report.finish("rpki")
-        raw, outcome = serialise_report(report.snapshot())
+        raw, outcome = final_pair(report.snapshot())
         decoded = decode_report(raw, "audit", wire.REVISION)
         self.assertEqual(outcome, "incomplete")
         self.assertIsNone(decoded.receipts)

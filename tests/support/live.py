@@ -18,7 +18,7 @@ from ip_geofeed.domain.reports import (
 )
 from ip_geofeed.runtime import STRICT_FLAGS
 from tests.reference.obligations import Scope
-from tests.support.fixtures import report_fixture
+from tests.support.fixtures import fixture_document, report_fixture
 from tests.support.wire import encode
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -168,7 +168,7 @@ def make_report(
 
 
 def report_fields(mode: ReportMode = "audit", outcome: ReportOutcome = "pass") -> dict[str, object]:
-    return make_report(mode, outcome).document()
+    return fixture_document(make_report(mode, outcome))
 
 
 def line(data: dict[str, object], *, scope: Scope | None = None) -> bytes:

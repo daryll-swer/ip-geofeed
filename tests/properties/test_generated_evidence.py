@@ -23,6 +23,7 @@ from hypothesis.stateful import (
 
 from ip_geofeed.domain.common import object_fields
 from ip_geofeed.domain.reports import Report, StageReason
+from ip_geofeed.evidence.encoding import finalise_report
 from ip_geofeed.github import issues, reporting
 from tests.reference import execution, obligations, recovery
 from tests.reference.execution import Event
@@ -288,10 +289,14 @@ class GeneratedEvidenceTests(unittest.TestCase):
             report.add("authority", "failure", "authority-fixture")
         for i in range(amount):
             report.add("input", "warning", f"warning-{i}")
-        self.assertLessEqual(len(report.findings), 100)
-        self.assertEqual(report.outcome, execution.outcome(("failure",), dropped_actionable=True))
+        final = finalise_report(report.snapshot())
+        self.assertLessEqual(len(final.findings), 100)
+        self.assertEqual(
+            final.outcome,
+            execution.outcome(("failure",), dropped_actionable=True),
+        )
         self.assertTrue(
-            any(row["stage"] == failing and row["severity"] == "failure" for row in report.findings)
+            any(row.stage == failing and row.severity == "failure" for row in final.findings)
         )
         self.assertTrue(any(row["code"] == "finding-limit" for row in report.findings))
 

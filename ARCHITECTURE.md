@@ -66,9 +66,11 @@ compatibility independently by trying possible assignments.
 execution from public evidence. `domain/obligations.py` owns policy
 partitions and registration coverage. `domain/execution.py` records
 logical work, `domain/findings.py` defines diagnostic vocabulary and
-`domain/reports.py` freezes a snapshot. `evidence/receipts.py` defines
-public records. `evidence/encoding.py` projects identities into
-bounded records; `evidence/validation.py` checks untrusted claims
+`domain/reports.py` freezes a private execution draft. It has no
+verdict. `domain/retention.py` owns the rules for removing optional
+detail during collection and fitting. `evidence/receipts.py` defines
+public records. `evidence/encoding.py` projects actual identities and
+fits the final line; `evidence/validation.py` checks untrusted claims
 and derives the outcome without calling the producer's outcome logic.
 Keep authenticated operations out of these modules.
 
@@ -107,7 +109,15 @@ PRs run only the audit. On trusted main events the [workflow adapter](tools/live
 
 The two live operations emit [version 4 JSON](docs/evidence-contract.md) on stdout. The adapter checks the current invocation and exit status before passing each trusted result as a separate job output. It never reads a persisted report. The adapter and the privileged publisher each apply the [report validator](src/ip_geofeed/evidence/validation.py) to untrusted JSON. Only the publisher receives issue credentials. A process exit of zero alone cannot establish recovery.
 
-[Report](src/ip_geofeed/domain/reports.py) tracks planned identities, attempts and conclusive evaluations separately from bounded findings. Its immutable snapshot exposes bounded receipts and counts, never the private URL work sets. Rediscovery replaces authority and dependent publication evidence. Dropped actionable evidence makes the result incomplete. [ADR 0008](docs/adr/0008-live-reports.md) defines handoff limits; [ADR 0009](docs/adr/0009-execution-evidence.md) defines current stage obligations.
+[Report](src/ip_geofeed/domain/reports.py) tracks plans, attempts,
+conclusive results and their diagnostic support. Rediscovery resets
+authority and dependent work together. A draft contains private
+identities: never log it or use it as a public report. Only
+[finalisation](docs/adr/0021-execution-receipts.md#one-producer-verdict)
+produces the immutable public result, its ASCII text and matching exit.
+The CLI and the adapter's synthetic supersession path use this same
+operation. See [handoff limits](docs/adr/0008-live-reports.md) and
+[stage obligations](docs/adr/0009-execution-evidence.md).
 
 RPKI work requires matching origin counts and separate observed and evaluated set commitments. [ADR 0012](docs/adr/0012-evidence-integrity.md) separates observation freshness at evaluation from later publication latency. Discovery distinguishes all selected URLs (audit) from managed URLs (publication). The consumer checks cross-stage evidence and derives the verdict again because JSON crosses a privilege boundary. Internal consistency cannot attest to external truth. [Independent tests](tests/properties/test_completeness.py) construct wire examples without the producer.
 

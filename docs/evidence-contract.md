@@ -34,6 +34,78 @@ The publisher checks both reports against its **own** environment. The
 same commit in a different run or attempt cannot establish recovery.
 Reserve 65 characters for this addition (two 20-digit numbers).
 
+## Producer finalisation
+
+Treat execution collection as provisional. A draft has no outcome,
+process status or wire record. Only the detached final result may
+answer those questions. Never compute the command exit from an
+earlier stage summary. Re-encoding a final result cannot change it.
+
+| Boundary | Required proof | Negative control |
+| --- | --- | --- |
+| Collection | Diagnosis bound to actual work before redaction or loss of detail | Swap the failed identity but keep the same stage, count and severity |
+| Discovery replacement | New generation owns its selections, dispositions and diagnoses | Reuse the same URL after resetting authority |
+| Final sweep | Record actual contributors before combining identical failures | Let one managed URL supply a different URL's failure |
+| Projection | Mandatory identity evidence matches the frozen work | Missing observations or unprojectable identities do not pass |
+| Retention | Keep decisive representatives, prerequisites and loss markers | Saturate the finding and byte limits together |
+| Final output | One fitted ASCII body, one outcome and one matching exit | Mutate the collector or a returned document after finalisation |
+
+Size the actual representation including the final outcome, any loss
+marker and the binding reserve above. Each reduction must make
+progress. A marker is not evidence of execution. Missing mandatory
+evidence requires an incomplete result, not success with reduced
+detail. Confirmed supersession still prohibits issue handling.
+
+Private identity evidence may explain several results with the same
+public text. It is not a new wire field. Never expose URL identities
+to prove attribution. The receiver independently reconstructs its
+verdict and must not call producer finalisation to verify it.
+
+Check each private fetch **before** merging identical public messages.
+For example, if A reports both an HTTP failure and a byte mismatch,
+and B independently proves a mismatch, only B can support that detail.
+Dispute A, retain the supported mismatch and withhold recovery. Repeating
+one result is not a conflict. A prefix query is not a single fetch: its
+registration cells can reach different conclusions.
+
+For a shared download, ordinary parse warnings and a subsequent
+deadline have one reporting prefix. A delegated scope warning belongs
+to the particular delegated reference and need not share that prefix.
+For publication, one mismatch can have one accompanying diagnostic
+interruption. Disputing secondary reasons does not invalidate a
+complete body comparison. Check all orders, including identical
+repeats, and clear this evidence when the sweep is replaced.
+
+An interruption of a specific download needs the attempted URL even
+if its public label is absent. Do not attach a sweep guard or a
+stage-wide deadline to a remote response. Publication must stop for
+a recorded authority failure even when its diagnostic attribution
+is rejected. Replacing discovery clears that work.
+
+| Condition at finalisation | Public treatment |
+| --- | --- |
+| Selection mismatch or rejected sweep start | No download attempt in this stage; a sweep start requires a plan |
+| Final check unavailable | Planned publication still lacks a conclusive result |
+| Contradicted guard | Suppress the disputed claim and withhold receipts, even when the guard was recorded first |
+| Supported authority failure | Publication may be blocked or still unstarted at the deadline |
+| Failed authority work without a supported diagnosis | Do not fetch. Do not claim the missing diagnosis. Account for unstarted work as incomplete unless an independent blocker justifies a skip |
+
+Distinguish no references (needs evidence for their absence) from
+delegated-only references (known selections but no managed downloads).
+Check both sides of the discovery deadline. Recovery always requires
+verified receipts, never just a plausible explanation of a stop.
+
+If projecting or encoding a receipt fails, preserve supported findings
+and mark the receipt unavailable. A decodable incomplete report is
+preferable to losing the diagnostics. Do not catch unrelated formatting
+or programming errors as receipt failures.
+
+Bind a typed observation and its distinct origins together. Publication
+does not accept routing metadata. Do not copy arbitrary keys from a
+dictionary to stdout. Reject an impossible internal draft if satisfying
+the wire rules would require inventing observations or rewriting work.
+Missing output is never a pass.
+
 ## Candidate admission
 
 The candidate is the proposed local CSV paired with the reviewed

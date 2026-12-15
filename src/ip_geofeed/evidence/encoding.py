@@ -4,24 +4,36 @@ import json
 from base64 import b64decode, b64encode
 from binascii import Error
 from collections.abc import Hashable, Iterable, Mapping
+from dataclasses import dataclass
 from hashlib import sha256
 from struct import pack
 
-from ip_geofeed.domain.common import object_fields
+from ip_geofeed.domain.common import load_json, object_fields
+from ip_geofeed.domain.execution import IdentityEvidence
 from ip_geofeed.domain.networks import Network, net_key, public_ip
 from ip_geofeed.domain.obligations import cover
+from ip_geofeed.domain.observations import ObservationEvidence
 from ip_geofeed.domain.reports import (
+    FINDING_LIMIT,
     MAX_FINDINGS,
     MAX_REPORT_CHARS,
-    RPKI_EVIDENCE_MISSING,
+    REPORT_EXIT,
+    REPORT_VERSION,
+    SEVERITY,
     SIZE_LIMIT,
+    DiscoveryCounts,
+    Execution,
     Finding,
+    ReportDraft,
+    ReportMode,
     ReportOutcome,
-    ReportSnapshot,
     ReportStage,
-    _eviction_index,
-    report_outcome,
+    StageState,
+    WorkFindings,
+    authority_collision,
+    supports_url_guard,
 )
+from ip_geofeed.domain.retention import RECEIPTS_UNAVAILABLE, REFERENCE_COLLISION, discard_optional
 from ip_geofeed.evidence.receipts import (
     MAX_GROUPS,
     MAX_PARTITIONS,
@@ -197,7 +209,7 @@ type _Incidence = dict[str, list[tuple[int, int, bool]]]
 
 
 def _authority_receipts(
-    snapshot: ReportSnapshot,
+    snapshot: ReportDraft,
 ) -> tuple[tuple[Disposition, ...], _Incidence, str]:
     source = snapshot.source
     required = source.scope.required_prefixes if source.scope is not None else ()
@@ -238,7 +250,7 @@ def _authority_receipts(
 
 
 def _group_receipts(
-    snapshot: ReportSnapshot, by_reference: _Incidence
+    snapshot: ReportDraft, by_reference: _Incidence
 ) -> tuple[tuple[GroupSelection, ...], tuple[Disposition, ...]]:
     source = snapshot.source
     downstream = dict(source.downstream.results)
@@ -275,15 +287,13 @@ def _group_receipts(
     return tuple(sorted(rows)), tuple(groups)
 
 
-def _route_commitments(snapshot: ReportSnapshot) -> tuple[str | None, str | None]:
+def _route_commitments(snapshot: ReportDraft) -> tuple[str | None, str | None]:
     source = snapshot.source
     if not source.route_findings_projectable:
         raise ValueError("route finding lacks reconciled execution evidence")
     observed = rpki = None
     if source.observed is not None:
         observed = prefix_commitment(source.observed)
-        if dict(snapshot.observations).get("prefixes") != len(source.observed):
-            raise ValueError("observed route identity mismatch")
         route_ids: set[Network] = set()
         for route, _ in source.rpki.results:
             if route not in source.observed:
@@ -293,15 +303,13 @@ def _route_commitments(snapshot: ReportSnapshot) -> tuple[str | None, str | None
         actual = dict(source.rpki.results)
         route_ids.update(route for route in source.observed if route in actual)
         rpki = prefix_commitment(route_ids)
-    elif snapshot.observations:
-        raise ValueError("observations have no recorded identity set")
     return observed, rpki
 
 
-def _check_conclusive_findings(snapshot: ReportSnapshot) -> None:
+def _check_conclusive_findings(snapshot: ReportDraft, findings: Iterable[Finding]) -> None:
     source = snapshot.source
     downstream = "feeds" if snapshot.mode == "audit" else "publication"
-    found = {(finding.stage, finding.severity) for finding in snapshot.findings}
+    found = {(finding.stage, finding.severity) for finding in findings}
     # Compaction keeps a representative of each actionable severity per stage.
     for stage, evidence in (
         ("input", source.input),
@@ -318,45 +326,244 @@ def _check_conclusive_findings(snapshot: ReportSnapshot) -> None:
             raise ValueError("warning finding missing from conclusive work")
 
 
-def project_receipts(snapshot: ReportSnapshot) -> Receipts:
+def _supports_work(finding: Finding, disposition: Disposition | None, byte_mismatch: bool) -> bool:
+    if finding.severity == "incomplete":
+        return disposition is None
+    if finding.stage == "publication" and finding.severity == "warning":
+        return disposition is Disposition.FAILURE and byte_mismatch
+    if finding.severity == "failure":
+        # Registry cells can conclusively fail before a later cell interrupts
+        # the enclosing query. This does not evaluate that prefix.
+        return disposition is Disposition.FAILURE or (
+            finding.stage == "authority" and disposition is None
+        )
+    return (
+        disposition is Disposition.WARNING
+        or (finding.stage in {"authority", "feeds"} and disposition is None)
+        or (finding.stage == "authority" and disposition is Disposition.FAILURE)
+    )
+
+
+def _qualified_stage(
+    work: IdentityEvidence, evidence: WorkFindings
+) -> tuple[set[Finding], set[Finding], tuple[Finding, ...], bool]:
+    results = dict(work.results)
+    urls = dict(evidence.urls)
+    byte_mismatches = {
+        identity
+        for identity, finding in evidence.representatives
+        if finding.code == "publication-byte-mismatch" and finding.severity == "failure"
+    }
+
+    def supports(identity: Hashable, finding: Finding) -> bool:
+        claims = urls.get(identity)
+        return (
+            identity in work.attempted
+            and (claims is None or claims.supports(finding))
+            and _supports_work(finding, results.get(identity), identity in byte_mismatches)
+        )
+
+    supported = tuple(
+        (identity, finding)
+        for identity, finding in evidence.representatives
+        if supports(identity, finding)
+    )
+    represented = {(identity, finding.severity) for identity, finding in supported}
+    valid = not (evidence.unsupported or len(supported) != len(evidence.representatives)) and all(
+        (identity, "failure" if disposition is Disposition.FAILURE else "warning") in represented
+        for identity, disposition in results.items()
+        if disposition in {Disposition.FAILURE, Disposition.WARNING}
+    )
+    rejected: set[Finding] = set()
+    qualified = {finding for _, finding in supported}
+    for finding, contributors in evidence.contributors:
+        good = sum(supports(identity, finding) for identity in contributors)
+        valid &= good == len(contributors)
+        if good:
+            qualified.add(finding)
+        elif finding not in qualified:
+            rejected.add(finding)
+    return rejected, qualified, tuple(finding for _, finding in supported), valid
+
+
+def _qualify_work(snapshot: ReportDraft) -> tuple[list[Finding], bool]:
+    valid = True
+    rejected: set[Finding] = set()
+    representatives: dict[tuple[ReportStage, str], Finding] = {}
+    stages = dict(snapshot.stages)
+    for stage, evidence in snapshot.source.work_findings:
+        work = snapshot.source.authority if stage == "authority" else snapshot.source.downstream
+        invalid, qualified, supported, backed = _qualified_stage(work, evidence)
+        valid &= backed
+        guards: set[Finding] = set()
+        invalid_guards: set[Finding] = set()
+        for code in evidence.guards:
+            row = Finding(stage, "incomplete", code)
+            (guards if supports_url_guard(code, work, stages[stage]) else invalid_guards).add(row)
+        # Public deduplication can merge a guard and a work diagnostic.
+        # A bad contributor poisons receipts, not another contributor's proof.
+        valid &= not invalid_guards
+        rejected.update((invalid - guards) | (invalid_guards - qualified))
+        for finding in supported:
+            representatives.setdefault((stage, finding.severity), finding)
+    if snapshot.source.scope is not None:
+        collision = Finding("authority", "failure", REFERENCE_COLLISION)
+        if authority_collision(snapshot.source.prefixes) != (collision in snapshot.findings):
+            valid = False
+            rejected.add(collision)
+    rows = [finding for finding in snapshot.findings if finding not in rejected]
+    # A recorded representative can repair collection loss, never an
+    # unrecorded diagnosis or a manually missing finding.
+    compacted = {f.stage for f in rows if f.code == FINDING_LIMIT}
+    found = {(f.stage, f.severity) for f in rows}
+    rows.extend(
+        finding
+        for key, finding in representatives.items()
+        if key[0] in compacted and key not in found
+    )
+    return rows, valid
+
+
+def _project_receipts(snapshot: ReportDraft, findings: Iterable[Finding]) -> Receipts:
     """Project actual private work from a single frozen report."""
-    _check_conclusive_findings(snapshot)
+    _check_conclusive_findings(snapshot, findings)
     dispositions, incidence, absent = _authority_receipts(snapshot)
     rows, groups = _group_receipts(snapshot, incidence)
     observed, rpki = _route_commitments(snapshot)
     return Receipts(snapshot.source.generation, dispositions, rows, groups, absent, observed, rpki)
 
 
-def serialise_report(snapshot: ReportSnapshot) -> tuple[str, ReportOutcome]:
-    """Fit evidence and decisive findings before optional details and binding."""
-    document = snapshot.document()
-    rows = list(snapshot.findings)
-    stages = dict(snapshot.stages)
-    try:
-        document["receipts"] = encode_receipts(project_receipts(snapshot))
-    except ValueError:
-        # Retain bounded observations and negative results. An unprojectable
-        # identity proof is explicitly incomplete, not a count-only success.
-        document["receipts"] = None
-        stage: ReportStage = (
-            "bgp" if snapshot.mode == "audit" and snapshot.observations else "authority"
-        )
-        rows.append(Finding(stage, "incomplete", "receipt-evidence-unavailable"))
+@dataclass(frozen=True, slots=True)
+class FinalReport:
+    """The frozen public evidence, its sole verdict, and its canonical ASCII line."""
+
+    mode: ReportMode
+    revision: str | None
+    stages: tuple[tuple[ReportStage, Execution], ...]
+    findings: tuple[Finding, ...]
+    observations: ObservationEvidence | None
+    discovery: DiscoveryCounts | None
+    receipts: Receipts | None
+    outcome: ReportOutcome
+    exit_status: int
+    text: str
+
+    def document(self) -> dict[str, object]:
+        """Read detached wire fields without reclassifying or encoding evidence."""
+        return object_fields(load_json(self.text))
+
+
+def _outcome(
+    stages: tuple[tuple[ReportStage, Execution], ...], findings: Iterable[Finding]
+) -> ReportOutcome:
+    states = {execution.state for _, execution in stages}
+    if StageState.SUPERSEDED in states:
+        return "superseded"
+    if StageState.INCOMPLETE in states:
+        return "incomplete"
+    outcome: ReportOutcome = "pass"
+    for finding in findings:
+        if finding.severity != "info" and SEVERITY[finding.severity] > SEVERITY[outcome]:
+            outcome = finding.severity
+    return outcome
+
+
+def _check_observations(snapshot: ReportDraft) -> None:
+    evidence = snapshot.observations
+    observed = snapshot.source.observed
+    if snapshot.mode == "publication":
+        if evidence is not None or observed is not None:
+            raise ValueError("publication cannot report BGP observations")
+        return
+    bgp = dict(snapshot.stages)["bgp"]
+    if evidence is None:
+        if bgp.state == StageState.COMPLETE or observed is not None:
+            raise ValueError("completed BGP work has no observation evidence")
+    elif (
+        type(evidence) is not ObservationEvidence
+        or observed is None
+        or len(observed) != evidence.prefixes
+        or bgp.work.evaluated != 1
+    ):
+        raise ValueError("BGP work contradicts observation evidence")
+
+
+def _mark(rows: list[Finding], stage: ReportStage, code: str) -> None:
+    marker = Finding(stage, "incomplete", code)
+    if marker not in rows:
+        rows.append(marker)
+
+
+def _evidence_stage(snapshot: ReportDraft) -> ReportStage:
+    return "bgp" if snapshot.mode == "audit" and snapshot.observations else "authority"
+
+
+def _fit_report(
+    snapshot: ReportDraft,
+    rows: list[Finding],
+    receipts: Receipts | None,
+    encoded_receipts: dict[str, object] | None,
+) -> FinalReport:
+    observations = snapshot.observations
+    document: dict[str, object] = {
+        "version": REPORT_VERSION,
+        "mode": snapshot.mode,
+        "revision": snapshot.revision,
+        "outcome": None,
+        "stages": {stage: execution.document() for stage, execution in snapshot.stages},
+        "findings": (),
+        "observations": observations.document() if observations is not None else {},
+        "discovery": snapshot.discovery.document() if snapshot.discovery is not None else None,
+        "receipts": encoded_receipts,
+    }
     while True:
-        if len(rows) <= MAX_FINDINGS:
-            outcome = report_outcome(stages, rows)
-            document["outcome"] = outcome
-            document["findings"] = [row.document() for row in rows]
-            raw = json.dumps(document, ensure_ascii=True, separators=(",", ":"))
-            if len(raw) <= MAX_REPORT_CHARS - RUN_BINDING_RESERVE:
-                return raw, outcome
-        if not rows:
+        if len(rows) > MAX_FINDINGS:
+            if (removed := discard_optional(rows)) is None:
+                raise ValueError("mandatory findings exceed the wire limit")
+            if removed.severity != "info":
+                _mark(rows, removed.stage, FINDING_LIMIT)
+            continue
+        outcome = _outcome(snapshot.stages, rows)
+        document["outcome"] = outcome
+        document["findings"] = [row.document() for row in rows]
+        raw = json.dumps(document, ensure_ascii=True, separators=(",", ":"))
+        if len(raw) <= MAX_REPORT_CHARS - RUN_BINDING_RESERVE:
+            return FinalReport(
+                snapshot.mode,
+                snapshot.revision,
+                snapshot.stages,
+                tuple(rows),
+                observations,
+                snapshot.discovery,
+                receipts,
+                outcome,
+                REPORT_EXIT[outcome],
+                raw,
+            )
+        # Each retry drops one optional row or the receipt payload.
+        # Size markers are protected and at most one is added per stage.
+        if (removed := discard_optional(rows)) is not None:
+            if removed.severity != "info":
+                _mark(rows, removed.stage, SIZE_LIMIT)
+        elif receipts is not None:
+            receipts = None
+            document["receipts"] = None
+            _mark(rows, _evidence_stage(snapshot), RECEIPTS_UNAVAILABLE)
+            _mark(rows, _evidence_stage(snapshot), SIZE_LIMIT)
+        else:
             raise ValueError("mandatory report exceeds transport limit")
-        removed = rows.pop(_eviction_index(rows))
-        if (
-            removed.severity != "info"
-            and removed.code
-            not in {SIZE_LIMIT, RPKI_EVIDENCE_MISSING, "receipt-evidence-unavailable"}
-            and not any(row.code == SIZE_LIMIT for row in rows)
-        ):
-            rows.append(Finding(removed.stage, "incomplete", SIZE_LIMIT))
+
+
+def finalise_report(snapshot: ReportDraft) -> FinalReport:
+    """Project and fit one detached draft; only the fitted value has a verdict."""
+    _check_observations(snapshot)
+    rows, supported = _qualify_work(snapshot)
+    try:
+        receipts = _project_receipts(snapshot, rows) if supported else None
+        encoded_receipts = encode_receipts(receipts) if receipts is not None else None
+    except ValueError:
+        receipts = None
+        encoded_receipts = None
+    if receipts is None:
+        _mark(rows, _evidence_stage(snapshot), RECEIPTS_UNAVAILABLE)
+    return _fit_report(snapshot, rows, receipts, encoded_receipts)

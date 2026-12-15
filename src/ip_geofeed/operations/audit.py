@@ -39,7 +39,9 @@ def _audit_feed(
     except OSError:
         raise FetchError("network-io-unavailable") from None
     if response.status != 200:
-        report.add("feeds", "failure", "feed-http-status", choices[0].prefix)
+        report.add(
+            "feeds", "failure", "feed-http-status", choices[0].prefix, work_id=choices[0].url
+        )
         return Disposition.FAILURE
     parsed = parse_feed(
         response.body,
@@ -49,12 +51,18 @@ def _audit_feed(
     deadline.remaining()
     result = Disposition.WARNING if parsed.warnings else Disposition.COMPLETE
     for code in sorted({code for code, _ in parsed.warnings}):
-        report.add("feeds", "warning", code, choices[0].prefix)
+        report.add("feeds", "warning", code, choices[0].prefix, work_id=choices[0].url)
     for choice in choices:
         deadline.remaining()
         # Ignore out-of-registration rows; never require candidate membership.
         if choice.delegated and not _has_in_scope_data(choice, parsed, deadline):
-            report.add("feeds", "warning", "delegated-feed-has-no-in-scope-data", choice.prefix)
+            report.add(
+                "feeds",
+                "warning",
+                "delegated-feed-has-no-in-scope-data",
+                choice.prefix,
+                work_id=choice.url,
+            )
             result = Disposition.WARNING
     return result
 
@@ -66,11 +74,11 @@ def _evaluate_feed(
     try:
         result = _audit_feed(choices, transport, deadline, report)
     except InputError as exc:
-        report.add("feeds", exc.severity, "fetched-" + exc.code, choices[0].prefix)
+        report.add("feeds", exc.severity, "fetched-" + exc.code, choices[0].prefix, work_id=url)
         if exc.severity == "failure":
             report.evaluate("feeds", url, Disposition.FAILURE)
     except FetchError as exc:
-        report.add("feeds", "incomplete", exc.code, choices[0].prefix)
+        report.add("feeds", "incomplete", exc.code, choices[0].prefix, work_id=url)
     else:
         report.evaluate("feeds", url, result)
 
@@ -119,8 +127,12 @@ def _audit_observations(
         report.skip("rpki", StageReason.BGP_UNAVAILABLE)
         return None
     origins = tuple(dict.fromkeys(observed.prefixes))
-    report.record_origins(origins)
-    report.observations = observed.evidence.document()
+    try:
+        report.record_observation(observed.evidence, origins)
+    except ValueError:
+        report.add("bgp", "incomplete", "malformed-bgp-observation")
+        report.skip("rpki", StageReason.BGP_UNAVAILABLE)
+        return None
     report.evaluate("bgp", "snapshot", Disposition.COMPLETE if origins else Disposition.WARNING)
     report.finish("bgp")
     if not origins:

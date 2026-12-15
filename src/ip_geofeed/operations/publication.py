@@ -15,14 +15,13 @@ from ip_geofeed.domain.networks import Network
 from ip_geofeed.domain.policy import Policy
 from ip_geofeed.domain.reports import (
     PUBLICATION_WINDOW,
-    REPORT_EXIT,
     SHA,
     STAGES,
     Report,
     ReportMode,
     StageReason,
 )
-from ip_geofeed.evidence.encoding import serialise_report
+from ip_geofeed.evidence.encoding import finalise_report
 from ip_geofeed.geofeed.files import (
     POLICY_PATH,
     load_policy,
@@ -223,6 +222,6 @@ def main(mode: ReportMode, argv: list[str]) -> int:
         candidate = _local_input(mode, args, budget, report)
         if candidate is not None:
             _run_checks(mode, args, candidate, budget, report, current)
-    raw, outcome = serialise_report(report.snapshot())
-    print(raw)
-    return REPORT_EXIT[outcome]
+    final = finalise_report(report.snapshot())
+    print(final.text)
+    return final.exit_status

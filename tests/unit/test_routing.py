@@ -12,6 +12,7 @@ from ip_geofeed.authority.routing import fetch_irr_routes
 from ip_geofeed.domain.networks import Network, Span, network
 from ip_geofeed.domain.policy import Policy
 from ip_geofeed.domain.reports import Report
+from ip_geofeed.evidence.encoding import finalise_report
 from ip_geofeed.geofeed.parser import Feed
 from ip_geofeed.networking.deadlines import FetchError
 from ip_geofeed.networking.transport import Response
@@ -233,7 +234,7 @@ class RoutingCorroborationTests(unittest.TestCase):
                     too_long = roa(block, ASN, maximum)
                     vrps = (foreign, too_long) if label == "invalid_asn" else (too_long, foreign)
                     report = audit_route(self.timer, route, validation(route, label, *vrps))
-                    self.assertEqual(report.outcome, "failure")
+                    self.assertEqual(finalise_report(report.snapshot()).outcome, "failure")
                     self.assertEqual(report.stages["rpki"].state, "complete")
                     self.assertEqual(report.stages["rpki"].work.evaluated, 1)
                     self.assertEqual(

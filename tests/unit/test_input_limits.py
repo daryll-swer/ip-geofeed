@@ -20,7 +20,7 @@ from ip_geofeed.geofeed.parser import Feed, Location
 from ip_geofeed.geofeed.scope import required_prefixes
 from ip_geofeed.networking.deadlines import Deadline, FetchError
 from ip_geofeed.networking.transport import Transport
-from tests.support.fixtures import Timer
+from tests.support.fixtures import Timer, fixture_document
 
 CLI = Path(__file__).resolve().parents[2] / "geofeed"
 CANDIDATE = b"8.8.8.0/24,US,US-CA,Current,0007\r\n"
@@ -272,5 +272,7 @@ class AuthorityLimitTests(unittest.TestCase):
         )
         self.assertEqual(result.urls, {MANAGED})
         self.assertEqual(report.execution("authority").work, Work(2, 2, 1))
-        self.assertEqual(report.document()["discovery"], {"selected_urls": 1, "managed_urls": 1})
+        self.assertEqual(
+            fixture_document(report)["discovery"], {"selected_urls": 1, "managed_urls": 1}
+        )
         evidence.corroborate.assert_called_once()

@@ -4,23 +4,33 @@ import json
 from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
-from ip_geofeed.domain.obligations import InputObligations
+from ip_geofeed.domain.execution import Disposition
+from ip_geofeed.domain.networks import Span, network
+from ip_geofeed.domain.obligations import CellWitness, InputObligations, cover
 from ip_geofeed.domain.observations import EvaluationWindow, ObservationEvidence
 from ip_geofeed.domain.reports import (
+    FINDING_LIMIT,
+    MAX_FINDINGS,
+    REPORT_VERSION,
     STAGES,
+    Finding,
     Report,
+    ReportDraft,
     ReportMode,
+    ReportOutcome,
     ReportSeverity,
-    ReportSnapshot,
     ReportStage,
     RunBinding,
     StageReason,
+    StageState,
 )
-from ip_geofeed.evidence.encoding import serialise_report
+from ip_geofeed.domain.retention import discard_optional
+from ip_geofeed.evidence.encoding import finalise_report
 from ip_geofeed.github.issues import Current, IssueAction, Issues, update
 from ip_geofeed.github.reporting import decode_report, render_issue_lines
 from ip_geofeed.networking.deadlines import Clock, Deadline
 from ip_geofeed.networking.transport import Response
+from tests.reference import execution
 from tests.support.wire import MANAGED_OBLIGATIONS, encode
 
 OBSERVATION_TIME = datetime(2026, 11, 21, 16, tzinfo=UTC)
@@ -61,6 +71,35 @@ def complete_discovery(report: Report, selected: int = 1, managed: int = 1) -> N
     report.record_discovery(selected, managed)
 
 
+def projectable_report(mode: ReportMode, revision: str) -> Report:
+    """Build complete private work with actual origins, registration and URL identities."""
+    report = Report(mode, revision)
+    complete_work(report, "input")
+    if mode == "audit":
+        route = network("11.0.0.0/24")
+        report.record_observation(
+            ObservationEvidence(OBSERVATION_TIME, OBSERVATION_TIME, 1, 1, 1, 1), (route,)
+        )
+        complete_work(report, "bgp")
+        report.start("rpki", (route,))
+        report.attempt("rpki", route)
+        report.evaluate("rpki", route)
+        report.finish("rpki")
+    else:
+        complete_work(report, "currency")
+    scope = MANAGED_OBLIGATIONS
+    (part,) = scope.partitions
+    span = Span.of(part.prefix)
+    url = "https://managed.example/feed"
+    report.plan_authority(frozenset(scope.required_prefixes), scope.required_prefixes, scope=scope)
+    report.attempt("authority", part.prefix)
+    report.record_prefix(cover(part, (CellWitness(span, False, url, span),)), Disposition.COMPLETE)
+    report.finish("authority")
+    report.record_discovery(1, 1)
+    complete_work(report, "feeds" if mode == "audit" else "publication", url)
+    return report
+
+
 def stale_currency(report: Report) -> None:
     complete_work(report, "currency")
     report.supersede()
@@ -92,9 +131,12 @@ def report_fixture(
     complete_discovery(report)
     if mode == "audit":
         complete_work(report, "bgp")
-        report.observations = ObservationEvidence(
-            OBSERVATION_TIME - timedelta(hours=1), OBSERVATION_TIME, 4, 2, 3, 2
-        ).document()
+        report.record_observation(
+            ObservationEvidence(
+                OBSERVATION_TIME - timedelta(hours=1), OBSERVATION_TIME, 4, 2, 3, 2
+            ),
+            (network("11.0.0.0/24"), network("11.0.1.0/24")),
+        )
         if rpki:
             complete_work(report, "rpki", "route-one", "route-two")
         complete_work(report, "feeds")
@@ -108,14 +150,48 @@ def report_json(mode: ReportMode, revision: str, severity: ReportSeverity | None
     return serialise_fixture(report_fixture(mode, revision, severity))
 
 
-def serialise_fixture(report: Report | ReportSnapshot) -> str:
+def final_pair(draft: ReportDraft) -> tuple[str, ReportOutcome]:
+    """Read text and verdict from the same production finalisation."""
+    final = finalise_report(draft)
+    return final.text, final.outcome
+
+
+def fixture_document(report: Report | ReportDraft) -> dict[str, object]:
+    """Build an intentionally synthetic receiver input from the test's execution data."""
+    draft = report.snapshot() if isinstance(report, Report) else report
+    rows = list(draft.findings)
+    while len(rows) > MAX_FINDINGS:
+        if (removed := discard_optional(rows)) is None:
+            raise ValueError("fixture exceeds the finding limit")
+        marker = Finding(removed.stage, "incomplete", FINDING_LIMIT)
+        if removed.severity != "info" and marker not in rows:
+            rows.append(marker)
+    states = {stage: progress.state for stage, progress in draft.stages}
+    verdict = execution.outcome(
+        (finding.severity for finding in rows),
+        unresolved=[stage for stage, state in states.items() if state == StageState.INCOMPLETE],
+        stale=StageState.SUPERSEDED in states.values(),
+    )
+    return {
+        "version": REPORT_VERSION,
+        "mode": draft.mode,
+        "revision": draft.revision,
+        "outcome": verdict,
+        "stages": {stage: progress.document() for stage, progress in draft.stages},
+        "findings": [row.document() for row in rows],
+        "observations": draft.observations.document() if draft.observations is not None else {},
+        "discovery": draft.discovery.document() if draft.discovery is not None else None,
+    }
+
+
+def serialise_fixture(report: Report | ReportDraft) -> str:
     """Use the producer only for real proofs; otherwise encode a synthetic wire example."""
     snapshot = report.snapshot() if isinstance(report, Report) else report
-    if snapshot.source.scope is not None or snapshot.source.observed is not None:
-        return serialise_report(snapshot)[0]
-    document = snapshot.document()
+    if snapshot.source.scope is not None:
+        return finalise_report(snapshot).text
+    document = fixture_document(snapshot)
     if (
-        snapshot.outcome != "superseded"
+        document["outcome"] != "superseded"
         and snapshot.discovery is None
         and dict(snapshot.stages)["authority"].work.evaluated
     ):

@@ -10,7 +10,8 @@ from unittest.mock import MagicMock, Mock, patch
 
 from ip_geofeed.authority.discovery import Discovery, Selection
 from ip_geofeed.domain.networks import Span, network
-from ip_geofeed.domain.reports import REPORT_EXIT, Report, ReportMode, ReportStage, Work
+from ip_geofeed.domain.reports import Report, ReportMode, ReportStage, Work
+from ip_geofeed.evidence.encoding import finalise_report
 from ip_geofeed.github.client import ApiError, GitHubAPI, Operation
 from ip_geofeed.github.reporting import validate_report
 from ip_geofeed.networking.addresses import dial, resolve, url_target
@@ -373,7 +374,7 @@ class TransportTests(unittest.TestCase):
         raw = serialise_fixture(report)
         self.assertEqual(json.loads(raw)["version"], 4)
         self.assertEqual(validate_report(raw, "audit", REVISION), "incomplete")
-        self.assertEqual(REPORT_EXIT[report.outcome], 2)
+        self.assertEqual(finalise_report(report.snapshot()).exit_status, 2)
         self.assertEqual(report.findings[0]["code"], "unsafe-https-url")
         self.assertNotIn("diagnostic-marker", raw)
 
@@ -408,7 +409,7 @@ class TransportTests(unittest.TestCase):
         raw = serialise_fixture(report)
         self.assertEqual(json.loads(raw)["version"], 4)
         self.assertEqual(validate_report(raw, "publication", REVISION), "incomplete")
-        self.assertEqual(REPORT_EXIT[report.outcome], 2)
+        self.assertEqual(finalise_report(report.snapshot()).exit_status, 2)
         self.assertEqual(
             report.findings,
             ({"stage": "publication", "severity": "incomplete", "code": "unsafe-https-url"},),
@@ -473,7 +474,7 @@ class TransportTests(unittest.TestCase):
                     expected,
                 )
                 self.assertEqual(validate_report(raw, mode, REVISION), "incomplete")
-                self.assertEqual(REPORT_EXIT[report.outcome], 2)
+                self.assertEqual(finalise_report(report.snapshot()).exit_status, 2)
 
     def test_conditional_hit_and_transient_retry_budget(self) -> None:
         client = Transport()

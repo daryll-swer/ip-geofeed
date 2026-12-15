@@ -15,7 +15,12 @@ from ip_geofeed.domain.reports import (
     StageReason,
 )
 from ip_geofeed.runtime import STRICT_FLAGS
-from tests.support.fixtures import complete_discovery, complete_work, serialise_fixture
+from tests.support.fixtures import (
+    complete_discovery,
+    complete_work,
+    fixture_document,
+    serialise_fixture,
+)
 from tests.support.live import (
     _CURRENT_RECEIPT,
     _STALE_RECEIPT,
@@ -139,7 +144,7 @@ class LiveChecksTests(LiveChecksFixture):
         report.start("currency", ("head",))
         report.attempt("currency", "head")
         report.add("currency", "incomplete", "main-reference-unavailable")
-        publication = line(report.document())
+        publication = line(fixture_document(report))
         self.reply("audit", audit)
         self.reply("verify-publication", publication, status=2)
         self.reference_mode("unavailable")
@@ -166,7 +171,7 @@ class LiveChecksTests(LiveChecksFixture):
         complete_discovery(report, 0, 0)
         report.add("authority", "failure", "leased-reference-missing", network("8.8.8.0/24"))
         report.skip("publication", StageReason.AUTHORITY_BLOCKED)
-        publication = line(report.document())
+        publication = line(fixture_document(report))
         self.reply("audit", audit)
         self.reply("verify-publication", publication, status=1)
         self.reference_mode("blocked")

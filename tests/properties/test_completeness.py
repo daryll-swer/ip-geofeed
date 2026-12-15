@@ -5,10 +5,28 @@ import unittest
 from itertools import product
 from unittest.mock import Mock
 
-from ip_geofeed.domain.reports import Report, ReportMode, ReportStage, StageReason
+from ip_geofeed.domain.networks import network
+from ip_geofeed.domain.observations import ObservationEvidence
+from ip_geofeed.domain.reports import (
+    Execution,
+    Report,
+    ReportMode,
+    ReportStage,
+    StageReason,
+    StageState,
+    Work,
+)
+from ip_geofeed.evidence.encoding import finalise_report
 from ip_geofeed.github.issues import TrackingIssue
 from ip_geofeed.github.reporting import validate_report
-from tests.support.fixtures import issue_lines, reconcile_fixture, report_window, serialise_fixture
+from tests.support.fixtures import (
+    complete_work,
+    issue_lines,
+    projectable_report,
+    reconcile_fixture,
+    report_window,
+    serialise_fixture,
+)
 from tests.support.wire import OBLIGATIONS, encode
 from tools import live_checks
 
@@ -94,7 +112,10 @@ def produce(
             break
         report.finish(stage)
         if stage == "bgp" and interrupted != "bgp":
-            report.observations = OBSERVED.copy()
+            report.record_observation(
+                ObservationEvidence.from_document(dict(OBSERVED)),
+                tuple(network(f"11.0.{i}.0/24") for i in range(7)),
+            )
         if stage == "authority":
             if interrupted == "authority":
                 break
@@ -114,7 +135,7 @@ class ProducerTests(unittest.TestCase):
                     before = waiting.execution(stage)
                     waiting.add(stage, "warning", "other-warning")
                     self.assertEqual(waiting.execution(stage), before)
-                    self.assertEqual(waiting.outcome, "incomplete")
+                    self.assertEqual(finalise_report(waiting.snapshot()).outcome, "incomplete")
                     failed = produce(mode)
                     failed.add(
                         "feeds" if mode == "audit" else "publication",
@@ -122,7 +143,9 @@ class ProducerTests(unittest.TestCase):
                         "feed-http-status" if mode == "audit" else "publication-http-status",
                     )
                     failed.add(stage, "warning", "other-warning")
-                    self.assertEqual(failed.outcome, "failure")
+                    self.assertTrue(
+                        failed.has_failure("feeds" if mode == "audit" else "publication")
+                    )
                     if stage == "bgp":
                         with self.assertRaises(ValueError):
                             validate_report(serialise_fixture(failed), mode, REVISION)
@@ -139,7 +162,7 @@ class ProducerTests(unittest.TestCase):
                     evidence = report.execution(stage)
                     self.assertEqual(evidence.work.evaluated, required[stage])
                     self.assertEqual(evidence.reason, "work-unfinished")
-                    self.assertEqual(report.outcome, "incomplete")
+                    self.assertEqual(finalise_report(report.snapshot()).outcome, "incomplete")
                     raw = serialise_fixture(report)
                     self.assertEqual(validate_report(raw, mode, REVISION), "incomplete")
                     self.assertEqual(
@@ -160,8 +183,14 @@ class ProducerTests(unittest.TestCase):
             with self.subTest(stage=stage):
                 report = produce(mode)
                 if stage == "rpki":
-                    report.reset(stage)
-                    report.observations.update(prefixes=0, matching_paths=0)
+                    report.reset("bgp")
+                    report.record_observation(
+                        ObservationEvidence.from_document(
+                            {**OBSERVED, "prefixes": 0, "matching_paths": 0}
+                        ),
+                        (),
+                    )
+                    complete_work(report, "bgp")
                 else:
                     report.reset("authority")
                     report.start("authority", (0,))
@@ -170,9 +199,18 @@ class ProducerTests(unittest.TestCase):
                     report.finish("authority")
                     report.record_discovery(0 if stage == "feeds" else 3, 0)
                 report.skip(stage, StageReason(reason))
-                self.assertEqual(report.outcome, "incomplete")
+                self.assertEqual(
+                    report.execution(stage),
+                    Execution(
+                        StageState.INCOMPLETE, StageReason.WORK_SCOPE_MISMATCH, Work(None, 0, 0)
+                    ),
+                )
+                self.assertEqual(finalise_report(report.snapshot()).outcome, "incomplete")
                 report.add(source, "warning", code)
-                self.assertEqual(report.outcome, "warning")
+                self.assertEqual(
+                    report.execution(stage),
+                    Execution(StageState.SKIPPED, StageReason(reason), Work(0, 0, 0)),
+                )
                 self.assertEqual(
                     validate_report(serialise_fixture(report), mode, REVISION), "warning"
                 )
@@ -184,16 +222,18 @@ class ProducerTests(unittest.TestCase):
 
     def test_each_interruption_survives_other_findings(self) -> None:
         for mode, required in REQUIRED.items():
-            self.assertEqual(produce(mode).outcome, "pass")
+            self.assertEqual(
+                validate_report(serialise_fixture(produce(mode)), mode, REVISION), "pass"
+            )
             for stage, count in required.items():
                 for stop in range(count):
                     with self.subTest(mode=mode, stage=stage, evaluated=stop):
                         report = produce(mode, stage, stop)
-                        self.assertEqual(report.outcome, "incomplete")
+                        self.assertEqual(finalise_report(report.snapshot()).outcome, "incomplete")
                         report.add("input", "warning", "input-warning")
-                        self.assertEqual(report.outcome, "incomplete")
+                        self.assertEqual(finalise_report(report.snapshot()).outcome, "incomplete")
                         report.add("authority", "failure", "lease-does-not-cover-row")
-                        self.assertEqual(report.outcome, "incomplete")
+                        self.assertEqual(finalise_report(report.snapshot()).outcome, "incomplete")
                         self.assertIn("lease-does-not-cover-row", serialise_fixture(report))
 
     def test_shrinking_scope_and_repeating_work_cannot_hide_an_omission(self) -> None:
@@ -205,7 +245,7 @@ class ProducerTests(unittest.TestCase):
         for mode, stage in cases:
             with self.subTest(mode=mode, stage=stage):
                 reduced = produce(mode, stage, 1, shrink=True)
-                self.assertEqual(reduced.outcome, "incomplete")
+                self.assertEqual(finalise_report(reduced.snapshot()).outcome, "incomplete")
                 self.assertEqual(
                     validate_report(serialise_fixture(reduced), mode, REVISION), "incomplete"
                 )
@@ -215,22 +255,24 @@ class ProducerTests(unittest.TestCase):
                     report.attempt(stage, 0)
                     report.evaluate(stage, 0)
                 self.assertEqual(report.execution(stage), before)
-                self.assertEqual(report.outcome, "incomplete")
+                self.assertEqual(finalise_report(report.snapshot()).outcome, "incomplete")
 
     def test_snapshot_survives_later_unknown_work_and_refresh(self) -> None:
         for mode in REQUIRED:
             with self.subTest(mode=mode):
-                report = produce(mode)
+                report = projectable_report(mode, REVISION)
                 snapshot = report.snapshot()
-                original = serialise_fixture(snapshot)
+                original = finalise_report(snapshot)
+                self.assertEqual(original.outcome, "pass")
+                self.assertIsNotNone(original.receipts)
                 with self.assertRaisesRegex(ValueError, "terminal work"):
                     report.attempt("authority", "not-in-plan")
-                self.assertEqual(report.outcome, "pass")
+                self.assertEqual(finalise_report(report.snapshot()), original)
                 report.reset("authority")
-                self.assertEqual(report.outcome, "incomplete")
-                self.assertIsNone(report.document()["discovery"])
-                self.assertEqual(serialise_fixture(snapshot), original)
-                self.assertEqual(validate_report(original, mode, REVISION), "pass")
+                self.assertEqual(finalise_report(report.snapshot()).outcome, "incomplete")
+                self.assertIsNone(report.snapshot().discovery)
+                self.assertEqual(finalise_report(snapshot), original)
+                self.assertEqual(validate_report(original.text, mode, REVISION), "pass")
 
 
 class CompletenessTests(unittest.TestCase):

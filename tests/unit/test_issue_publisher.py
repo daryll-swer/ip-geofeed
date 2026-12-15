@@ -23,6 +23,7 @@ from ip_geofeed.networking.transport import Response
 from tests.support.fixtures import (
     TEST_RUN,
     bind_fixture,
+    fixture_document,
     reconcile_fixture,
     report_fixture,
     report_json,
@@ -675,7 +676,7 @@ class PublisherTests(PublisherFixture):
 
         self.exchange.side_effect = exchange
         current = Mock(return_value=report_window())
-        raw = json.dumps(report.document())
+        raw = json.dumps(fixture_document(report))
         self.assertEqual(
             reconcile_fixture(self.issues, current, raw, self.publication, REVISION), "updated"
         )
@@ -684,7 +685,9 @@ class PublisherTests(PublisherFixture):
         for rows in permutations(report.findings):
             for findings in (rows, (*rows, rows[0])):
                 with self.subTest(findings=findings):
-                    audit = json.dumps(dict(report.document(), findings=findings), sort_keys=True)
+                    audit = json.dumps(
+                        dict(fixture_document(report), findings=findings), sort_keys=True
+                    )
                     self.exchange.reset_mock()
                     self.exchange.side_effect = [observed]
                     self.assertEqual(
