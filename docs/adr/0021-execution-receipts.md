@@ -48,6 +48,23 @@ Allocate bounded attribution work across disconnected groups before
 searching. This preserves the global limit while preventing an early
 ambiguity from exhausting the budget for an unrelated operation.
 
+### Clarification: diagnostic provenance
+
+An unconstrained severity or subject can change the meaning of
+otherwise consistent receipts. For example, assigning the unsigned
+discovery notice to a specific prefix does not become valid just
+because that prefix exists. Supersede generic validation of known
+diagnostics with [operation-specific rules](../evidence-contract.md#recognised-diagnostics).
+Preserve the open v4 vocabulary for extensions under its existing
+constraints. Do not require optional informational notices to survive
+compaction. A recognised code cannot be used to assert an outcome
+that its operation cannot produce.
+
+Address capacity alone cannot justify a second result from one
+cached covering-lease lookup. Distinguish mutually exclusive outcomes
+from separate subranges, using the [operation identities](../evidence-contract.md#one-operation-one-interruption).
+This qualifies retained diagnostics; it adds no network checks.
+
 ## Size and failure behaviour
 
 Keep the [handoff limits](0008-live-reports.md). Separate Base64 fields

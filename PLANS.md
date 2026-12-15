@@ -21,9 +21,10 @@ counterexamples, not observed production incidents.
    input stops, URL groups and registration capacity.
 3. Verified [PR #32](https://github.com/daryll-swer/ip-geofeed/pull/32#issuecomment-7724971979) at `3ffb4d9`:
    one immutable verdict after receipt and retention checks.
-   Implemented before receiver refactoring: classify missing references
+   Verified [PR #33](https://github.com/daryll-swer/ip-geofeed/pull/33#issuecomment-7725177262) at `061364c`:
+   classify missing references
    from the current registration cell, not previous lease lookups.
-   Then bind recognised diagnostic families to the correct operation,
+   Candidate: bind recognised diagnostic families to the correct operation,
    severity and subject without closing the v4 extension vocabulary.
 4. Separate receiver responsibilities without changing accepted cases.
 5. Exercise the contract across layers against an independent oracle.
@@ -125,9 +126,90 @@ The production impact of these synthetic layouts is unknown.
 
 Strict local checks passed: 621 tests (619 retained), 4,977/5,423
 statements, 23 unchanged advisory production Any diagnostics.
-Next: verify protected CI and both production workflows for the cell
-fix, then address the recognised diagnostic families.
-Do not change the v4 wire contract, CLI, policy, feed or network scope.
+The accepted #33 tree matched the reviewed candidate. Both workflows
+passed. Both reports matched the publisher handoff, both public CSVs
+matched the Git blob and the issue remained unchanged. Rechecked the
+registration cases and 1,305 altered examples on the accepted revision.
+
+Recognised diagnostics: on the #33 base, adding
+a candidate prefix to the report-wide signature notice still led to a
+simulated closure in 54/54 in-scope label variants. Preserve the six
+unlabelled controls and reject the six out-of-scope variants. Inspect
+severity, operation, public subject and eligibility together. Keep
+optional information optional and preserve unknown v4 extension codes.
+These synthetic mutations do not show a live closure or missing lookup.
+
+Check joint attribution, not just individual codes. Two competing
+transport stops for one ASN, registered prefix, BGP observation, route
+or revision guard reached simulated issue text in 21 cases. Spare
+addresses could also conceal contradictory covering-lease diagnoses.
+Test an independent child and valid IRR support plus a missing reference.
+For the shared RPKI cache, test a covering NotFound, a disjoint
+NotFound and an observed exact match with interrupted evaluation.
+
+Review found three related defects on intermediate candidates:
+
+- Counting codes instead of distinct attempts allowed denials to
+  borrow completed queries. Test several labels across roles and
+  require an eligible covering route on the same hidden query.
+- Treating a note as proof of selection ignored completed queries
+  with no selected feed. Check aggregate evidence when policy is
+  missing; preserve earlier notes when a query was interrupted.
+- Searching unrelated contributors together lost seven independent
+  findings at eight queries. Nine opaque interruptions with only
+  one pending slot could also hide 24 independent denials. In the
+  anonymous receipt path, 28/56 simulated updates lost independent
+  detail. Vary the attempted and pending bounds separately and force
+  exhaustion. Check log and issue contents, not just status.
+  Mixing named and opaque interruptions reproduced a further 38/54
+  losses per mode. Test for a spare eligible receipt before searching,
+  then substitute a clean completion: it cannot support a denial.
+  On the policy-bound path, 16/24 conflicting report pairs also
+  lost interruptions from separate delegated queries. Compare with
+  compatible lease answers and retain the unrelated details.
+  With receipts removed, varying the attempt count reproduced 48
+  losses in 144 paired handoffs. Occupied queries can still support
+  compatible details. A forced zero search budget should not erase
+  evidence already established by these bounds.
+
+When the receipt count differed from trusted scope, a simulated
+update could show both a managed denial and a delegated miss from
+disjoint ranges with just one eligible failure. The publisher still
+blocked recovery. Test simultaneous query and receipt eligibility
+in both mismatch directions; compare a query spanning both classes,
+two supporting receipts and an unrelated finding.
+Adding one unattempted receipt to a case with competing lease
+answers reproduced 14/24 further losses on an intermediate
+candidate. Test that independent interruptions still survive. A
+feasible group already establishes feasibility for all its subsets.
+
+Local checks for this **candidate** (not a hosted release):
+- Both validation commands succeeded; strict checks passed 676 tests
+  (621 retained), 5791/6243 statements. Production advisory diagnostics
+  remained at 23. No workflow, data, policy or dependency changes.
+- Repeated 3,825 named/hidden combinations, 264 search-limit cases,
+  234 missing-policy assignments and 5,010 small hidden-query
+  cases. Checked all non-empty subsets of eight opaque diagnoses
+  on small receiptless scopes (62,475 comparisons), 144 paired
+  handoffs with varying attempts and 146,475 small URL-group
+  assignments. Reversed order and checked the retained details,
+  not just the outcome. Disabled 61 guards in isolated experiments;
+  each failed its targeted check with a passing unmodified control.
+- With mismatched query and receipt counts, an independent model
+  agreed on 5,417/5,420 cases. The other three withheld details
+  as unverified at the search limit. None admitted unsupported detail.
+  A separate in-memory experiment with a larger budget matched
+  all 115 cases containing all 13 claims. Keep production limits:
+  these finite comparisons are not a proof for all reports.
+- Checked 9,935 small conflict patterns and 49,675 limited searches.
+  In the 16-interruption control with an extra unattempted receipt,
+  the search used 15 subsets and 86 placements, down from 256 and
+  2,246. All 48 paired handoffs preserved independent details.
+  In 2,880 helper-level comparisons, excluding covered work at the
+  cutoff removed 30 unnecessary deferrals with no extra probes.
+- Next: verify protected checks and the read-only audit on this
+  candidate. Check the accepted tree and both production workflows
+  before proceeding to the receiver refactor.
 
 Each step requires independent review, protected CI and production
 verification on its accepted revision before the next deployment.

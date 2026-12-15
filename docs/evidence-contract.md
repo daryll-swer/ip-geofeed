@@ -300,6 +300,193 @@ counts, JSON, the CSV or a copy of the other set. On complete RPKI
 work both commitments must match. A missing snapshot is different
 from the digest of an empty set.
 
+## Recognised diagnostics
+
+First check **what can emit the code**, then **which recorded work
+could support it**. A well-formed code, matching work totals and a
+matching exit status are not sufficient. The adapter and publisher
+must apply these checks independently to their own inputs.
+
+| Source | Permitted interpretation | Counterexample |
+| --- | --- | --- |
+| Local parsing | Fatal input errors stop admission; resource limits leave it incomplete. Advisories follow successful admission. | A fetched CSV failure on local input |
+| Selected body | A fatal `fetched-` CSV error fails the fetch. A parser limit interrupts it. | An invalid prefix as a warning |
+| Managed body | A fatal `managed-` CSV error is a failure. A diagnostic limit after proven divergence can accompany the mismatch as a warning. | A limit asserted as a conclusive parse failure |
+| Line endings | LF-only warnings need an independently published body. A CRLF requirement needs a managed one. | Charging a managed parser error to a delegated-only group |
+| Registry note | The unsigned-discovery notice describes the operation. Binding and lease notes concern registrations. | Attaching a valid candidate prefix to the operation-wide notice |
+| Request | A transport interruption belongs to an operation capable of making that request. | A DNS timeout as a parser warning |
+| Deadline | Distinguish an interruption from a diagnostic warning after a conclusive byte comparison. | A post-comparison warning with no supporting mismatch or permitted detail loss |
+
+Check the **whole group**, not just the label on a finding. Treat a
+URL used by any managed reference as managed for line endings.
+Check an aggregate and delegated child separately. Test a named
+subject, a forbidden subject, a genuinely opaque claim and a spare
+eligible group. Never infer a common identity from redaction.
+
+Omitting optional information is not the same as making an impossible
+claim. Mutate a single notice in either or both otherwise passing
+reports. Check the exit and adapter, then independently submit the
+altered wire examples to the publisher with a simulated issue client.
+No malformed claim may authorise closure. Retain positive controls.
+
+Recognise exact codes and supported transformations, not every string
+sharing a stem. Existing rules for unknown v4 extensions still apply.
+A syntactically valid extension cannot establish missing work, grant
+a skip or act as proof of an external observation.
+
+### One operation, one interruption
+
+Distinguish **separate attempts** from different explanations of how
+the **same attempt** stopped. A DNS failure and a TLS failure can
+describe two requests but cannot both terminate one lookup. Keep
+the evidence for other work. Deduplicate repeated messages and do not
+count an overall deadline or a retention marker as a second lookup.
+
+| Operation | Identity to check | Important distinction |
+| --- | --- | --- |
+| Snapshot | One audit BGP observation | No response is not an empty table |
+| Origin | One distinct observed route | A single interruption differs from two compatible invalidity reasons |
+| Registration | One initial ASN lookup, then one query per required prefix | Earlier cells can have conclusive diagnoses before the query stops |
+| Revision | Latest guard in the publication report | Do not combine it with an earlier guard or the separate sweep-start exchange |
+| Download | URL group, not the finding's prefix alone | Different groups can serve the same prefix |
+
+Within one named registration query the most-specific span covering
+the entire prefix is unique. If it needs a lease check, discovery
+reuses that result. Spare registration cells do not permit another
+covering-lease answer. Invalid, no route, missing IRR evidence and
+unavailability are alternatives, not cumulative reasons. IRR support
+can coexist with a missing reference: authorisation precedes selection.
+A narrower third-party child can independently fail to cover the row.
+An empty audit snapshot cannot demonstrate a NotFound observation.
+Publication does not expose its private routing snapshot.
+
+In an audit, `lease-no-irr` requires an eligible observed route
+with a NotFound result. The audit reuses conclusive RPKI answers.
+If complete work with matching receipts reports no NotFound and
+there is no relevant loss of RPKI detail, dispute this lease claim.
+For a named query, a disjoint or opposite-family NotFound cannot
+support it. An established complete set of observed identities
+without a covering route rules it out even after an interruption.
+A failure to obtain a result is not cached: the later lease check
+can succeed after an interruption. Do not apply the cache inference
+to missing receipts or invent an individual route from the digests.
+
+An exact observed route fits every covering lease for the query.
+It excludes `lease-no-route` even if the first lookup timed out.
+An established exact invalid result also excludes both `lease-no-irr`
+and IRR fallback. A less-specific route may extend outside the lease;
+do not infer eligibility merely from containment.
+
+Use named and redacted examples, vary the number of pending queries,
+and test both orders. A missing public label alone does not establish
+one shared identity. Do not infer a private registrant, URL, or
+unreported route from a commitment.
+
+Redaction does not create work. Zero attempted registrations exclude
+both the binding and IRR notes, even without receipts. An interrupted
+query may have already earned either note. Rule out individually
+impossible contributors before looking for competing answers.
+For hidden managed queries, count distinct **eligible** results.
+One failed query plus one successful query cannot explain two
+different lease denials. A denial needs a failed or interrupted
+query; an unavailable lease check needs an interrupted one.
+If every established observed route is conclusively invalid, a
+loss marker cannot supply a NotFound even for a hidden query.
+
+Apply the attempt bound across registration roles, not once per
+code. A denial for A and a binding note for B require at least two
+attempted queries, even without receipts. Earlier cell evidence and
+a later interruption on A can use the same query. Exclude the ASN
+lookup, aggregate collision, signature notice, retention markers and
+unattributed stage deadlines from this demand.
+
+For a hidden `lease-no-irr` claim, check whether any eligible hidden
+managed query could have a covering NotFound. A route covering only
+a successful query is not evidence for a denial on a different one.
+Do not reveal the candidate identities, or infer disjointness from
+missing scope or incomplete routing identities.
+
+For a **completed** registration query, a WHOIS binding note or a
+missing RDAP media type requires a selection recorded for that query.
+A selection on another prefix does not count. An interrupted query
+can emit either note before committing its selections. Do not infer
+absence from missing receipts or apply this rule to IRR support:
+lease authorisation can succeed even when no reference is found.
+
+Apply the attempted and pending bounds even when policy evidence is
+unavailable. Do not invent a classification for an unknown scope.
+If the available work can support the named and hidden queries
+independently, a conflict in one set cannot suppress the other.
+Reserve bounded search for genuinely competing claims. Exhaustion
+means unresolved attribution, not a proven contradiction.
+
+Two limits can interact. Nine transport stops with only one pending
+query cannot require nine additional attempts from unrelated queries.
+Test the same diagnoses with another pending slot: that can make the
+attempt bound relevant. Vary both counts independently.
+
+Missing policy prevents binding a receipt index to an accepted
+prefix. It does not erase the recorded outcomes. In particular, a
+media-type warning needs an interrupted query or a selection on
+a query that could have warned. A selection on a clean completion
+and a failure with no selection do not supply that combination.
+Test these cases with the policy, without it and without receipts.
+Never use anonymous support to authorise recovery.
+
+For bounded searches, group indistinguishable redacted claims by
+their role and which results could support them. Keep the original
+diagnoses. Two different stops still require two pending queries;
+two compatible notes can share a contributor. A repeated copy of
+one finding is not a new claim. Apply these rules with bound,
+anonymous and missing receipts. Test a burst of stops alongside an
+independent denial, reversing the order and varying pending capacity.
+
+Before searching, check whether adding a claim can make an otherwise
+feasible assignment impossible. For example, a set of interruptions
+can use only pending queries. Alternative explanations
+for those interruptions cannot occupy a completed failure. Count
+distinct named contributors once; consider all compatible constraints
+on the same name. A spare eligible receipt can establish independence.
+Not finding a spare does not establish a contradiction. Keep a
+bounded search for the remaining competing claims.
+
+Apply the same test with policy-bound receipts. For example, a
+conflict between lease answers on a managed query cannot displace
+interruptions supported by separate delegated queries. Without
+receipts, eligible prefixes alone do not prove enough attempts:
+repeat the test with one fewer attempted query.
+
+An occupied query is not necessarily unavailable. An ordinary
+transport interruption may follow earlier compatible evidence on
+the same query. With 16 such interruptions and a prior lease
+diagnosis, 16 attempted queries can be sufficient, provided that
+all 16 could have stopped and the lease has an eligible contributor.
+Fifteen attempts cannot explain all 16 stops. Check attempt and
+pending capacity even when the earlier finding needs no new query.
+
+When receipt and accepted prefix counts differ, recovery is already
+blocked. A receipt position no longer identifies a trusted prefix.
+Both constraints still apply to public detail: require a **common
+assignment** of retained diagnoses to eligible queries and anonymous
+receipts. A separate witness for each constraint is insufficient.
+For example, a managed denial and a delegated miss on disjoint
+queries need two negative or interrupted contributors. One failed
+receipt and one clean completion cannot support both. Compare an
+aggregate with both policy classes: a common query can be possible.
+Do not claim which private query supplied an anonymous result.
+
+For anonymous receipts, test whether a whole group fits before
+checking smaller sets. Every subset of a feasible group also fits.
+When it does not fit, isolate a minimal conflict: removing any one
+contributor would make that conflict feasible. Check alternatives
+that could reveal other conflicts. Interchangeable claims still
+count separately when they need distinct attempts.
+
+Keep the limits of 256 subsets and 4,096 placement probes per
+registration assessment. An unfinished search is not proof of a
+minimal conflict. Withhold unresolved details without treating
+them as failures or removing established independent evidence.
+
 ## Terminal diagnostic compatibility
 
 A terminal claim describes how a particular operation ended. Check

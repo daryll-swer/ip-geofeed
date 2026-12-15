@@ -110,6 +110,18 @@ after rediscovery and check both limits: 100 findings and 32,703
 characters before stamping. Inspect the stamped line separately. Preserve
 supported failures; do not expose private work IDs in diagnostics.
 
+For [recognised findings](docs/evidence-contract.md#recognised-diagnostics),
+trace the return or exception to its actual reporting operation.
+Check transformed codes, severity, subject and group eligibility.
+Mutate the label on otherwise valid evidence in each mode and both
+together. Verify the simulated issue state, not just the decoder.
+For [interruption evidence](docs/evidence-contract.md#one-operation-one-interruption),
+distinguish repeated descriptions of one lookup from separate queries.
+Check the covering lease once per query even across multiple cells.
+For binding and media-type notes, compare completed and interrupted
+queries with no committed selection. At the search limit, check
+which supported siblings remain visible in both issue and log.
+
 For [terminal claims](docs/evidence-contract.md#terminal-diagnostic-compatibility)
 trace where the operation returns. Verify that simultaneous diagnoses
 fit the same run: one input stop, enough independent registration

@@ -85,6 +85,10 @@ Check [competing diagnoses](docs/evidence-contract.md#terminal-diagnostic-compat
 before acting on them: a shared feed is downloaded once per sweep, even
 if several prefixes refer to it. A status error and a byte mismatch
 cannot both describe that one response.
+Receivers check the source and severity of [recognised diagnostics](docs/evidence-contract.md#recognised-diagnostics).
+For example, an invalid prefix in a downloaded feed is a failure,
+not an interoperability warning.
+
 Rerunning the publisher alone cannot reuse older
 evidence. See the [verification strategy](docs/adr/0014-verification-strategy.md)
 for what the automated checks can and cannot establish.

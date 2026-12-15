@@ -9,19 +9,17 @@ from ip_geofeed.domain.findings import Finding
 from ip_geofeed.domain.networks import network
 from ip_geofeed.domain.observations import ObservationEvidence
 from ip_geofeed.evidence.encoding import prefix_commitment
+from ip_geofeed.evidence.finding_contracts import (
+    RPKI_OPAQUE_INTERRUPTS,
+    lookup_interruption,
+    named_stop_conflicts,
+)
 from ip_geofeed.evidence.receipts import Receipts
 
 _INVALID = frozenset({"rpki-invalid-asn", "rpki-invalid-length"})
 _TERMINAL_CLASSES = (frozenset({"rpki-not-found"}), _INVALID)
 # A stage deadline and retention markers are not claims about a lookup.
-_OPAQUE_INTERRUPTS = frozenset(
-    {
-        "network-io-unavailable",
-        "http-timeout",
-        "malformed-rpki-evidence",
-        "malformed-ripestat-envelope",
-    }
-)
+_OPAQUE_INTERRUPTS = RPKI_OPAQUE_INTERRUPTS | {"http-timeout"}  # Existing v4 extension.
 
 type Labels = frozenset[str]
 
@@ -56,12 +54,13 @@ class _Claims:
             interruptions,
             failed,
             interrupted,
-            (absent & invalid) | (failed & interrupted),
+            (absent & invalid) | (failed & interrupted) | named_stop_conflicts(interruptions),
         )
 
 
 @dataclass(frozen=True, slots=True)
 class _Commitments:
+    observed: Labels | None = None
     evaluated: Labels | None = None
     unobserved: Labels = frozenset()
     observation_mismatch: bool = False
@@ -122,7 +121,7 @@ def _commitments(
     else:
         unobserved = frozenset()
     return _Commitments(
-        evaluated, unobserved, observed is None and len(declared) == observations.prefixes
+        observed, evaluated, unobserved, observed is None and len(declared) == observations.prefixes
     )
 
 
@@ -167,15 +166,21 @@ def _opaque_failures_without_support(claims: _Claims, slots: _Slots) -> frozense
     return frozenset()
 
 
-def disputed_route_findings(
-    findings: tuple[Finding, ...],
-    work: Work,
-    observations: ObservationEvidence | None,
-    receipts: Receipts | None,
+def _opaque_stops_without_support(claims: _Claims, slots: _Slots) -> frozenset[Finding]:
+    compatible = {f.code for f in claims.interruptions if f.prefix in slots.supported}
+    remaining = frozenset(
+        f
+        for f in claims.interruptions
+        if f.prefix is None and lookup_interruption(f) and f.code not in compatible
+    )
+    if remaining and len(remaining) > slots.unnamed:
+        return remaining
+    return frozenset()
+
+
+def _disputed_route_findings(
+    claims: _Claims, work: Work, proof: _Commitments
 ) -> frozenset[Finding]:
-    """Find disputed detail without moving an established identity between slots."""
-    claims = _Claims.classify(findings)
-    proof = _commitments(claims, work, observations, receipts)
     evaluated = proof.evaluated if proof.evaluated is not None else frozenset()
     unevaluated = frozenset() if proof.evaluated is None else claims.failed - evaluated
 
@@ -209,6 +214,7 @@ def disputed_route_findings(
     return (
         frozenset(f for f in claims.failures if f.prefix in disputed_failures)
         | _opaque_failures_without_support(claims, evaluation_slots)
+        | _opaque_stops_without_support(claims, pending_slots)
         | frozenset(
             f
             for f in claims.interruptions
@@ -216,4 +222,27 @@ def disputed_route_findings(
             or (f.prefix is None and not opaque_pending_fits)
             or excess_pending
         )
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class RouteEvidence:
+    """Bounded public route evidence; None means the complete set is not known."""
+
+    observed: Labels | None = None
+    evaluated: Labels | None = None
+    disputed: frozenset[Finding] = frozenset()
+
+
+def route_evidence(
+    findings: tuple[Finding, ...],
+    work: Work,
+    observations: ObservationEvidence | None,
+    receipts: Receipts | None,
+) -> RouteEvidence:
+    """Resolve reported route cohorts once without reconstructing hidden identities."""
+    claims = _Claims.classify(findings)
+    proof = _commitments(claims, work, observations, receipts)
+    return RouteEvidence(
+        proof.observed, proof.evaluated, _disputed_route_findings(claims, work, proof)
     )

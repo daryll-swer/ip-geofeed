@@ -22,6 +22,64 @@ def _minimal_disputes(count: int, fits: Callable[[tuple[int, ...]], bool]) -> fr
     return frozenset().union(*failures)
 
 
+def registration_disputed(
+    claims: tuple[tuple[frozenset[int], str | None, bool], ...],
+    attempted: int,
+    pending: int,
+    *,
+    owners: tuple[str | None, ...] | None = None,
+    receipts: tuple[frozenset[int], ...] | None = None,
+) -> frozenset[int]:
+    """Enumerate fixture query assignments, independently of the receiver search."""
+
+    def fits(indices: tuple[int, ...]) -> bool:
+        for assignment in product(*(claims[i][0] for i in indices)):
+            if owners is not None and any(
+                (left == right) != (owners[i] == owners[j])
+                for (i, left), (j, right) in combinations(zip(indices, assignment, strict=True), 2)
+                if owners[i] is not None or owners[j] is not None
+            ):
+                continue
+            by_query: dict[int, list[tuple[str | None, bool]]] = {}
+            receipt_domains: dict[int, frozenset[int]] = {}
+            for i, query in zip(indices, assignment, strict=True):
+                _, lease, stops = claims[i]
+                by_query.setdefault(query, []).append((lease, stops))
+                if receipts is not None:
+                    receipt_domains[query] = receipt_domains.get(query, receipts[i]) & receipts[i]
+            if len(by_query) > attempted:
+                continue
+            if receipts is not None and not _fits(tuple(receipt_domains.values())):
+                continue
+            interruptions = [sum(stops for _, stops in outcomes) for outcomes in by_query.values()]
+            if any(count > 1 for count in interruptions) or sum(interruptions) > pending:
+                continue
+            leases = (
+                sorted(lease for lease, _ in outcomes if lease is not None)
+                for outcomes in by_query.values()
+            )
+            if all(outcomes == ["irr", "missing"] or len(outcomes) <= 1 for outcomes in leases):
+                return True
+        return False
+
+    return _minimal_disputes(len(claims), fits)
+
+
+def named_registration_disputed(
+    owners: tuple[int, ...], eligible: tuple[frozenset[int], ...]
+) -> frozenset[int]:
+    """Oracle for receipt slots without prefix binding; one query per named cohort."""
+
+    def fits(indices: tuple[int, ...]) -> bool:
+        domains: dict[int, frozenset[int]] = {}
+        for i in indices:
+            owner = owners[i]
+            domains[owner] = domains.get(owner, eligible[i]) & eligible[i]
+        return _fits(tuple(domains.values()))
+
+    return _minimal_disputes(len(owners), fits)
+
+
 def disputed(choices: tuple[frozenset[int], ...]) -> frozenset[int]:
     """Find claims in minimal impossible subsets without preferring one claimant."""
     return _minimal_disputes(

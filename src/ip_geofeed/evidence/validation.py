@@ -1,6 +1,6 @@
 """Independently verify untrusted execution evidence and accepted scope."""
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Literal, Self, cast
@@ -49,8 +49,24 @@ from ip_geofeed.evidence.encoding import (
     decode_receipts,
     prefix_commitment,
 )
+from ip_geofeed.evidence.finding_contracts import (
+    CSV_FATAL,
+    CSV_LIMITS,
+    REGISTRATION_NOTES,
+    recognised_finding_fits,
+    recognised_finding_progress,
+)
+from ip_geofeed.evidence.operation_findings import (
+    AuthorityQueries,
+    AuthorityQuery,
+    AuthoritySlot,
+    disputed_authority_operations,
+    disputed_observation_claims,
+    disputed_single_stops,
+    unconstrained_cover,
+)
 from ip_geofeed.evidence.receipts import Receipts
-from ip_geofeed.evidence.route_findings import disputed_route_findings
+from ip_geofeed.evidence.route_findings import RouteEvidence, route_evidence
 from ip_geofeed.evidence.terminal_findings import (
     TerminalDisputes,
     disputed_group_findings,
@@ -87,22 +103,15 @@ _MANAGED_MISSES = {
 }
 _MANAGED_FINDINGS = _MANAGED_MISSES | {"lease-evidence-unavailable", "lease-supported-by-apnic-irr"}
 _SELECTION_FINDINGS = {"plaintext-whois-url-binding", "rdap-geofeed-media-type-missing"}
-_AUTHORITY_INFO = {
-    "geofeed-signature-not-verified",
-    "plaintext-whois-url-binding",
-    "lease-supported-by-apnic-irr",
-}
-_UNREADABLE = {
+_AUTHORITY_INFO = REGISTRATION_NOTES | {"geofeed-signature-not-verified"}
+_UNREADABLE = CSV_LIMITS | {
     "accepted-feed-unavailable",
     "accepted-policy-unavailable",
     CANDIDATE_SCOPE_LIMIT,
-    "input-size-limit",
     "local-file-unavailable",
     "policy-entry-limit",
     "policy-nesting-limit",
     "policy-unavailable",
-    "record-size-limit",
-    "row-count-limit",
 }
 _REVISION_INPUT_CODES = {
     "accepted-feed-unavailable",
@@ -110,25 +119,11 @@ _REVISION_INPUT_CODES = {
     "candidate-not-accepted-revision",
     "policy-not-accepted-revision",
 }
-_INPUT_FAILURES = {
+_INPUT_FAILURES = CSV_FATAL | {
     CANDIDATE_DELEGATION_CONFLICT,
-    "bare-cr",
     "candidate-not-accepted-revision",
-    "control-character",
-    "duplicate-prefix",
-    "empty-feed",
-    "inconsistent-subdivision",
-    "invalid-country",
-    "invalid-csv",
     "invalid-policy",
-    "invalid-prefix",
-    "invalid-subdivision",
-    "invalid-utf8",
     "policy-not-accepted-revision",
-    "publication-requires-crlf",
-    "unknown-country",
-    "unknown-subdivision",
-    "utf8-bom",
 }
 _RESERVED_FINDINGS: dict[str, tuple[ReportStage, ReportSeverity]] = {
     OWNED_UNDISCOVERABLE: ("authority", "warning"),
@@ -142,14 +137,6 @@ _RESERVED_FINDINGS: dict[str, tuple[ReportStage, ReportSeverity]] = {
     "lease-invalid": ("authority", "failure"),
     "lease-no-irr": ("authority", "failure"),
     "lease-no-route": ("authority", "failure"),
-    "lease-evidence-unavailable": ("authority", "incomplete"),
-    "ambiguous-registry-boundaries": ("authority", "incomplete"),
-    "ambiguous-registry-reference": ("authority", "incomplete"),
-    "contradictory-rdap-registrants": ("authority", "incomplete"),
-    "rdap-whois-range-conflict": ("authority", "incomplete"),
-    "rdap-whois-reference-conflict": ("authority", "incomplete"),
-    "rdap-whois-registrant-conflict": ("authority", "incomplete"),
-    "whois-child-range-conflict": ("authority", "incomplete"),
     "rdap-geofeed-media-type-missing": ("authority", "warning"),
     "rpki-not-found": ("rpki", "failure"),
     "rpki-invalid-asn": ("rpki", "failure"),
@@ -157,10 +144,6 @@ _RESERVED_FINDINGS: dict[str, tuple[ReportStage, ReportSeverity]] = {
     "feed-http-status": ("feeds", "failure"),
     "publication-byte-mismatch": ("publication", "failure"),
     "publication-http-status": ("publication", "failure"),
-    "publication-final-check-unavailable": ("publication", "incomplete"),
-    CANDIDATE_DELEGATION_CONFLICT: ("input", "failure"),
-    "candidate-not-accepted-revision": ("input", "failure"),
-    "policy-not-accepted-revision": ("input", "failure"),
 }
 _SKIPS = {
     StageReason.INVALID_INPUT,
@@ -339,10 +322,12 @@ def _finding_code_fits(finding: Finding, mode: ReportMode) -> bool:
     if code in _INPUT_FAILURES:
         return (finding.stage, finding.severity, finding.prefix) == ("input", "failure", None)
     expected = _RESERVED_FINDINGS.get(code)
-    return expected is None or (finding.stage, finding.severity) == expected
+    if expected is not None:
+        return (finding.stage, finding.severity) == expected
+    return recognised_finding_fits(finding)
 
 
-def _check_finding(finding: Finding, mode: ReportMode, execution: Execution) -> None:
+def _check_finding(finding: Finding, execution: Execution) -> None:
     stage, severity, code, prefix = finding.stage, finding.severity, finding.code, finding.prefix
     identity = (stage, severity, prefix)
     state, work = execution.state, execution.work
@@ -373,7 +358,7 @@ def _check_finding(finding: Finding, mode: ReportMode, execution: Execution) -> 
     elif code == _RECEIPTS_UNAVAILABLE:
         valid = stage in {"authority", "bgp"} and severity == "incomplete" and prefix is None
     else:
-        valid = _ordinary_finding(finding, execution) and _finding_code_fits(finding, mode)
+        valid = _ordinary_finding(finding, execution)
     if not valid:
         raise ValueError
 
@@ -388,7 +373,9 @@ def _report_findings(
     for item in value:
         finding = _finding(item, stages)
         if finding not in seen:
-            _check_finding(finding, mode, stages[finding.stage])
+            if not _finding_code_fits(finding, mode):
+                raise ValueError
+            _check_finding(finding, stages[finding.stage])
             seen.add(finding)
             findings[finding.stage].append(finding)
     rpki = {finding.code for finding in findings.get("rpki", [])}
@@ -675,7 +662,7 @@ class DecodedReport:
     observations: ObservationEvidence | None
     discovery: DiscoveryCounts | None
     receipts: Receipts | None
-    disputed_routes: frozenset[Finding]
+    routes: RouteEvidence
 
 
 def _work_matches(states: tuple[Disposition, ...], work: Work) -> bool:
@@ -839,10 +826,10 @@ def decode_report(
     except KeyError, ValueError, OverflowError, RecursionError:
         raise ValueError("missing or invalid report") from None
     routing = stages.get("rpki")
-    disputed = (
-        disputed_route_findings(rows, routing.work, observation, receipts)
+    routes = (
+        route_evidence(rows, routing.work, observation, receipts)
         if routing is not None
-        else frozenset()
+        else RouteEvidence()
     )
     return DecodedReport(
         mode,
@@ -852,7 +839,7 @@ def decode_report(
         observation,
         counts,
         receipts,
-        disputed,
+        routes,
     )
 
 
@@ -879,7 +866,7 @@ type EvidenceProblem = ScopeProblem | Literal["missing-or-invalid-report"]
 
 def route_finding_problem(report: DecodedReport) -> RouteFindingProblem | None:
     """Identify disputed RPKI evidence independently of rendering and Git scope."""
-    return "rpki-finding-contradiction" if report.disputed_routes else None
+    return "rpki-finding-contradiction" if report.routes.disputed else None
 
 
 def terminal_finding_problem(
@@ -896,9 +883,15 @@ def _terminal_disputes(
     report: DecodedReport, obligations: InputObligations | None
 ) -> TerminalDisputes:
     inputs = disputed_input_findings(report.findings)
+    progress = frozenset(
+        finding
+        for finding in report.findings
+        if not recognised_finding_progress(finding, report.stages[finding.stage].work)
+    )
     feeds = report.mode == "audit"
     stage: ReportStage = "feeds" if feeds else "publication"
     labels: dict[str | None, int] | None = None
+    invalid: set[int] = set()
     receipts = report.receipts
     if receipts is not None and obligations is not None:
         partitions = _bound_partitions(receipts, obligations)
@@ -908,9 +901,96 @@ def _terminal_disputes(
                 label: i for label, i in _scope_labels(obligations).items() if i not in invalid
             }
     groups = disputed_group_findings(
-        report.findings, report.stages[stage].work, receipts, labels, feeds=feeds
+        report.findings,
+        report.stages[stage].work,
+        receipts,
+        labels,
+        feeds=feeds,
+        discovery=report.discovery,
     )
-    return TerminalDisputes(inputs | groups.incompatible, groups.unverified)
+    incompatible = inputs | groups.incompatible | progress
+    queries, aggregate = (None, None)
+    if any(f.stage == "authority" for f in report.findings):
+        queries, aggregate = _authority_attribution(
+            obligations, receipts, invalid, bound=labels is not None
+        )
+    operations = _operation_disputes(report, queries, aggregate, incompatible)
+    incompatible |= operations.incompatible
+    return TerminalDisputes(
+        incompatible, (groups.unverified | operations.unverified) - incompatible
+    )
+
+
+def _authority_attribution(
+    obligations: InputObligations | None,
+    receipts: Receipts | None,
+    invalid: set[int],
+    *,
+    bound: bool,
+) -> tuple[AuthorityQueries | None, tuple[AuthoritySlot, ...] | None]:
+    slots: tuple[AuthoritySlot, ...] | None = None
+    if receipts is not None:
+        selected = {record.prefix for record in receipts.selections if record.prefix not in invalid}
+        slots = tuple(
+            AuthoritySlot(state, i in selected) for i, state in enumerate(receipts.authority)
+        )
+    aggregate = None if bound else slots
+    if obligations is None:
+        return None, aggregate
+    named: dict[str, AuthorityQuery] = {}
+    hidden: list[AuthorityQuery] = []
+    conflicts = obligations.explicit_delegation_conflicts
+    for i, part in enumerate(obligations.partitions):
+        if i in invalid:
+            continue
+        query = AuthorityQuery(
+            Span.of(part.prefix),
+            bool(part.managed),
+            bool(part.delegated),
+            part.prefix in conflicts,
+            slots[i] if bound and slots is not None else None,
+        )
+        if (label := _prefix_label(part.prefix)) is None:
+            hidden.append(query)
+        else:
+            named[label] = query
+    return AuthorityQueries(named, tuple(hidden), bound), aggregate
+
+
+def _operation_disputes(
+    report: DecodedReport,
+    queries: AuthorityQueries | None,
+    aggregate: tuple[AuthoritySlot, ...] | None,
+    known: frozenset[Finding],
+) -> TerminalDisputes:
+    stage: ReportStage = "bgp" if report.mode == "audit" else "currency"
+    outside: frozenset[Finding] = frozenset()
+    findings = report.findings
+    receipts = report.receipts
+    can_cover: Callable[[Span], bool] = unconstrained_cover
+    if report.mode == "audit":
+        outside, can_cover = disputed_observation_claims(
+            findings,
+            report.observations.prefixes if report.observations is not None else None,
+            report.routes,
+            accounted_routes=(
+                receipts is not None
+                and report.stages["rpki"].state == StageState.COMPLETE
+                and receipts.observed_sha256 == receipts.rpki_sha256
+            ),
+        )
+    viable = tuple(f for f in findings if f not in known and f not in outside)
+    single = disputed_single_stops(viable, stage)
+    if report.mode == "publication":
+        single |= disputed_single_stops(viable, "publication")
+    authority = disputed_authority_operations(
+        viable,
+        report.stages["authority"].work,
+        queries,
+        can_cover,
+        aggregate=aggregate,
+    )
+    return TerminalDisputes(outside | single | authority.incompatible, authority.unverified)
 
 
 def _prefix_label(prefix: Network) -> str | None:
@@ -1165,13 +1245,16 @@ def _selection_findings_fit(
             )
             if index is None or not (attached.get(index, set()) & expected):
                 return False
-        elif finding.stage == "authority":
-            choices = {Disposition.FAILURE, Disposition.INCOMPLETE}
-            if finding.severity == "warning":
-                choices.add(Disposition.WARNING)
-            if index is None or receipts.authority[index] not in choices:
-                return False
+        elif finding.stage == "authority" and (
+            index is None or receipts.authority[index] not in _authority_verdict_states(finding)
+        ):
+            return False
     return True
+
+
+def _authority_verdict_states(finding: Finding) -> frozenset[Disposition]:
+    states = frozenset({Disposition.FAILURE, Disposition.INCOMPLETE})
+    return states | {Disposition.WARNING} if finding.severity == "warning" else states
 
 
 def _scope_labels(obligations: InputObligations) -> dict[str | None, int]:
@@ -1187,7 +1270,7 @@ def verified_findings(
 ) -> frozenset[Finding]:
     """Qualify unsupported details without discarding other negative evidence."""
     terminal = _terminal_disputes(report, obligations)
-    disputed = report.disputed_routes | terminal.incompatible | terminal.unverified
+    disputed = report.routes.disputed | terminal.incompatible | terminal.unverified
     findings = tuple(f for f in report.findings if f not in disputed)
     if obligations is None:
         # Missing obligations do not prove the union was bounded. Preserve

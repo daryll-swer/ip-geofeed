@@ -7,7 +7,14 @@ from typing import Literal
 
 from ip_geofeed.domain.execution import Disposition, Work
 from ip_geofeed.domain.findings import FINDING_LIMIT, SIZE_LIMIT, Finding
-from ip_geofeed.domain.reports import MAX_FINDINGS
+from ip_geofeed.domain.reports import MAX_FINDINGS, DiscoveryCounts
+from ip_geofeed.evidence.finding_contracts import (
+    FETCHED_CRLF,
+    LF_WARNING,
+    PARSE_WARNINGS,
+    SWEEP_GUARDS,
+    recognised_finding_progress,
+)
 from ip_geofeed.evidence.receipts import Receipts
 
 type _Demand = tuple[frozenset[int], frozenset[Finding]]
@@ -21,25 +28,8 @@ _BYTE_MISMATCH = "publication-byte-mismatch"
 _SELECTION_MISMATCH = "authority-selection-mismatch"
 _DEADLINE = "deadline-exceeded"
 _RETENTION = frozenset({FINDING_LIMIT, SIZE_LIMIT})
-_PARSE_WARNINGS = frozenset(
-    {
-        "omitted-fields",
-        "extra-fields-ignored",
-        "noncanonical-ipv6",
-        "lf-line-ending",
-        "legacy-blank-country",
-        "comma-in-locality",
-    }
-)
 _STAGE_INTERRUPTS = _RETENTION | {_SELECTION_MISMATCH}
-_PUBLICATION_INTERRUPTS = frozenset(
-    {
-        "main-reference-ipc-timeout",
-        "main-reference-ipc-unavailable",
-        "main-reference-unavailable",
-        "publication-final-check-unavailable",
-    }
-)
+_PUBLICATION_INTERRUPTS = SWEEP_GUARDS | {"publication-final-check-unavailable"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,7 +60,7 @@ def disputed_input_findings(findings: tuple[Finding, ...]) -> frozenset[Finding]
     warnings = frozenset(
         f
         for f in findings
-        if f.stage == "input" and f.severity == "warning" and f.code in _PARSE_WARNINGS
+        if f.stage == "input" and f.severity == "warning" and f.code in PARSE_WARNINGS
     )
     return stops | warnings if len(stops) > 1 else warnings
 
@@ -116,11 +106,12 @@ def _component_budget(limit: int, weight: int, total: int) -> Iterator[bool]:
     return repeat(True, limit * weight // max(1, total))
 
 
-def _mixed_conflicts(
-    demands: tuple[_Demand, ...],
+def bounded_finding_conflicts(
+    claims: tuple[frozenset[Finding], ...],
     fits: Callable[[tuple[int, ...]], bool | None],
     budget: Iterator[bool],
 ) -> TerminalDisputes:
+    """Find participants in minimal conflicts, qualifying unresolved claims on exhaustion."""
     cache: dict[tuple[int, ...], bool] = {(): True}
 
     def feasible(indices: tuple[int, ...]) -> bool | None:
@@ -130,33 +121,33 @@ def _mixed_conflicts(
             cache[indices] = result
         return cache[indices]
 
-    indices = tuple(range(len(demands)))
+    indices = tuple(range(len(claims)))
     whole = feasible(indices)
     disputed: set[int] = set()
     if whole is not False:
-        return _mixed_projection(demands, disputed, exhausted=whole is None)
+        return _mixed_projection(claims, disputed, exhausted=whole is None)
     # A claim is in a minimal conflict iff adding it to some feasible
     # subset makes that subset infeasible. Visit smaller subsets first.
     for size in range(1, len(indices) + 1):
         for cohort in combinations(indices, size):
             result = feasible(cohort)
             if result is None:
-                return _mixed_projection(demands, disputed, exhausted=True)
+                return _mixed_projection(claims, disputed, exhausted=True)
             if not result:
                 disputed.update(
                     i for j, i in enumerate(cohort) if cache[cohort[:j] + cohort[j + 1 :]]
                 )
-                if len(disputed) == len(demands):
-                    return _mixed_projection(demands, disputed, exhausted=False)
-    return _mixed_projection(demands, disputed, exhausted=False)
+                if len(disputed) == len(claims):
+                    return _mixed_projection(claims, disputed, exhausted=False)
+    return _mixed_projection(claims, disputed, exhausted=False)
 
 
 def _mixed_projection(
-    demands: tuple[_Demand, ...], disputed: set[int], *, exhausted: bool
+    claims: tuple[frozenset[Finding], ...], disputed: set[int], *, exhausted: bool
 ) -> TerminalDisputes:
     return TerminalDisputes(
-        frozenset(f for i in disputed for f in demands[i][1]),
-        frozenset(f for i, (_, claims) in enumerate(demands) if i not in disputed for f in claims)
+        frozenset(f for i in disputed for f in claims[i]),
+        frozenset(f for i, rows in enumerate(claims) if i not in disputed for f in rows)
         if exhausted
         else frozenset(),
     )
@@ -255,7 +246,7 @@ def _publication_component_disputes(
     def fits(indices: tuple[int, ...]) -> bool | None:
         return _publication_fits(tuple(claims[i] for i in indices), count, probes)
 
-    result = _mixed_conflicts(demands, fits, budget)
+    result = bounded_finding_conflicts(tuple(rows for _, rows in demands), fits, budget)
     if result.unverified:
         independently_disputed = _deficient(terminal)
         return TerminalDisputes(
@@ -407,9 +398,19 @@ def _owner_choices_key(choices: _OwnerChoices) -> tuple[int, str, str]:
 
 
 def _reservation_choices(
-    reserved: frozenset[int], candidates: frozenset[int]
-) -> Iterator[frozenset[int]]:
-    return (reserved | {group} for group in sorted(candidates))
+    reserved: frozenset[tuple[int, str | None]], candidates: frozenset[int], owner: str | None
+) -> Iterator[frozenset[tuple[int, str | None]]]:
+    return (reserved | {(group, owner)} for group in sorted(candidates))
+
+
+def _lf_owner(demand: _Demand) -> str | None:
+    return next((f.prefix for f in demand[1] if f.code == LF_WARNING), None)
+
+
+def _compatible_owner(demand: _Demand, reserved: Mapping[int, str]) -> _Demand:
+    slots, claims = demand
+    label = next(iter(claims)).prefix  # A named owner bundle has one label.
+    return slots - {group for group, owner in reserved.items() if owner != label}, claims
 
 
 def _feed_fits(
@@ -421,8 +422,9 @@ def _feed_fits(
     # If a matched early result blocks every option for a shared body,
     # every witness must free one of those groups. Branch only on that
     # requirement; later shared warnings can reuse the same reservation.
-    frontier = [iter((frozenset[int](),))]
-    seen: set[frozenset[int]] = set()
+    restricted = tuple((d[0], label) for d in shared if (label := _lf_owner(d)) is not None)
+    frontier = [iter((frozenset[tuple[int, str | None]](),))]
+    seen: set[frozenset[tuple[int, str | None]]] = set()
     while frontier:
         reserved = next(frontier[-1], None)
         if reserved is None:
@@ -433,8 +435,22 @@ def _feed_fits(
         if reserved in seen:
             continue
         seen.add(reserved)
+        # A named LF warning needs a delegated-only body with that ordinary
+        # parser owner. It may share with the same owner's deadline, but does
+        # not force sharing or take a managed slot away from another owner.
+        named = {group: owner for group, owner in reserved if owner is not None}
+        if missing := next(
+            ((slots, owner) for slots, owner in restricted if owner not in named.values()), None
+        ):
+            slots, owner = missing
+            frontier.append(_reservation_choices(reserved, slots - named.keys(), owner))
+            continue
+        parsed = frozenset(group for group, _ in reserved)
         matched, deficient = _match(
-            (*((slots - reserved, claims) for slots, claims in early), *owners)
+            (
+                *((slots - parsed, claims) for slots, claims in early),
+                *(_compatible_owner(d, named) for d in owners),
+            )
         )
         if deficient:
             continue
@@ -442,7 +458,7 @@ def _feed_fits(
         blocked = next((slots for slots, _ in shared if slots <= occupied), None)
         if blocked is None:
             return True
-        frontier.append(_reservation_choices(reserved, blocked))
+        frontier.append(_reservation_choices(reserved, blocked, None))
     return False
 
 
@@ -470,7 +486,7 @@ def _mixed_feed_disputes(
             probes,
         )
 
-    return _mixed_conflicts(demands, fits, budget)
+    return bounded_finding_conflicts(tuple(rows for _, rows in demands), fits, budget)
 
 
 def _overlap_components(choices: tuple[_OwnerChoices, ...]) -> Iterator[tuple[int, ...]]:
@@ -520,7 +536,11 @@ def _feed_disputes(
     early_slots = frozenset(group for slots, _ in early for group in slots)
     # A warning with an option no early result can occupy is always
     # compatible, even when other claims in the report are contradictory.
-    shared = tuple(sorted((d for d in shared if d[0] <= early_slots), key=_demand_key))
+    shared = tuple(
+        sorted(
+            (d for d in shared if d[0] <= early_slots or _lf_owner(d) is not None), key=_demand_key
+        )
+    )
     all_choices = (*((d,) for d in early), *owners, *((d,) for d in shared))
     owner_end = len(early) + len(owners)
     components = tuple(_overlap_components(all_choices))
@@ -558,6 +578,20 @@ def _feed_disputes(
     return TerminalDisputes(frozenset(incompatible), frozenset(unverified - incompatible))
 
 
+def _parse_class_count_disputes(
+    failures: tuple[Finding, ...], warnings: tuple[Finding, ...], counts: DiscoveryCounts
+) -> frozenset[Finding]:
+    # Counts bound distinct claims but cannot identify specific virtual slots.
+    crlf = frozenset(f for f in failures if f.code == FETCHED_CRLF)
+    lf = frozenset(f for f in warnings if f.code == LF_WARNING)
+    capacity = counts.selected_urls - counts.managed_urls
+    named_lf = frozenset(f for f in lf if f.prefix is not None)
+    bad = crlf if len(crlf) > counts.managed_urls else frozenset()
+    if max(len(named_lf), int(bool(lf))) > capacity:
+        bad |= named_lf if capacity else lf
+    return bad
+
+
 def disputed_group_findings(
     findings: tuple[Finding, ...],
     work: Work,
@@ -565,15 +599,12 @@ def disputed_group_findings(
     labels: Mapping[str | None, int] | None,
     *,
     feeds: bool,
+    discovery: DiscoveryCounts | None = None,
 ) -> TerminalDisputes:
     """Qualify URL claims without assigning more than one terminal outcome to a group."""
     stage = "feeds" if feeds else "publication"
     disproved_guards = frozenset(
-        f
-        for f in findings
-        if f.stage == stage
-        and f.code == _SELECTION_MISMATCH
-        and (work.attempted or f.prefix is not None)
+        f for f in findings if f.stage == stage and not recognised_finding_progress(f, work)
     )
     failures = tuple(f for f in findings if f.stage == stage and f.severity == "failure")
     warnings = tuple(
@@ -582,7 +613,7 @@ def disputed_group_findings(
         if f.stage == stage
         and f.severity == "warning"
         and (
-            f.code in _PARSE_WARNINGS | {_DELEGATED_EMPTY}
+            f.code in PARSE_WARNINGS | {_DELEGATED_EMPTY}
             if feeds
             else f.code == "deadline-exceeded" or f.code.startswith("managed-")
         )
@@ -590,12 +621,11 @@ def disputed_group_findings(
     interruptions = tuple(
         f for f in findings if f.stage == stage and _group_interruption(f, feeds=feeds)
     )
-    if not failures and not warnings and not interruptions:
-        return TerminalDisputes(disproved_guards)
     failed, warned, pending = _group_slots(work, receipts, feeds=feeds)
     by_prefix: dict[int, set[int]] = {}
     delegated_prefixes: dict[int, set[int]] = {}
     delegated_groups: set[int] = set()
+    managed_groups: set[int] = set()
     if receipts is None:
         labels = None
     else:
@@ -606,16 +636,30 @@ def disputed_group_findings(
                 delegated_groups.add(record.group)
                 if labels is not None:
                     delegated_prefixes.setdefault(record.prefix, set()).add(record.group)
+            else:
+                managed_groups.add(record.group)
     attached = {index: frozenset(groups) for index, groups in by_prefix.items()}
+    managed_failed = failed & managed_groups if receipts is not None else failed
+    lf_warned = warned - managed_groups if receipts is not None else warned
+    if receipts is None and discovery is not None:
+        disproved_guards |= _parse_class_count_disputes(failures, warnings, discovery)
+        failures = tuple(f for f in failures if f not in disproved_guards)
+        warnings = tuple(f for f in warnings if f not in disproved_guards)
     terminal = tuple(
-        (_eligible(f.prefix, failed, attached, labels), frozenset({f})) for f in failures
+        (
+            _eligible(
+                f.prefix, managed_failed if f.code == FETCHED_CRLF else failed, attached, labels
+            ),
+            frozenset({f}),
+        )
+        for f in failures
     )
     interruption_demands = tuple(
         (_eligible(f.prefix, pending, attached, labels), frozenset({f})) for f in interruptions
     )
     disputed_interruptions = _deficient(interruption_demands) | disproved_guards
     if feeds:
-        ordinary = tuple(f for f in warnings if f.code != _DELEGATED_EMPTY)
+        ordinary = tuple(f for f in warnings if f.code not in {_DELEGATED_EMPTY, LF_WARNING})
         delegated = frozenset(f for f in warnings if f.code == _DELEGATED_EMPTY)
         demands = _feed_warning_demands(ordinary, warned, attached, labels)
         # This warning is emitted per selected delegated prefix, unlike parse
@@ -626,12 +670,19 @@ def disputed_group_findings(
             (_eligible(f.prefix, delegated_slots, delegated_attached, labels), frozenset({f}))
             for f in delegated
         )
+        lf_demands = tuple(
+            (_eligible(f.prefix, lf_warned, attached, labels), frozenset({f}))
+            for f in warnings
+            if f.code == LF_WARNING
+        )
         early, owners = _feed_attempts(terminal, demands, interruptions, interruption_demands)
         # Opaque warnings, like per-prefix delegated warnings, require
         # support but do not identify another distinct lookup.
         opaque = frozenset(f for f in ordinary if f.prefix is None)
-        shared_demands = (*delegated_demands, (warned, opaque)) if opaque else delegated_demands
-        return _feed_disputes(early, owners, shared_demands, disputed_interruptions)
+        shared = (*delegated_demands, *lf_demands)
+        return _feed_disputes(
+            early, owners, (*shared, (warned, opaque)) if opaque else shared, disputed_interruptions
+        )
     # The final sweep records a mismatch before any interrupted parse warning.
     # Only loss of detail from this stage can explain a missing prerequisite.
     if warnings and not (

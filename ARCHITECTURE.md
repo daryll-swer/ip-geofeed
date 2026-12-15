@@ -79,6 +79,17 @@ work. Do not infer correctness from matching totals or a truncation
 marker. The [receipt controls](tests/properties/test_receipt_consistency.py)
 exercise contradictory attributions and neighbouring valid cases.
 
+`evidence/finding_contracts.py` checks [recognised diagnostics](docs/evidence-contract.md#recognised-diagnostics)
+against their possible sources, including transformed parser codes
+and request interruptions. This is separate from checking whether a
+specific receipt supports a claim. A permitted severity is not proof
+that the operation ran. `evidence/operation_findings.py` checks
+single-operation stops, joint registration demand and covering-lease
+consistency. Derive eligible queries from trusted scope, not from
+the number or order of claims. The audit
+shares one `authority/evidence.py` result cache across route validation
+and discovery. Never combine cache evidence across modes.
+
 Trace [terminal outcomes](docs/evidence-contract.md#terminal-diagnostic-compatibility)
 to the producer that can establish them: `operations/publication.py`
 for input exits, `authority/discovery.py` for a registration cell,
