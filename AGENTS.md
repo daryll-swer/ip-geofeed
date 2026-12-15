@@ -177,6 +177,9 @@ is missing evidence, not proof of a byte mismatch. Do not relax URL policy.
 
 1. Validate the local file and policy, then run offline tests. Separate mandatory format errors from interoperability warnings. Preserve data while correcting confirmed errors.
 2. Inspect full APNIC range coverage, registration identity and applicable ancestor/child references. Distinguish missing RDAP links from malformed evidence (`malformed-rdap-network`); never use WHOIS to bypass the latter. Missing or contradictory identity is inconclusive. Do not infer ownership from BGP origin or a maintainer name alone.
+   For mixed registrations, compare both address-order permutations
+   in [discovery tests](tests/unit/test_registry.py). A cached lease
+   check cannot classify an adjacent owned range.
 3. Inspect the selected publication outcome. An overridden parent must not substitute for a failed child feed. Report absent, unsafe, conflicting or unavailable references without bypassing them.
 4. For third-party data, inspect the supporting authorised routing block and containment. A ROA length restriction on a hypothetical geographic more-specific is not itself a failed real route.
 5. Check RIPEstat timestamps, terminal origins and each actual route against the [routing evidence table](docs/adr/0002-independent-validation-and-publication.md#clarification-corroborating-route-evidence). Never combine the ASN of one payload with the maximum length of another. Inspect both findings for a mixed case. Contradictory evidence is incomplete, not NotFound. Do not change ROAs or routing to make checks pass.

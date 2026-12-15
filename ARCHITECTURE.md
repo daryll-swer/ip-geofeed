@@ -89,6 +89,11 @@ and `evidence/validation.py` for the accepted partition bounds.
 They must not rerun those operations or let issue formatting decide
 which evidence is compatible.
 
+In [discovery](src/ip_geofeed/authority/discovery.py), registration
+identity is local to a cell. Lease evidence is cached by span within
+one query. A reference may be inherited without inheriting the
+ancestor's registration identity. See [authority policy](docs/adr/0002-independent-validation-and-publication.md).
+
 [ADR 0016](docs/adr/0016-publication-integrity.md) binds both local
 publication inputs to the event commit. Managed comparisons use full
 responses, not cached bodies. The first polling phase yields to

@@ -333,6 +333,15 @@ The prefix still bounds the number of cells if projection failed.
 Do not spend that capacity on a denial already excluded by the
 prefix disposition, or let it displace a supported warning.
 
+Before aggregation, determine missing-reference evidence separately
+for each cell. Use the registrant of its most-specific registration,
+not the last ancestor searched or a previous lease result. An owned
+cell can lose its reference while a neighbouring leased cell fails
+authorisation. Preserve both findings against the query prefix.
+Mirror the two halves and reverse the input order: neither operation
+should change the diagnoses or trigger extra lease checks. Packed
+receipts cannot reconstruct individual registrants.
+
 For URLs, a single reference can serve several prefixes. Each
 distinct terminal failure needs its own eligible failed group, but
 not every failed group needs a different retained message. When a

@@ -19,8 +19,9 @@ counterexamples, not observed production incidents.
    at `8d2e043`: compatibility per established route identity.
    Verified [PR #31](https://github.com/daryll-swer/ip-geofeed/pull/31#issuecomment-7724129365) at `16df95f`:
    input stops, URL groups and registration capacity.
-3. Implemented: one immutable verdict after receipt and retention checks.
-   Follow-up before receiver refactoring: classify missing references
+3. Verified [PR #32](https://github.com/daryll-swer/ip-geofeed/pull/32#issuecomment-7724971979) at `3ffb4d9`:
+   one immutable verdict after receipt and retention checks.
+   Implemented before receiver refactoring: classify missing references
    from the current registration cell, not previous lease lookups.
    Then bind recognised diagnostic families to the correct operation,
    severity and subject without closing the v4 extension vocabulary.
@@ -108,8 +109,24 @@ cases. Both receivers agreed with the previous release across 1,218
 wire examples. These checks do not prove remote execution or that
 injected contradictory states can occur in a live run.
 
-Next: confirm protected CI, the read-only PR audit and skipped writer.
-Verify the accepted tree and production handoff before the cell fix.
+The accepted #32 tree matched the reviewed candidate. Both production
+workflows passed, both reports reached the publisher unchanged and both
+endpoints matched the committed data. The re-audit confirmed the above
+controls; 1,305 alterations did not authorise recovery.
+
+Cell ownership: the #32 base lost 20 owned warnings in 160 synthetic
+audit/publication pairs; 12 also showed an incorrect lease diagnosis.
+All 160 now agree through both receivers and the simulated issue
+writer, including 32 recovery controls. Repeating with the registrant
+supplied only by corroboration also passed. Four-range fixtures went
+from 232 disagreements in 1,296 to none. Replacing the ownership check
+with the previous cache condition failed 20 regression assertions.
+The production impact of these synthetic layouts is unknown.
+
+Strict local checks passed: 621 tests (619 retained), 4,977/5,423
+statements, 23 unchanged advisory production Any diagnostics.
+Next: verify protected CI and both production workflows for the cell
+fix, then address the recognised diagnostic families.
 Do not change the v4 wire contract, CLI, policy, feed or network scope.
 
 Each step requires independent review, protected CI and production
