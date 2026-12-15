@@ -148,6 +148,11 @@ evaluation. Cache metadata can affect the wait, never the byte verdict.
 
 PRs run only the audit. On trusted main events the [workflow adapter](tools/live_checks.py) receives a read-only token. It checks the fixed main ref against the event SHA on demand. The audit and publication processes receive neither the credential nor the job output file path. Only publication can request a fresh verdict over an inherited socket. Local verification uses public reads. See [ADR 0011](docs/adr/0011-publication-currency.md) for budgets and failure handling.
 
+The [publisher gate](docs/adr/0010-workflow-contracts.md#publisher-context)
+checks repository, ref and event independently of the audit. A failed
+audit can trigger reconciliation; a failed identity check cannot.
+The gate grants no authority to reuse reports from a different attempt.
+
 The two live operations emit [version 4 JSON](docs/evidence-contract.md) on stdout. The adapter checks the current invocation and exit status before passing each stamped result as a separate job output. It never reads a persisted report. The adapter and the privileged publisher each apply the [report validator](src/ip_geofeed/evidence/validation.py) to untrusted JSON. Only the publisher receives issue credentials. A process exit of zero alone cannot establish recovery.
 
 [Report](src/ip_geofeed/domain/reports.py) binds the mode and revision
