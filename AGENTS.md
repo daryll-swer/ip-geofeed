@@ -38,6 +38,9 @@ These are descriptive links, not validator inputs or fallback URLs. Discover app
   `tests/support/` for test infrastructure, not for expected decisions.
 - `.github/workflows/validate.yml` (Validate geofeed): the single required `validate` job. Preserve the name.
 - `.github/workflows/live-audit.yml` (Live geofeed checks): audit on PRs; publication and reporting only on trusted main events.
+  Keep `publisher-context` independent of `live`, with no actions, checkout,
+  token inputs or permission grants. Require exact context success before
+  `publish-issue` starts. Keep notifications for genuine main audit failures.
 - `.github/workflows/python-maintenance.yml` (Python maintenance): weekly or manual interpreter check, independent of geofeed results.
 - `docs/adr/0003-issue-reconciliation.md`: reporting decisions, failure handling and race limits.
 - [Evidence contract](docs/evidence-contract.md) and [ADR 0012](docs/adr/0012-evidence-integrity.md): timing and scope. [ADR 0021](docs/adr/0021-execution-receipts.md) defines v4 recovery. [ADR 0009](docs/adr/0009-execution-evidence.md) retains the execution decision table. [ADR 0010](docs/adr/0010-workflow-contracts.md): offline workflow contracts.

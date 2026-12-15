@@ -4,15 +4,22 @@ Read [AGENTS.md](AGENTS.md), [architecture](ARCHITECTURE.md) and the applicable 
 
 ## Semantic consistency
 
-**Release status:** [#38 verified](https://github.com/daryll-swer/ip-geofeed/pull/38#issuecomment-7751302943)
-at `a5dc154`. Both hosted validations passed 774 tests. The accepted
-audit covered nine authority queries and seven observed origins.
-Publication matched and the issue was unchanged. Neither partial
-repository audit is a clean acceptance review.
+**Release status:** [#39 verified](https://github.com/daryll-swer/ip-geofeed/pull/39#issuecomment-7752538769)
+at `4ad1b95`. Both hosted validations passed 775 tests. Nine registration
+queries, seven valid observed routes and a matching managed feed.
+No issue change. Both final audits remain outstanding.
+
+### Publisher context
+
+The [independent gate](docs/adr/0010-workflow-contracts.md#publisher-context)
+and publisher skipped PR execution. On main, the gate logged metadata
+read only and passed before the publisher started. Both reports matched
+the publisher inputs. Synthetic shell tests accepted three exact
+contexts and rejected 137 others. No live failure was induced.
 
 ### Detached evidence ownership
 
-Reproduced offline on the accepted tree:
+Reproduced offline on the [previous release](https://github.com/daryll-swer/ip-geofeed/pull/38#issuecomment-7751302943):
 
 - Two snapshots shared mutable IP networks. Changing one invalidated
   an untouched sibling, not an already finalised report.
@@ -57,8 +64,9 @@ this status update. No release approval from review. Resolve:
 
 An inserted unbound guard survived producer rendering on both trees
 but the decoder rejected the report. Do not claim a publisher write.
-Next: integrate the separate workflow fix after its verification,
-resolve review findings and repeat all gates on the new base.
+Next: resolve the policy for unsupported draft additions and anonymous
+receipt constraints, fix the partition regression and repeat all gates
+on the updated base. Keep this candidate local pending review.
 
 ### Report identity and commitments
 

@@ -68,12 +68,31 @@ jobs:
           GH_REF_TOKEN: ${{ github.token }}
         run: ./geofeed ci-live
 
+  # Independent of live: a genuine audit failure still needs notification.
+  # Expressions filter events; the shell comparison establishes exact identity.
+  publisher-context:
+    if: >-
+      github.repository == 'daryll-swer/ip-geofeed' && github.ref == 'refs/heads/main'
+      && (github.event_name == 'push' || github.event_name == 'schedule'
+      || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Verify exact publisher context
+        run: |
+          case "$GITHUB_EVENT_NAME" in push|schedule|workflow_dispatch) ;; *) exit 1 ;; esac
+          test "$GITHUB_REPOSITORY" = daryll-swer/ip-geofeed &&
+          test "$GITHUB_REF" = refs/heads/main
+
   publish-issue:
-    needs: live
+    needs: [live, publisher-context]
     if: >-
       ${{ always() && !cancelled() && github.repository == 'daryll-swer/ip-geofeed'
         && github.ref == 'refs/heads/main' && (github.event_name == 'push'
-        || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+        || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+        && needs.publisher-context.result == 'success'
+        && (needs.live.result == 'success' || needs.live.result == 'failure') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     concurrency:
