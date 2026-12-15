@@ -15,16 +15,8 @@ from ip_geofeed.domain.common import object_fields
 from ip_geofeed.domain.obligations import InputObligations
 from ip_geofeed.domain.observations import EvaluationWindow
 from ip_geofeed.domain.reports import SHA, ReportMode, RunBinding
-from ip_geofeed.evidence.validation import (
-    DecodedReport,
-    EvidenceProblem,
-    RouteFindingProblem,
-    TerminalFindingProblem,
-    authority_scope_problem,
-    decode_report,
-    route_finding_problem,
-    terminal_finding_problem,
-)
+from ip_geofeed.evidence.decoding import DecodedReport, decode_report
+from ip_geofeed.evidence.validation import ReportAssessment, assess_report
 from ip_geofeed.geofeed.scope import revision_obligations
 from ip_geofeed.github.client import (
     PUBLISHER_SECONDS,
@@ -267,12 +259,9 @@ class Recovery:
     """A decision and per-report evidence status, independent of diagnostic text."""
 
     decision: RecoveryDecision
-    audit_problem: EvidenceProblem | None = None
-    publication_problem: EvidenceProblem | None = None
+    audit: ReportAssessment | None = None
+    publication: ReportAssessment | None = None
     in_attempt: bool = True
-    audit_route_problem: RouteFindingProblem | None = None
-    audit_terminal_problem: TerminalFindingProblem | None = None
-    publication_terminal_problem: TerminalFindingProblem | None = None
 
 
 def decide_recovery(
@@ -286,71 +275,20 @@ def decide_recovery(
     if window is None or _superseded(audit, publication):
         return Recovery("superseded")
     in_attempt = _in_attempt(audit, window)
-    audit_problem = (
-        "missing-or-invalid-report"
-        if audit is None or not in_attempt
-        else authority_scope_problem(audit, obligations)
-    )
-    audit_route_problem = None if audit is None or not in_attempt else route_finding_problem(audit)
-    publication_problem = (
-        "missing-or-invalid-report"
-        if publication is None
-        else authority_scope_problem(publication, obligations)
-    )
-    audit_terminal_problem = (
-        None if audit is None or not in_attempt else terminal_finding_problem(audit, obligations)
-    )
-    publication_terminal_problem = (
-        None if publication is None else terminal_finding_problem(publication, obligations)
-    )
-    if any(
-        (
-            audit_problem,
-            publication_problem,
-            audit_route_problem,
-            audit_terminal_problem,
-            publication_terminal_problem,
-        )
-    ):
-        return Recovery(
-            "invalid-evidence",
-            audit_problem,
-            publication_problem,
-            in_attempt,
-            audit_route_problem,
-            audit_terminal_problem,
-            publication_terminal_problem,
-        )
-    if (
-        audit is not None
-        and publication is not None
-        and audit.outcome == publication.outcome == "pass"
-    ):
-        return Recovery("recover")
-    return Recovery("attention")
+    audited = assess_report(audit, obligations) if audit is not None and in_attempt else None
+    published = assess_report(publication, obligations) if publication is not None else None
+    if audited is None or published is None or audited.has_problem or published.has_problem:
+        return Recovery("invalid-evidence", audited, published, in_attempt)
+    if audited.report.outcome == published.report.outcome == "pass":
+        return Recovery("recover", audited, published)
+    return Recovery("attention", audited, published)
 
 
-def _issue_body(
-    recovery: Recovery,
-    audit: DecodedReport | None,
-    publication: DecodedReport | None,
-    obligations: InputObligations | None,
-) -> str:
+def _issue_body(recovery: Recovery) -> str:
     if recovery.decision == "recover":
         return ""
-    lines = render_issue_lines(
-        audit,
-        "audit",
-        problem=recovery.audit_problem,
-        route_problem=recovery.audit_route_problem,
-        terminal_problem=recovery.audit_terminal_problem,
-        obligations=obligations,
-    ) + render_issue_lines(
-        publication,
-        "publication",
-        problem=recovery.publication_problem,
-        terminal_problem=recovery.publication_terminal_problem,
-        obligations=obligations,
+    lines = render_issue_lines(recovery.audit, "audit") + render_issue_lines(
+        recovery.publication, "publication"
     )
     return MARKER + "\n\nCurrent geofeed checks require attention.\n\n" + "\n".join(lines) + "\n"
 
@@ -386,7 +324,7 @@ def update(
     if window is None or recovery.decision == "superseded":
         return "superseded"
     complete = recovery.decision == "recover"
-    body = _issue_body(recovery, audited, published, obligations)
+    body = _issue_body(recovery)
     for _ in range(READ_ATTEMPTS):
         pauses = issues.api.pauses
         existing = issues.find()

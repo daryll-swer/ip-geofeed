@@ -18,8 +18,8 @@ from ip_geofeed.domain.execution import Disposition
 from ip_geofeed.domain.networks import Network, Span, network
 from ip_geofeed.domain.policy import Policy
 from ip_geofeed.domain.reports import Report, Work
+from ip_geofeed.evidence.validation import validate_report
 from ip_geofeed.geofeed.parser import Feed
-from ip_geofeed.github.reporting import validate_report
 from ip_geofeed.networking.deadlines import FetchError
 from ip_geofeed.networking.transport import Response, Transport
 from ip_geofeed.operations.audit import audit, audit_feeds

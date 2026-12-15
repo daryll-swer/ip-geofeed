@@ -89,8 +89,9 @@ Receivers check the source and severity of [recognised diagnostics](docs/evidenc
 For example, an invalid prefix in a downloaded feed is a failure,
 not an interoperability warning.
 
-Rerunning the publisher alone cannot reuse older
-evidence. See the [verification strategy](docs/adr/0014-verification-strategy.md)
+The [publisher checks the evidence again](docs/evidence-contract.md#receiver-assessment)
+before it can act. Rerunning it alone cannot reuse a previous attempt's
+reports. See the [verification strategy](docs/adr/0014-verification-strategy.md)
 for what the automated checks can and cannot establish.
 
 This repository publishes CRLF line endings. Independent feeds using LF remain readable with a warning. [Publication verification](docs/adr/0016-publication-integrity.md) checks the CSV and policy against the same accepted revision. It compares full response bodies with the accepted CSV, allowing up to two hours for convergence. Superseded revisions do not replace newer findings.

@@ -28,15 +28,10 @@ from ip_geofeed.domain.reports import (
     StageReason,
     StageState,
 )
+from ip_geofeed.evidence.corroboration import ScopeProblem
+from ip_geofeed.evidence.decoding import DecodedReport, decode_report
 from ip_geofeed.evidence.encoding import finalise_report
-from ip_geofeed.evidence.validation import (
-    DecodedReport,
-    ScopeProblem,
-    authority_scope_problem,
-    decode_report,
-    route_finding_problem,
-    terminal_finding_problem,
-)
+from ip_geofeed.evidence.validation import ReportAssessment, assess_report
 from ip_geofeed.geofeed.scope import matches_working_inputs, revision_obligations
 from ip_geofeed.github.client import ApiError, Operation, Receipt
 from ip_geofeed.github.currency import (
@@ -59,7 +54,7 @@ from ip_geofeed.github.ref_channel import (
     SUPERSEDED,
     UNAVAILABLE,
 )
-from ip_geofeed.github.reporting import render_issue_lines
+from ip_geofeed.github.reporting import render_issue_lines, render_report_details
 from ip_geofeed.networking.deadlines import Clock, Deadline, FetchError
 from ip_geofeed.networking.transport import Transport, validate_github_token
 from ip_geofeed.runtime import ROOT
@@ -98,10 +93,13 @@ class _Cancelled(Exception):
 
 
 class _ScopeError(ValueError):
-    def __init__(self, code: ScopeProblem, report: DecodedReport) -> None:
+    def __init__(
+        self, code: ScopeProblem, assessment: ReportAssessment, obligations: InputObligations | None
+    ) -> None:
         super().__init__(code)
         self.code = code
-        self.report = report
+        self.assessment = assessment
+        self.obligations = obligations
 
 
 @dataclass
@@ -163,50 +161,20 @@ def _validated_report(
         raise ValueError
     if session is not None:
         session.verify(status, report)
-    scope_problem = authority_scope_problem(report, obligations)
-    route_problem = route_finding_problem(report)
-    terminal_problem = terminal_finding_problem(report, obligations)
-    if scope_problem is not None and status == 0 and terminal_problem is None:
-        raise _ScopeError(scope_problem, report)
-    log_problem = route_problem or terminal_problem or scope_problem
+    assessment = assess_report(report, obligations)
+    if assessment.scope_problem is not None and status == 0 and assessment.terminal_problem is None:
+        raise _ScopeError(assessment.scope_problem, assessment, obligations)
+    log_problem = (
+        assessment.route_problem or assessment.terminal_problem or assessment.scope_problem
+    )
     if log_problem is not None:
         # Forward structurally valid negative evidence for independent
         # qualification by the publisher; never forward a disputed success.
-        for finding in render_issue_lines(
-            report,
-            mode,
-            problem=scope_problem,
-            route_problem=route_problem,
-            terminal_problem=terminal_problem,
-            obligations=obligations,
-        ):
+        for finding in render_issue_lines(assessment, mode):
             _stderr(finding)
         if status == 0:
             raise ValueError
     return _Handoff(_stamp(line, run), log_problem)
-
-
-def _report(
-    raw: bytes,
-    mode: Mode,
-    revision: str,
-    status: int,
-    *,
-    obligations: InputObligations | None,
-    audit_window: EvaluationWindow | None = None,
-    session: _ReferenceSession | None = None,
-    run: RunBinding | None = None,
-) -> str:
-    return _validated_report(
-        raw,
-        mode,
-        revision,
-        status,
-        obligations=obligations,
-        audit_window=audit_window,
-        session=session,
-        run=run,
-    ).line
 
 
 def _stamp(line: str, run: RunBinding | None) -> str:
@@ -493,9 +461,11 @@ def _check(
     except _ScopeError as exc:
         cancel.check()
         print(f"ERROR: {mode} {exc.code}", file=sys.stderr)
-        for finding in render_issue_lines(
-            exc.report, mode, obligations=revision_obligations(revision)
-        ):
+        obligations = revision_obligations(revision)
+        assessment = exc.assessment
+        if obligations != exc.obligations:
+            assessment = assess_report(assessment.report, obligations)
+        for finding in render_report_details(assessment):
             _stderr(finding)
         return 2
     except OSError, ValueError, RecursionError:

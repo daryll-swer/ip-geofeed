@@ -7,8 +7,8 @@ from ip_geofeed.authority.routing import Observation
 from ip_geofeed.domain.networks import Network, network
 from ip_geofeed.domain.observations import ObservationEvidence
 from ip_geofeed.domain.reports import Report, Work
+from ip_geofeed.evidence.validation import validate_report
 from ip_geofeed.geofeed.parser import Feed
-from ip_geofeed.github.reporting import validate_report
 from ip_geofeed.networking.deadlines import Deadline, FetchError
 from ip_geofeed.operations.audit import audit
 from tests.support.audit import NO_POLICY, OUTSIDE_UTC, fake_evidence, reg

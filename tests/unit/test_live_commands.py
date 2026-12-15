@@ -16,11 +16,11 @@ from ip_geofeed.domain.observations import ObservationEvidence
 from ip_geofeed.domain.policy import Policy
 from ip_geofeed.domain.reports import Report, ReportMode
 from ip_geofeed.evidence import encoding
-from ip_geofeed.evidence.receipts import MAX_PARTITIONS, Receipts
-from ip_geofeed.evidence.validation import decode_report
+from ip_geofeed.evidence.decoding import decode_report
+from ip_geofeed.evidence.receipts import MAX_PARTITIONS, Receipts, encode_receipts
+from ip_geofeed.evidence.validation import validate_report
 from ip_geofeed.geofeed.parser import Feed
 from ip_geofeed.github.ref_channel import END_ENV, FD_ENV, MainRefChecks, inherited_main_ref
-from ip_geofeed.github.reporting import validate_report
 from ip_geofeed.networking.deadlines import Deadline, FetchError
 from ip_geofeed.networking.transport import Response
 from ip_geofeed.operations.publication import main
@@ -97,7 +97,7 @@ class AuthorityCommandTests(unittest.TestCase):
         item = reg("8.8.8.0/24", (MANAGED,))
         source.ranges.return_value = ([item], item)
         source.transport.get.return_value = Response(200, self.raw, {}, MANAGED)
-        encode = encoding.encode_receipts
+        encode = encode_receipts
         for invalid in (False, True):
 
             def encode_boundary(

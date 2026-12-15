@@ -8,13 +8,12 @@ from ip_geofeed.domain.execution import Work
 from ip_geofeed.domain.findings import Finding
 from ip_geofeed.domain.networks import network
 from ip_geofeed.domain.observations import ObservationEvidence
-from ip_geofeed.evidence.encoding import prefix_commitment
 from ip_geofeed.evidence.finding_contracts import (
     RPKI_OPAQUE_INTERRUPTS,
     lookup_interruption,
     named_stop_conflicts,
 )
-from ip_geofeed.evidence.receipts import Receipts
+from ip_geofeed.evidence.receipts import Receipts, prefix_commitment
 
 _INVALID = frozenset({"rpki-invalid-asn", "rpki-invalid-length"})
 _TERMINAL_CLASSES = (frozenset({"rpki-not-found"}), _INVALID)

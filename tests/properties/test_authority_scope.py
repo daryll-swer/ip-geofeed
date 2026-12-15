@@ -7,9 +7,11 @@ from unittest.mock import Mock, patch
 from ip_geofeed.domain.common import object_fields
 from ip_geofeed.domain.networks import Span, network
 from ip_geofeed.domain.observations import EvaluationWindow
+from ip_geofeed.evidence import validation
+from ip_geofeed.evidence.decoding import decode_report
+from ip_geofeed.evidence.validation import assess_report
 from ip_geofeed.geofeed.scope import revision_obligations
 from ip_geofeed.github import issues
-from ip_geofeed.github.reporting import authority_scope_problem, decode_report
 from tests.reference.obligations import accepted_inputs
 from tests.support import wire
 from tests.support.packed import packed
@@ -81,19 +83,19 @@ class RevisionScopeTests(RevisionScopeFixture):
                             raw = wire.child_output(wire.encode(document))
                             if prefix is None:
                                 self.assertEqual(
-                                    live_checks._report(
+                                    live_checks._validated_report(
                                         raw,
                                         mode,
                                         wire.REVISION,
                                         status,
                                         obligations=obligations,
                                         run=wire.BINDING,
-                                    ),
+                                    ).line,
                                     forwarded[-1],
                                 )
                             else:
                                 with self.assertRaises(ValueError):
-                                    live_checks._report(
+                                    live_checks._validated_report(
                                         raw, mode, wire.REVISION, status, obligations=obligations
                                     )
                         client = Mock()
@@ -141,14 +143,14 @@ class RevisionScopeTests(RevisionScopeFixture):
                 obligations = revision_obligations(wire.REVISION)
                 for mode, status, document in reports:
                     self.assertEqual(
-                        live_checks._report(
+                        live_checks._validated_report(
                             wire.child_output(wire.encode(document)),
                             mode,
                             wire.REVISION,
                             status,
                             obligations=obligations,
                             run=wire.BINDING,
-                        ),
+                        ).line,
                         wire.forwarded(document),
                     )
                 adapter_lines = "\n".join(call.args[0] for call in diagnostics.call_args_list)
@@ -196,7 +198,7 @@ class RevisionScopeTests(RevisionScopeFixture):
                         for stage in stages.keys() - {"input"}:
                             stages[stage] = wire.execution("incomplete", "work-unknown", None, 0, 0)
                     with self.assertRaises(ValueError):
-                        live_checks._report(
+                        live_checks._validated_report(
                             wire.child_output(wire.encode(document)),
                             mode,
                             wire.REVISION,
@@ -224,20 +226,20 @@ class RevisionScopeTests(RevisionScopeFixture):
                         decoded = issues._decode(forwarded, mode, wire.REVISION, wire.BINDING)
                         if generation:
                             with self.assertRaises(ValueError):
-                                live_checks._report(
+                                live_checks._validated_report(
                                     raw, mode, wire.REVISION, status, obligations=None
                                 )
                             self.assertIsNone(decoded)
                         else:
                             self.assertEqual(
-                                live_checks._report(
+                                live_checks._validated_report(
                                     raw,
                                     mode,
                                     wire.REVISION,
                                     status,
                                     obligations=None,
                                     run=wire.BINDING,
-                                ),
+                                ).line,
                                 forwarded,
                             )
                             self.assertIsNotNone(decoded)
@@ -274,7 +276,7 @@ class RevisionScopeTests(RevisionScopeFixture):
                         report.update(outcome="incomplete")
                     raw = wire.child_output(wire.encode(report))
                     with self.assertRaises(ValueError):
-                        live_checks._report(
+                        live_checks._validated_report(
                             raw,
                             mode,
                             wire.REVISION,
@@ -467,13 +469,13 @@ class RevisionScopeTests(RevisionScopeFixture):
                 encoded = wire.encode(raw, scope=accepted_inputs(feed, policy))
                 if allowed:
                     self.assertIsNone(
-                        authority_scope_problem(
+                        assess_report(
                             decode_report(encoded, "audit", wire.REVISION), obligations
-                        )
+                        ).scope_problem
                     )
                 else:
                     with self.assertRaises(ValueError):
-                        live_checks._report(
+                        live_checks._validated_report(
                             wire.child_output(encoded),
                             "audit",
                             wire.REVISION,
@@ -507,7 +509,7 @@ class RevisionScopeTests(RevisionScopeFixture):
                     wire.encode(raw, scope=accepted_inputs(feed, policy)), "audit", wire.REVISION
                 )
                 self.assertEqual(
-                    authority_scope_problem(report, inputs),
+                    assess_report(report, inputs).scope_problem,
                     None if allowed else "authority-scope-mismatch",
                 )
 
@@ -537,7 +539,7 @@ class RevisionScopeTests(RevisionScopeFixture):
                     wire.encode(doc, scope=accepted_inputs(feed, mixed)), "audit", wire.REVISION
                 )
                 self.assertEqual(
-                    authority_scope_problem(decoded, obligations),
+                    assess_report(decoded, obligations).scope_problem,
                     None if allowed else "authority-scope-mismatch",
                 )
 
@@ -557,14 +559,14 @@ class RevisionScopeTests(RevisionScopeFixture):
             ],
         }
         self.assertIsNone(
-            authority_scope_problem(
+            assess_report(
                 decode_report(
                     wire.encode(doc, scope=accepted_inputs(opaque.feed_bytes, opaque.policy_bytes)),
                     "audit",
                     wire.REVISION,
                 ),
                 opaque,
-            )
+            ).scope_problem
         )
 
     def test_collision_and_authority_conflicts_cannot_be_relabelled_as_warnings(self) -> None:
@@ -602,7 +604,7 @@ class RevisionScopeTests(RevisionScopeFixture):
             ],
         }
         decoded = decode_report(wire.unprojectable(failure), "audit", wire.REVISION)
-        self.assertIsNone(authority_scope_problem(decoded, None))
+        self.assertIsNone(assess_report(decoded, None).scope_problem)
 
     def test_publisher_reads_exact_event_blobs_with_isolated_git_and_no_fallback(self) -> None:
         def reconcile() -> tuple[str, Mock]:
@@ -789,7 +791,7 @@ class RevisionScopeTests(RevisionScopeFixture):
         short = wire.document("audit", observations=wire.OBSERVED, authority=1)
         frame = wire.child_output(wire.encode(short))
         with self.assertRaisesRegex(ValueError, "authority-scope-mismatch"):
-            live_checks._report(
+            live_checks._validated_report(
                 frame,
                 "audit",
                 wire.REVISION,
@@ -798,8 +800,8 @@ class RevisionScopeTests(RevisionScopeFixture):
                 audit_window=wire.ATTEMPT,
                 run=wire.BINDING,
             )
-        with patch.object(live_checks, "authority_scope_problem", return_value=None):
-            exported = live_checks._report(
+        with patch.object(validation, "authority_scope_problem", return_value=None):
+            exported = live_checks._validated_report(
                 frame,
                 "audit",
                 wire.REVISION,
@@ -807,7 +809,7 @@ class RevisionScopeTests(RevisionScopeFixture):
                 obligations=wire.OBLIGATIONS,
                 audit_window=wire.ATTEMPT,
                 run=wire.BINDING,
-            )
+            ).line
         client = Mock()
         client.find.return_value = _OPEN
         publication = wire.document("publication", observations={})

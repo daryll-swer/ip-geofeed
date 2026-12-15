@@ -24,7 +24,7 @@ from ip_geofeed.domain.reports import (
     Work,
 )
 from ip_geofeed.evidence.encoding import RUN_BINDING_RESERVE, finalise_report
-from ip_geofeed.github.reporting import validate_report
+from ip_geofeed.evidence.validation import validate_report
 from ip_geofeed.networking.deadlines import Deadline, FetchError
 from ip_geofeed.networking.transport import Response
 from ip_geofeed.publication.verification import verify_publication

@@ -719,6 +719,31 @@ and its current check, inclusive. Reject a start more than two seconds
 before `created_at`; small inversions have occurred on reruns. A rerun can
 start much later than creation. Recheck currency before any issue write.
 
+## Receiver assessment
+
+Verify the **same report twice across the trust boundary**, not twice
+while deciding a single response. The workflow adapter checks the
+unstamped line against the child exit, event revision and accepted
+inputs. The publisher receives the stamped line and must repeat
+verification using its own trusted context. Neither receiver may
+reuse an earlier approval or the other report's discovery snapshot.
+
+Decoding establishes wire and execution consistency, not permission
+to recover. Within one receiver, derive the applicable receipt
+relationships and qualify the findings once per report and scope.
+Use that assessment for the decision and any rendered detail.
+After a scope rejection the adapter reads Git again for diagnostics.
+If the available inputs changed, assess that new context separately
+for the log only. It cannot reverse the rejection or supply a job output.
+Keep missing scope, disputed evidence and insufficient proof
+distinct. Never promote an incomplete report because it contains
+a supported failure or because a renderer omitted disputed detail.
+
+Test a clean pair, a warning pair and conflicting claims in either
+or both reports. Compare the exact adapter output, retained details,
+issue body and proposed mutation. Verify a later stale revision still
+stops the write. Check that rendering does not repeat corroboration.
+
 ## Recovery and tests
 
 Corroborate publication against the [parent's replies](adr/0021-execution-receipts.md#revision-checkpoints).

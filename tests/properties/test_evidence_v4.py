@@ -18,13 +18,14 @@ from ip_geofeed.domain.obligations import CellWitness, PrefixWitness, cover, par
 from ip_geofeed.domain.observations import ObservationEvidence
 from ip_geofeed.domain.policy import Policy
 from ip_geofeed.domain.reports import Report
-from ip_geofeed.evidence import encoding, validation
-from ip_geofeed.evidence.encoding import decode_receipts, encode_receipts
-from ip_geofeed.evidence.receipts import GroupSelection
+from ip_geofeed.evidence import execution_checks, receipts
+from ip_geofeed.evidence.decoding import decode_report
+from ip_geofeed.evidence.receipts import GroupSelection, decode_receipts, encode_receipts
+from ip_geofeed.evidence.validation import assess_report
 from ip_geofeed.geofeed.parser import parse_feed
 from ip_geofeed.geofeed.scope import revision_obligations
 from ip_geofeed.github import issues
-from ip_geofeed.github.reporting import authority_scope_problem, decode_report, render_issue_lines
+from ip_geofeed.github.reporting import render_issue_lines
 from ip_geofeed.networking.transport import Response
 from ip_geofeed.operations.audit import audit_feeds
 from tests.support import wire
@@ -138,16 +139,25 @@ class EvidenceV4Tests(unittest.TestCase):
             inputs = revision_obligations(wire.REVISION)
         self.assertIsNotNone(inputs)
         self.assertEqual(
-            live_checks._report(
+            live_checks._validated_report(
                 wire.child_output(raw),
                 "audit",
                 wire.REVISION,
                 0,
                 obligations=inputs,
                 audit_window=wire.ATTEMPT,
-            ),
+            ).line,
             raw,
         )
+
+    def test_assessed_report_does_not_alias_a_stage_mapping(self) -> None:
+        document = wire.document("publication", observations={})
+        report = decode_report(wire.encode(document), "publication", wire.REVISION)
+        stages = dict(report.stages)
+        assessment = assess_report(replace(report, stages=stages), wire.OBLIGATIONS)
+        stages.clear()
+        self.assertEqual(assessment.report.stages, report.stages)
+        self.assertEqual(assessment.report.outcome, "pass")
 
     def test_v3_unversioned_and_v4_without_receipts_do_not_decode(self) -> None:
         document = wire.document("audit", observations=wire.OBSERVED)
@@ -216,7 +226,7 @@ class EvidenceV4Tests(unittest.TestCase):
         self.assertEqual(decode_report(waiting, "audit", wire.REVISION).outcome, "warning")
         with self.assertRaises(ValueError):
             decode_report(reversed_groups, "audit", wire.REVISION)
-        with patch.object(encoding, "_ordered_incidence", return_value=True):
+        with patch.object(receipts, "_ordered_incidence", return_value=True):
             self.assertEqual(
                 decode_report(reversed_groups, "audit", wire.REVISION).outcome, "warning"
             )
@@ -231,7 +241,7 @@ class EvidenceV4Tests(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             decode_report(overflow, "audit", wire.REVISION)
-        with patch.object(encoding, "MAX_PARTITIONS", 512):
+        with patch.object(receipts, "MAX_PARTITIONS", 512):
             self.assertEqual(decode_report(overflow, "audit", wire.REVISION).outcome, "warning")
 
     def test_equal_sized_route_substitution_cannot_match_both_commitments(self) -> None:
@@ -246,7 +256,7 @@ class EvidenceV4Tests(unittest.TestCase):
             with self.subTest(field=field):
                 with self.assertRaisesRegex(ValueError, "missing or invalid report"):
                     decode_report(raw, "audit", wire.REVISION)
-                with patch.object(validation, "_check_route_commitments", return_value=None):
+                with patch.object(execution_checks, "_check_route_commitments", return_value=None):
                     self.assertEqual(decode_report(raw, "audit", wire.REVISION).outcome, "warning")
 
     def test_finding_attribution_uses_actual_group_and_remaining_address_cells(self) -> None:
@@ -265,11 +275,11 @@ class EvidenceV4Tests(unittest.TestCase):
             with self.subTest(label=label):
                 raw["findings"] = [failed | {"prefix": label}, reliable]
                 report = decode_report(json.dumps(raw), "publication", wire.REVISION)
-                problem = authority_scope_problem(report, inputs)
-                self.assertEqual(problem, None if label == first else "authority-scope-mismatch")
-                lines = "\n".join(
-                    render_issue_lines(report, "publication", problem=problem, obligations=inputs)
+                assessment = assess_report(report, inputs)
+                self.assertEqual(
+                    assessment.scope_problem, None if label == first else "authority-scope-mismatch"
                 )
+                lines = "\n".join(render_issue_lines(assessment, "publication"))
                 self.assertIn("input-warning", lines)
                 self.assertEqual("publication-http-status" in lines, label == first)
         raw["outcome"] = "warning"
@@ -289,9 +299,9 @@ class EvidenceV4Tests(unittest.TestCase):
         ):
             receipt["selections"] = b64(b"".join(pack("!I", cell) for cell in arrangement))
             self.assertEqual(
-                authority_scope_problem(
+                assess_report(
                     decode_report(json.dumps(raw), "publication", wire.REVISION), inputs
-                ),
+                ).scope_problem,
                 expected,
             )
 

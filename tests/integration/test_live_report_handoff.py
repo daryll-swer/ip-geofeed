@@ -2,10 +2,15 @@
 
 import json
 import shlex
+from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
+from io import StringIO
 from unittest.mock import patch
 
 from ip_geofeed.cli import COMMANDS
 from ip_geofeed.domain.common import object_fields
+from ip_geofeed.domain.networks import network
+from ip_geofeed.domain.obligations import InputObligations
 from ip_geofeed.domain.reports import (
     MAX_FINDINGS,
     MAX_REPORT_CHARS,
@@ -15,9 +20,10 @@ from ip_geofeed.domain.reports import (
     ReportOutcome,
     RunBinding,
 )
-from ip_geofeed.github.reporting import validate_report
+from ip_geofeed.evidence.validation import assess_report, validate_report
 from ip_geofeed.operations.publication import AUDIT_SECONDS
 from tests.reference.obligations import accepted_inputs
+from tests.support import wire
 from tests.support.fixtures import fixture_document, report_window, serialise_fixture
 from tests.support.live import (
     _CURRENT_RECEIPT,
@@ -243,7 +249,7 @@ class LiveChecksTests(LiveChecksFixture):
             patch.object(live_checks, "MAX_REPORT_CHARS", len(raw) - 1),
             self.assertRaises(ValueError),
         ):
-            live_checks._report(
+            live_checks._validated_report(
                 raw,
                 "audit",
                 REVISION,
@@ -304,6 +310,72 @@ class LiveChecksTests(LiveChecksFixture):
         self.assertIn(b"authority-scope-mismatch", result.stderr)
         self.assertIn(b"input-warning", result.stderr)
         self.assertFalse(self.output.exists())
+
+    def test_scope_rejection_requalifies_details_only_after_an_unequal_scope_reread(self) -> None:
+        before = InputObligations.derive(
+            frozenset({network("9.9.9.0/24"), network("11.0.0.0/24")}),
+            frozenset(),
+            b"9.9.9.0/24,,,,\r\n11.0.0.0/24,,,,\r\n",
+            MANAGED_OBLIGATIONS.policy_bytes,
+        )
+        doc = wire.document("audit", observations=wire.OBSERVED, authority=1, selected=1, managed=1)
+        doc.update(
+            revision=REVISION,
+            outcome="warning",
+            findings=[
+                {
+                    "stage": "feeds",
+                    "severity": "warning",
+                    "code": "omitted-fields",
+                    "prefix": "8.8.8.0/24",
+                }
+            ],
+        )
+        raw = wire.child_output(wire.encode(doc))
+        # If accepted before the child ran, this scope would allow forwarding.
+        self.assertEqual(
+            live_checks._validated_report(
+                raw,
+                "audit",
+                REVISION,
+                0,
+                obligations=MANAGED_OBLIGATIONS,
+                audit_window=wire.ATTEMPT,
+                run=RUN,
+            ).line,
+            forwarded(raw).decode("ascii").removesuffix("\n"),
+        )
+        for changed, later in ((False, replace(before)), (True, MANAGED_OBLIGATIONS)):
+            with (
+                self.subTest(changed=changed),
+                patch.object(
+                    live_checks, "revision_obligations", side_effect=(before, later)
+                ) as read,
+                patch.object(live_checks, "matches_working_inputs", return_value=True),
+                patch.object(
+                    live_checks, "_capture", return_value=(raw, 0, wire.ATTEMPT)
+                ) as capture,
+                patch.object(live_checks, "assess_report", wraps=assess_report) as assess,
+                redirect_stdout(StringIO()) as stdout,
+                redirect_stderr(StringIO()) as stderr,
+            ):
+                status = live_checks._check(
+                    "audit", REVISION, self.output, live_checks._Cancellation(), run=RUN
+                )
+            self.assertEqual((status, stdout.getvalue()), (2, ""))
+            self.assertFalse(self.output.exists())
+            self.assertEqual(read.call_count, 2)
+            capture.assert_called_once()
+            self.assertEqual(
+                [entry.args[1] for entry in assess.call_args_list],
+                [before, later] if changed else [before],
+            )
+            if changed:
+                self.assertIs(assess.call_args_list[0].args[0], assess.call_args_list[1].args[0])
+            log = stderr.getvalue()
+            self.assertIn("ERROR: audit authority-scope-mismatch", log)
+            self.assertEqual("`omitted-fields` (`8.8.8.0/24`) (warning)" in log, changed)
+            self.assertEqual("unverified detail" in log, not changed)
 
     def test_adapter_blocks_a_pass_if_either_working_blob_drifted_before_or_during_child(
         self,

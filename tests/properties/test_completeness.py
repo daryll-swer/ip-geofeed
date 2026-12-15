@@ -17,8 +17,8 @@ from ip_geofeed.domain.reports import (
     Work,
 )
 from ip_geofeed.evidence.encoding import finalise_report
+from ip_geofeed.evidence.validation import validate_report
 from ip_geofeed.github.issues import TrackingIssue
-from ip_geofeed.github.reporting import validate_report
 from tests.support.fixtures import (
     complete_work,
     issue_lines,
@@ -166,14 +166,14 @@ class ProducerTests(unittest.TestCase):
                     raw = serialise_fixture(report)
                     self.assertEqual(validate_report(raw, mode, REVISION), "incomplete")
                     self.assertEqual(
-                        live_checks._report(
+                        live_checks._validated_report(
                             (raw + "\n").encode("ascii"),
                             mode,
                             REVISION,
                             2,
                             obligations=OBLIGATIONS,
                             audit_window=report_window(),
-                        ),
+                        ).line,
                         raw,
                     )
                     self.assertFalse(issue_lines(raw, mode, REVISION)[0])
@@ -371,7 +371,7 @@ class CompletenessTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_report(raw, mode, REVISION)
         with self.assertRaises(ValueError):
-            live_checks._report(
+            live_checks._validated_report(
                 (raw + "\n").encode("ascii"),
                 mode,
                 REVISION,
@@ -393,18 +393,18 @@ class CompletenessTests(unittest.TestCase):
                 self.assertIs(issue_lines(raw, mode, REVISION)[0], not warning)
                 data = (raw + "\n").encode("ascii")
                 self.assertEqual(
-                    live_checks._report(
+                    live_checks._validated_report(
                         data,
                         mode,
                         REVISION,
                         0,
                         obligations=OBLIGATIONS,
                         audit_window=report_window(),
-                    ),
+                    ).line,
                     raw,
                 )
                 with self.assertRaises(ValueError):
-                    live_checks._report(
+                    live_checks._validated_report(
                         data,
                         mode,
                         REVISION,

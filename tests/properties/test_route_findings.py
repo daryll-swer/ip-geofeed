@@ -10,7 +10,8 @@ from ip_geofeed.domain.execution import Disposition
 from ip_geofeed.domain.networks import network
 from ip_geofeed.domain.observations import ObservationEvidence
 from ip_geofeed.domain.reports import Report
-from ip_geofeed.evidence.validation import decode_report, route_finding_problem, verified_findings
+from ip_geofeed.evidence.decoding import decode_report
+from ip_geofeed.evidence.validation import assess_report
 from ip_geofeed.github import issues
 from tests.reference.route_findings import Claim, fits
 from tests.support import wire
@@ -106,7 +107,7 @@ class RouteFindingTests(unittest.TestCase):
         self, audit: str, retained: tuple[Claim, ...], *, status: int
     ) -> None:
         with patch.object(live_checks, "_stderr") as diagnostics:
-            forwarded = live_checks._report(
+            forwarded = live_checks._validated_report(
                 wire.child_output(audit),
                 "audit",
                 wire.REVISION,
@@ -114,10 +115,10 @@ class RouteFindingTests(unittest.TestCase):
                 obligations=wire.MANAGED_OBLIGATIONS,
                 audit_window=wire.ATTEMPT,
                 run=wire.BINDING,
-            )
+            ).line
         self.assertEqual(forwarded, wire.forwarded(object_fields(load_json(audit))))
         report = decode_report(forwarded, "audit", wire.REVISION, run=wire.BINDING)
-        qualified = verified_findings(report, wire.MANAGED_OBLIGATIONS)
+        qualified = assess_report(report, wire.MANAGED_OBLIGATIONS).findings
         self.assertCountEqual(
             [f.document() for f in qualified], [_row(claim) for claim in retained]
         )
@@ -129,8 +130,9 @@ class RouteFindingTests(unittest.TestCase):
             obligations=wire.MANAGED_OBLIGATIONS,
             window=wire.ATTEMPT,
         )
+        assert decision.audit is not None
         self.assertEqual(
-            (decision.decision, decision.audit_route_problem), ("invalid-evidence", _CONTRADICTION)
+            (decision.decision, decision.audit.route_problem), ("invalid-evidence", _CONTRADICTION)
         )
         client = Mock()
         client.find.return_value = _OPEN
@@ -260,9 +262,11 @@ class RouteFindingTests(unittest.TestCase):
                                 decoded = decode_report(
                                     wire.encode(document), "audit", wire.REVISION
                                 )
-                                self.assertEqual(route_finding_problem(decoded) is not None, wrong)
+                                self.assertEqual(
+                                    assess_report(decoded, None).route_problem is not None, wrong
+                                )
                                 self.assertCountEqual(
-                                    [f.document() for f in verified_findings(decoded, None)],
+                                    [f.document() for f in assess_report(decoded, None).findings],
                                     [_row(claim) for claim in supported],
                                 )
             # With three evaluated routes and no anchor, naming just one timeout
@@ -272,7 +276,7 @@ class RouteFindingTests(unittest.TestCase):
             decoded = decode_report(
                 wire.encode(_audit(hidden, labels[:3], labels[3:])), "audit", wire.REVISION
             )
-            self.assertIsNone(route_finding_problem(decoded))
+            self.assertIsNone(assess_report(decoded, None).route_problem)
 
     def test_route_reason_subsets_permutations_duplicates_and_opaque_capacity(self) -> None:
         for first, second in (("11.0.0.0/24", "11.0.1.0/24"), ("2600::/48", "2600:0:1::/48")):
@@ -299,11 +303,12 @@ class RouteFindingTests(unittest.TestCase):
                                     self.assertEqual(len(report.findings), len(set(sequence)))
                                     compatible = fits(sequence, evaluated, ())
                                     self.assertEqual(
-                                        route_finding_problem(report) is None, compatible
+                                        assess_report(report, None).route_problem is None,
+                                        compatible,
                                     )
                                     if compatible:
                                         self.assertEqual(
-                                            verified_findings(report, None),
+                                            assess_report(report, None).findings,
                                             frozenset(report.findings),
                                         )
 
@@ -338,18 +343,18 @@ class RouteFindingTests(unittest.TestCase):
                 document = _audit(claims, evaluated, pending, observed=observed)
                 decoded = decode_report(wire.encode(document), "audit", wire.REVISION)
                 self.assertEqual(
-                    route_finding_problem(decoded), _CONTRADICTION if disputed else None
+                    assess_report(decoded, None).route_problem, _CONTRADICTION if disputed else None
                 )
                 if len(claims) == 2 and disputed:
                     self.assertEqual(
-                        {f.prefix for f in verified_findings(decoded, None)},
+                        {f.prefix for f in assess_report(decoded, None).findings},
                         {label for label, reason in claims if reason != "interrupted"},
                     )
                 if len(claims) == 1:
-                    self.assertEqual(bool(verified_findings(decoded, None)), not disputed)
+                    self.assertEqual(bool(assess_report(decoded, None).findings), not disputed)
                 if len(claims) == 3:
                     self.assertEqual(
-                        {f.prefix for f in verified_findings(decoded, None)},
+                        {f.prefix for f in assess_report(decoded, None).findings},
                         {b} if (a, "interrupted") in claims else {a},
                     )
 
@@ -364,9 +369,9 @@ class RouteFindingTests(unittest.TestCase):
             with self.subTest(evaluated=evaluated):
                 raw = wire.encode(_audit(claims, evaluated))
                 decoded = decode_report(raw, "audit", wire.REVISION)
-                self.assertEqual(route_finding_problem(decoded), _CONTRADICTION)
+                self.assertEqual(assess_report(decoded, None).route_problem, _CONTRADICTION)
                 self.assertEqual(
-                    {(f.code, f.prefix) for f in verified_findings(decoded, None)},
+                    {(f.code, f.prefix) for f in assess_report(decoded, None).findings},
                     {("rpki-not-found", None)} if len(evaluated) == 2 else set(),
                 )
 
@@ -381,7 +386,7 @@ class RouteFindingTests(unittest.TestCase):
         self.assertFalse(fits(claims, evaluated, ()))
         audit = _audit(claims, evaluated)
         with patch.object(live_checks, "_stderr") as diagnostics:
-            forwarded = live_checks._report(
+            forwarded = live_checks._validated_report(
                 wire.child_output(wire.encode(audit)),
                 "audit",
                 wire.REVISION,
@@ -389,7 +394,7 @@ class RouteFindingTests(unittest.TestCase):
                 obligations=wire.MANAGED_OBLIGATIONS,
                 audit_window=wire.ATTEMPT,
                 run=wire.BINDING,
-            )
+            ).line
         emitted = "\n".join(call.args[0] for call in diagnostics.call_args_list)
         client = Mock()
         client.find.return_value = _OPEN
@@ -417,8 +422,9 @@ class RouteFindingTests(unittest.TestCase):
         recovery = issues.decide_recovery(
             audited, published, obligations=wire.MANAGED_OBLIGATIONS, window=wire.ATTEMPT
         )
+        assert recovery.audit is not None
         self.assertEqual(
-            (recovery.decision, recovery.audit_problem, recovery.audit_route_problem),
+            (recovery.decision, recovery.audit.scope_problem, recovery.audit.route_problem),
             ("invalid-evidence", None, _CONTRADICTION),
         )
 
@@ -486,9 +492,9 @@ class RouteFindingTests(unittest.TestCase):
                 document["findings"] = [{"stage": "rpki", "severity": "incomplete", "code": code}]
                 decoded = decode_report(wire.encode(document), "audit", wire.REVISION)
                 self.assertEqual(
-                    route_finding_problem(decoded), _CONTRADICTION if disputed else None
+                    assess_report(decoded, None).route_problem, _CONTRADICTION if disputed else None
                 )
-                self.assertEqual(bool(verified_findings(decoded, None)), not disputed)
+                self.assertEqual(bool(assess_report(decoded, None).findings), not disputed)
 
     def test_receivers_preserve_both_route_and_authority_evidence_problems(self) -> None:
         route = "11.0.0.0/24"
@@ -505,7 +511,7 @@ class RouteFindingTests(unittest.TestCase):
             patch.object(live_checks, "_stderr") as diagnostics,
             patch.object(issues, "revision_obligations", return_value=wire.MANAGED_OBLIGATIONS),
         ):
-            forwarded = live_checks._report(
+            forwarded = live_checks._validated_report(
                 wire.child_output(wire.encode(audit)),
                 "audit",
                 wire.REVISION,
@@ -513,7 +519,7 @@ class RouteFindingTests(unittest.TestCase):
                 obligations=wire.MANAGED_OBLIGATIONS,
                 audit_window=wire.ATTEMPT,
                 run=wire.BINDING,
-            )
+            ).line
             self.assertEqual(
                 issues.update(
                     client,
@@ -690,7 +696,7 @@ class RouteFindingTests(unittest.TestCase):
                 }
                 expected.add((_CONTRADICTION, None))
                 self.assertEqual({(f.code, f.prefix) for f in decoded.findings}, expected)
-                forwarded = live_checks._report(
+                forwarded = live_checks._validated_report(
                     wire.child_output(raw),
                     "audit",
                     wire.REVISION,
@@ -698,7 +704,7 @@ class RouteFindingTests(unittest.TestCase):
                     obligations=None,
                     audit_window=wire.ATTEMPT,
                     run=wire.BINDING,
-                )
+                ).line
                 client = Mock()
                 client.find.return_value = _OPEN
                 with patch.object(
