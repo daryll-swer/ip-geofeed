@@ -524,6 +524,489 @@ class TerminalFindingsTests(unittest.TestCase):
                     invalid=index == 2,
                 )
 
+    def test_interrupted_selection_requires_a_cell_that_reached_selection(self) -> None:
+        cases = (
+            ("8.8.8.8/32", False, 1),
+            ("8.8.8.8/31", False, 2),
+            ("2600::1/128", False, 1),
+            ("2600::/127", False, 2),
+            ("10.0.0.1/32", True, 1),
+            ("10.0.0.0/31", True, 2),
+        )
+        for cidr, hidden, cells in cases:
+            label = None if hidden else cidr
+            inputs = _inputs((cidr,))
+            denial = _finding("authority", "lease-invalid", label)
+            missing = _finding(
+                "authority", "owned-reference-undiscoverable", label, severity="warning"
+            )
+            binding = _finding("authority", "plaintext-whois-url-binding", label, severity="info")
+            media = _finding(
+                "authority", "rdap-geofeed-media-type-missing", label, severity="warning"
+            )
+            late = _finding("authority", "deadline-exceeded", severity="incomplete")
+            stopped = _finding(
+                "authority", "lease-evidence-unavailable", label, severity="incomplete"
+            )
+            for stops, notes, reverse in product(
+                ((), (denial,), (missing,), (stopped,), (denial, missing), (stopped, missing)),
+                ((binding,), (media,), (binding, media)),
+                (False, True),
+            ):
+                rows = (*stops, *notes, late)
+                doc = _frame("publication", (1,), (), (), rows[::-1] if reverse else rows)
+                doc["discovery"] = None
+                stages = object_fields(doc["stages"])
+                stages["authority"] = wire.execution("incomplete", "work-incomplete", 1, 1, 0)
+                stages["publication"] = wire.execution("skipped", "authority-blocked", None, 0, 0)
+                with self.subTest(cidr=cidr, stops=stops, notes=notes, reverse=reverse):
+                    conflict = len(stops) >= cells
+                    self.assert_handoff(
+                        "publication", doc, inputs, (late,) if conflict else rows, invalid=conflict
+                    )
+
+    def test_delegated_selection_respects_static_and_projected_query_capacity(self) -> None:
+        for cidr in ("8.8.8.8/32", "8.8.8.8/31", "2600::1/128", "10.0.0.1/32"):
+            prefix = network(cidr)
+            inputs = InputObligations.derive(frozenset(), frozenset({prefix}), b"", b"")
+            label = None if cidr.startswith("10.") else cidr
+            denial = _finding("authority", "delegated-reference-missing", label)
+            note = _finding("authority", "plaintext-whois-url-binding", label, severity="info")
+            late = _finding("authority", "deadline-exceeded", severity="incomplete")
+            doc = _frame("publication", (1,), (), (), (denial, note, late))
+            doc["discovery"] = None
+            stages = object_fields(doc["stages"])
+            stages["authority"] = wire.execution("incomplete", "work-incomplete", 1, 1, 0)
+            stages["publication"] = wire.execution("skipped", "authority-blocked", None, 0, 0)
+            for bound, projected in product((False, True), repeat=2):
+                with self.subTest(cidr=cidr, bound=bound, projected=projected):
+                    raw = wire.encode(doc) if projected else wire.unprojectable(doc)
+                    report = decode_report(raw, "publication", wire.REVISION)
+                    result = assess_report(report, inputs if bound else None)
+                    conflict = prefix.num_addresses == 1 and (bound or label is not None)
+                    self.assertEqual(result.terminal_problem is not None, conflict)
+                    self.assertEqual(
+                        {f.code for f in result.terminal_disputes.incompatible},
+                        {denial["code"], note["code"]} if conflict else set(),
+                    )
+
+    def test_hidden_pending_query_cannot_borrow_a_failed_or_unattempted_address(self) -> None:
+        late = _finding("authority", "deadline-exceeded", severity="incomplete")
+        stopped = _finding("authority", "lease-evidence-unavailable", severity="incomplete")
+        note = _finding("authority", "plaintext-whois-url-binding", severity="info")
+        denial = _finding("authority", "lease-invalid")
+        for projected, pending, extra, reverse in product(
+            (False, True), (1, 2), (1, 2), (False, True)
+        ):
+            first = "10.0.0.0/32" if pending == 1 else "10.0.0.0/31"
+            second = "10.0.0.4/31" if projected else "10.0.0.4/32"
+            inputs = _inputs((first, second))
+            failed = projected and extra == 1
+            rows = (late, stopped, note, denial) if failed else (late, stopped, note)
+            doc = _frame(
+                "publication", (1, 3 if failed else 1), (), (), rows[::-1] if reverse else rows
+            )
+            doc["discovery"] = None
+            stages = object_fields(doc["stages"])
+            stages["authority"] = wire.execution(
+                "incomplete", "work-incomplete", 2, 2 if projected else extra, int(failed)
+            )
+            stages["publication"] = wire.execution("skipped", "authority-blocked", None, 0, 0)
+            with self.subTest(projected=projected, pending=pending, extra=extra, reverse=reverse):
+                raw = wire.encode(doc) if projected else wire.unprojectable(doc)
+                result = assess_report(decode_report(raw, "publication", wire.REVISION), inputs)
+                conflict = pending == 1 and extra == 1
+                self.assertEqual(
+                    {f.code for f in result.terminal_disputes.incompatible},
+                    {note["code"], stopped["code"]} if conflict else set(),
+                )
+                self.assertFalse(result.terminal_disputes.unverified)
+                if failed:
+                    self.assertIn(denial["code"], {f.code for f in result.findings})
+
+    def test_hidden_cell_assignment_matches_explicit_address_choices(self) -> None:
+        stopped = _finding("authority", "lease-evidence-unavailable", severity="incomplete")
+        missing = _finding("authority", "owned-reference-undiscoverable", severity="warning")
+        note = _finding("authority", "plaintext-whois-url-binding", severity="info")
+        for left, right, attempts, include_miss in product((1, 2), (1, 2), (1, 2), (False, True)):
+            inputs = _inputs((f"10.0.0.0/{33 - left}", f"10.0.0.4/{33 - right}"))
+            claims = (stopped, note, missing) if include_miss else (stopped, note)
+            # Each of these three outcomes needs its own address. Enumerate
+            # physical choices directly, independently of receipt grouping.
+            owners = (0,) * left + (1,) * right
+            possible = any(
+                len({owners[i] for i in chosen}) <= attempts
+                for chosen in combinations(range(len(owners)), len(claims))
+            )
+            doc = _frame("publication", (1, 1), (), (), claims)
+            doc["discovery"] = None
+            stages = object_fields(doc["stages"])
+            stages["authority"] = wire.execution("incomplete", "work-incomplete", 2, attempts, 0)
+            stages["publication"] = wire.execution("skipped", "authority-blocked", None, 0, 0)
+            report = decode_report(wire.unprojectable(doc), "publication", wire.REVISION)
+            with self.subTest(left=left, right=right, attempts=attempts, miss=include_miss):
+                result = assess_report(report, inputs)
+                self.assertEqual(result.terminal_problem is None, possible)
+                self.assertFalse(result.terminal_disputes.unverified)
+
+    def test_irr_support_needs_a_lease_cell_not_an_owned_miss(self) -> None:
+        for width, hidden, leased in product((1, 2), (False, True), (False, True)):
+            cidr = ("10.0.0.0" if hidden else "8.8.8.8") + f"/{33 - width}"
+            label = None if hidden else cidr
+            support = _finding("authority", "lease-supported-by-apnic-irr", label, severity="info")
+            miss = (
+                _finding("authority", "leased-reference-missing", label)
+                if leased
+                else _finding(
+                    "authority", "owned-reference-undiscoverable", label, severity="warning"
+                )
+            )
+            late = _finding("authority", "deadline-exceeded", severity="incomplete")
+            rows = (support, miss, late)
+            doc = _frame("publication", (1,), (), (), rows)
+            doc["discovery"] = None
+            stages = object_fields(doc["stages"])
+            stages["authority"] = wire.execution("incomplete", "work-incomplete", 1, 1, 0)
+            stages["publication"] = wire.execution("skipped", "authority-blocked", None, 0, 0)
+            conflict = width == 1 and not leased
+            with self.subTest(width=width, hidden=hidden, leased=leased):
+                self.assert_handoff(
+                    "publication",
+                    doc,
+                    _inputs((cidr,)),
+                    (late,) if conflict else rows,
+                    invalid=conflict,
+                )
+
+    def test_cell_search_exhaustion_preserves_independent_named_denial(self) -> None:
+        denial = _finding("authority", "lease-invalid", "8.8.8.0/24")
+        stopped = _finding("authority", "lease-evidence-unavailable", severity="incomplete")
+        note = _finding("authority", "plaintext-whois-url-binding", severity="info")
+        late = _finding("authority", "deadline-exceeded", severity="incomplete")
+        doc = _frame("publication", (3, 1), (), (), (denial, stopped, note, late))
+        doc["discovery"] = None
+        stages = object_fields(doc["stages"])
+        stages["authority"] = wire.execution("incomplete", "work-incomplete", 2, 2, 1)
+        stages["publication"] = wire.execution("skipped", "authority-blocked", None, 0, 0)
+        report = decode_report(wire.encode(doc), "publication", wire.REVISION)
+        for budget in (0, 1):
+            with (
+                self.subTest(budget=budget),
+                patch.object(registration, "_REGISTRATION_SUBSETS", budget),
+            ):
+                result = assess_report(report, _inputs(("8.8.8.0/24", "10.0.0.0/32")))
+                self.assertEqual(result.terminal_problem, "terminal-finding-unverified")
+                self.assertCountEqual([f.document() for f in result.findings], (late, denial))
+
+    def test_anonymous_receipts_charge_selections_to_the_same_named_query(self) -> None:
+        support = _finding(
+            "authority", "lease-supported-by-apnic-irr", "9.9.9.0/24", severity="info"
+        )
+        for label, width in (("8.8.8.8/32", 1), ("8.8.8.8/31", 2), ("2001:4860::/127", 2)):
+            missing = _finding(
+                "authority", "owned-reference-undiscoverable", label, severity="warning"
+            )
+            for count, first in product((1, 2), (0, 1)):
+                links = tuple(sorted(((0, 1),) + ((first,),) * (count - 1)))
+                states = (4, 2) if first == 0 else (2, 4)
+                doc = _frame("publication", states, links, (2,) * count, (support, missing))
+                with self.subTest(label=label, count=count, first=first):
+                    decoded = decode_report(wire.encode(doc), "publication", wire.REVISION)
+                    result = assess_report(decoded, None)
+                    self.assertEqual(result.scope_problem, "authority-scope-unavailable")
+                    self.assertEqual(result.terminal_problem is None, count + 1 <= width)
+                    self.assertFalse(result.terminal_disputes.unverified)
+                    self.assertCountEqual(
+                        [f.document() for f in result.findings],
+                        [support, missing] if count + 1 <= width else [support],
+                    )
+
+    def test_anonymous_competition_cannot_discredit_an_independent_sibling(self) -> None:
+        labels = ("8.8.8.8/32", "8.8.8.10/31", "8.8.8.12/30", None)
+        outcomes = (Disposition.COMPLETE, Disposition.WARNING)
+        for counts, pair, states in product(
+            product(range(3), repeat=2), combinations(labels, 2), product(outcomes, repeat=2)
+        ):
+            slots = tuple(AuthoritySlot(s, n) for s, n in zip(states, counts, strict=True))
+            rows = tuple(
+                Finding("authority", "warning", "owned-reference-undiscoverable", label)
+                for label in pair
+            )
+            # Two distinct names (or one name and one hidden query) require
+            # separate receipts. A singleton impossibility is not competition.
+            options = [
+                {
+                    i
+                    for i, state in enumerate(states)
+                    if state == Disposition.WARNING
+                    and (label is None or network(label).num_addresses > counts[i])
+                }
+                for label in pair
+            ]
+            rejected = {row for row, keys in zip(rows, options, strict=True) if not keys}
+            if all(options) and len(set.union(*options)) == 1:
+                rejected.update(rows)
+            with self.subTest(counts=counts, labels=pair, states=states):
+                result = disputed_authority_operations(
+                    rows, Work(2, 2, 2), None, lambda _: True, aggregate=slots
+                )
+                self.assertEqual(result.incompatible, rejected)
+                self.assertFalse(result.unverified)
+
+    def test_anonymous_capacity_search_exhaustion_is_not_a_contradiction(self) -> None:
+        slots = (AuthoritySlot(Disposition.WARNING, 1), AuthoritySlot(Disposition.WARNING))
+        rows = tuple(
+            Finding("authority", "warning", "owned-reference-undiscoverable", label)
+            for label in ("8.8.8.8/32", None)
+        )
+        with patch.object(registration, "_REGISTRATION_SUBSETS", 0):
+            result = disputed_authority_operations(
+                rows, Work(2, 2, 2), None, lambda _: True, aggregate=slots
+            )
+        self.assertFalse(result.incompatible)
+        self.assertEqual(result.unverified, set(rows))
+
+    def test_bound_full_partition_excludes_denial_before_irr_competition(self) -> None:
+        label = "8.8.8.8/31"
+        scope = InputObligations.derive(
+            frozenset({network(label)}), frozenset({network("8.8.8.9/32")}), b"", b""
+        )
+        denial = _finding("authority", "lease-invalid", label)
+        support = _finding("authority", "lease-supported-by-apnic-irr", label, severity="info")
+        missing = _finding("authority", "delegated-reference-missing", label)
+        for rows in permutations((denial, missing, support)):
+            doc = _frame("publication", (3, 3), ((0,),), (0,), rows)
+            object_fields(doc["stages"])["publication"] = wire.execution(
+                "skipped", "authority-blocked", None, 0, 0
+            )
+            self.assert_handoff("publication", doc, scope, (missing, support), invalid=True)
+
+    def test_fixed_impossibility_cannot_exhaust_independent_anonymous_queries(self) -> None:
+        single, other = "8.8.8.8/32", "9.9.9.9/32"
+        missing = Finding("authority", "warning", "owned-reference-undiscoverable", single)
+        support = Finding("authority", "info", "lease-supported-by-apnic-irr", other)
+        stops = tuple(
+            Finding("authority", "incomplete", code)
+            for code in (
+                "dns-timeout",
+                "network-io-unavailable",
+                "api-http-status",
+                "tls-protocol-error",
+                "invalid-whois-query",
+            )
+        )
+        queries = AuthorityQueries(
+            {
+                label: AuthorityQuery(Span.of(network(label)), True, False, False, None, (1, 0))
+                for label in (single, other)
+            },
+            tuple(
+                AuthorityQuery(
+                    Span.of(network(f"10.0.{i}.0/{32 - i}")), False, True, False, None, (0, 2**i)
+                )
+                for i in range(1, 9)
+            ),
+            projected=False,
+        )
+        slots = (
+            AuthoritySlot(Disposition.WARNING, 1),
+            AuthoritySlot(Disposition.COMPLETE, 1),
+            *(AuthoritySlot(Disposition.INCOMPLETE, 0, 1) for _ in range(7)),
+        )
+        for rows in ((missing, support, *stops), (support, *stops)):
+            result = disputed_authority_operations(
+                rows, Work(9, 9, 2), queries, lambda _: True, aggregate=slots
+            )
+            self.assertEqual(result.incompatible, {missing}.intersection(rows))
+            self.assertFalse(result.unverified)
+
+        # Both evaluated receipts appear contested until the impossible
+        # name is removed. The pending pool is one short of five stops.
+        tight = (slots[0], AuthoritySlot(Disposition.FAILURE, 1), *slots[2:6])
+        # With a bare failure the miss survives, but it cannot compete
+        # for the warning receipt's already occupied address.
+        spare = (
+            slots[0],
+            AuthoritySlot(Disposition.FAILURE),
+            AuthoritySlot(Disposition.COMPLETE, 0, 1),
+            *slots[2:6],
+        )
+        for receipts in (tight, spare):
+            n = len(receipts)
+            result = disputed_authority_operations(
+                (missing, support, *stops),
+                Work(n, n, n - 4),
+                queries,
+                lambda _: True,
+                aggregate=receipts,
+            )
+            self.assertEqual(missing in result.incompatible, receipts == tight)
+            self.assertNotIn(support, result.incompatible | result.unverified)
+            self.assertTrue(set(stops) <= result.incompatible)
+            self.assertFalse(result.unverified)
+
+    def test_pending_named_reservation_precedes_both_attribution_checks(self) -> None:
+        label = "8.8.8.8/32"
+        named = Finding("authority", "incomplete", "lease-evidence-unavailable", label)
+        hidden = Finding("authority", "incomplete", "lease-evidence-unavailable")
+        miss = Finding("authority", "warning", "owned-reference-undiscoverable")
+        queries = AuthorityQueries(
+            {label: AuthorityQuery(Span.of(network(label)), True, False, False, None, (1, 0))},
+            tuple(
+                AuthorityQuery(Span.of(network(x)), True, False, False, None, (1, 0))
+                for x in ("10.0.0.1/32", "10.0.0.2/32")
+            ),
+            False,
+        )
+        for rows in permutations((named, hidden, miss)):
+            for work in (Work(3, 2, 1), Work(3, 3, 1)):
+                result = disputed_authority_operations(
+                    rows, work, queries, lambda _: True, aggregate=None
+                )
+                self.assertEqual(result.incompatible, {hidden} if work.attempted == 2 else set())
+                self.assertFalse(result.unverified)
+
+    def test_infeasible_named_query_cannot_reserve_pending_capacity(self) -> None:
+        for label, capacity in (("8.8.8.8/32", 1), ("8.8.8.8/31", 2)):
+            claims = (
+                Finding("authority", "incomplete", "lease-evidence-unavailable", label),
+                Finding("authority", "incomplete", "lease-evidence-unavailable"),
+                Finding("authority", "warning", "owned-reference-undiscoverable", label),
+                Finding("authority", "warning", "owned-reference-undiscoverable"),
+            )
+            queries = AuthorityQueries(
+                {
+                    label: AuthorityQuery(
+                        Span.of(network(label)), True, False, False, None, (capacity, 0)
+                    )
+                },
+                (
+                    AuthorityQuery(
+                        Span.of(network("10.0.0.1/32")), True, False, False, None, (1, 0)
+                    ),
+                ),
+                False,
+            )
+            for rows in permutations(claims):
+                result = disputed_authority_operations(
+                    rows, Work(2, 2, 1), queries, lambda _: True, aggregate=None
+                )
+                self.assertEqual(
+                    result.incompatible, frozenset(claims) if capacity == 1 else {claims[1]}
+                )
+                self.assertFalse(result.unverified)
+
+    def test_incidence_conflict_does_not_mask_overlapping_cell_conflicts(self) -> None:
+        label = "8.8.8.8/32"
+        claims = (
+            Finding("authority", "warning", "owned-reference-undiscoverable", label),
+            Finding("authority", "info", "lease-supported-by-apnic-irr", label),
+            Finding("authority", "incomplete", "lease-evidence-unavailable", label),
+        )
+        slot = AuthoritySlot(Disposition.INCOMPLETE)
+        for bound in (False, True):
+            query = AuthorityQuery(
+                Span.of(network(label)), True, False, False, slot if bound else None, (1, 0)
+            )
+            queries = AuthorityQueries({label: query}, (), bound)
+            for count in (1, 2, 3):
+                for rows in permutations(claims, count):
+                    result = disputed_authority_operations(
+                        rows,
+                        Work(1, 1, 0),
+                        queries,
+                        lambda _: True,
+                        aggregate=None if bound else (slot,),
+                    )
+                    self.assertFalse(result.unverified)
+                    self.assertEqual(
+                        result.incompatible, frozenset(rows) if count > 1 else frozenset()
+                    )
+
+    def test_impossible_names_do_not_consume_the_anonymous_subset_budget(self) -> None:
+        slots = (AuthoritySlot(Disposition.WARNING, 1),) * 25
+        impossible = tuple(
+            Finding("authority", "warning", "owned-reference-undiscoverable", f"8.8.8.{i}/32")
+            for i in range(24)
+        )
+        label = "9.9.9.8/31"
+        pair = (
+            Finding("authority", "warning", "owned-reference-undiscoverable", label),
+            Finding("authority", "info", "lease-supported-by-apnic-irr", label),
+        )
+        for rows in ((*impossible, *pair), (*pair, *impossible)):
+            result = disputed_authority_operations(
+                rows, Work(25, 25, 25), None, lambda _: True, aggregate=slots
+            )
+            self.assertEqual(result.incompatible, set(impossible))
+            self.assertFalse(result.unverified)
+
+    def test_excluded_name_cannot_create_artificial_attempt_pressure(self) -> None:
+        slots = (AuthoritySlot(Disposition.FAILURE, 0, 1),) * 24 + (
+            AuthoritySlot(Disposition.COMPLETE, 1),
+        )
+        claims = tuple(
+            finding
+            for i in range(24)
+            for label in (f"8.8.8.{2 * i}/31",)
+            for finding in (
+                Finding("authority", "warning", "owned-reference-undiscoverable", label),
+                Finding("authority", "info", "lease-supported-by-apnic-irr", label),
+            )
+        )
+        single = Finding("authority", "warning", "owned-reference-undiscoverable", "9.9.9.9/32")
+        for label in ("11.0.0.0/31", "11.0.0.0/32"):
+            support = Finding("authority", "info", "lease-supported-by-apnic-irr", label)
+            for rows in ((*claims, support), (*claims, single, support)):
+                result = disputed_authority_operations(
+                    rows, Work(25, 25, 25), None, lambda _: True, aggregate=slots
+                )
+                self.assertNotIn(support, result.incompatible | result.unverified)
+                self.assertEqual(single in result.incompatible, single in rows)
+                self.assertFalse(result.unverified)
+                self.assertTrue(set(claims) <= result.incompatible)
+
+    def test_completed_irr_needs_managed_selection_unless_a_lease_could_have_failed(self) -> None:
+        for hidden, selected in product((False, True), repeat=2):
+            label = None if hidden else "8.8.8.8/31"
+            inputs = _inputs((label or "10.0.0.0/31", "11.0.0.0/24"))
+            support = _finding("authority", "lease-supported-by-apnic-irr", label, severity="info")
+            miss = _finding(
+                "authority", "owned-reference-undiscoverable", label, severity="warning"
+            )
+            rows = (support, miss)
+            doc = _frame("publication", (4, 2), ((0, 1) if selected else (1,),), (2,), rows)
+            if not selected:
+                object_fields(doc["receipts"])["absent_sha256"] = sha256(
+                    pack("!HH", 0, 0)
+                ).hexdigest()
+            with self.subTest(hidden=hidden, selected=selected):
+                unbound = decode_report(wire.encode(doc), "publication", wire.REVISION)
+                # A named miss and support must occupy the same receipt.
+                # Hidden findings can use different anonymous receipts.
+                self.assertEqual(
+                    assess_report(unbound, None).terminal_problem is None, selected or hidden
+                )
+                if selected:
+                    self.assert_handoff("publication", doc, inputs, rows, invalid=False)
+                    continue
+                # The adapter must not forward disputed exit-zero reports.
+                raw = wire.encode(doc)
+                with patch.object(live_checks, "_stderr"), self.assertRaises(ValueError):
+                    live_checks._validated_report(
+                        wire.child_output(raw),
+                        "publication",
+                        wire.REVISION,
+                        0,
+                        obligations=inputs,
+                        audit_window=wire.ATTEMPT,
+                        run=wire.BINDING,
+                    )
+                received = decode_report(raw, "publication", wire.REVISION)
+                result = assess_report(received, inputs)
+                self.assertEqual(result.terminal_problem, "terminal-finding-contradiction")
+                self.assertEqual([f.document() for f in result.findings], [miss])
+
     def test_receiptless_registration_notes_still_need_attempted_work(self) -> None:
         missing = _finding("authority", "receipt-evidence-unavailable", severity="incomplete")
         for code, attempted, opaque in product(
@@ -870,8 +1353,8 @@ class TerminalFindingsTests(unittest.TestCase):
         earlier = _finding("input", "omitted-fields", severity="warning")
         delegated = _finding("authority", "delegated-reference-missing")
         modes: tuple[wire.Mode, ...] = ("audit", "publication")
-        for mode, count, failures, shape, reverse in product(
-            modes, (2, 4), (1, 2), ("disjoint", "shared", "named"), (False, True)
+        for mode, count, failures, shape, reverse, all_managed in product(
+            modes, (2, 4), (1, 2), ("disjoint", "shared", "named"), (False, True), (False, True)
         ):
             managed = {"disjoint": "10.0.0.0/24", "shared": "10.0.0.0/23", "named": "8.8.8.0/24"}[
                 shape
@@ -887,7 +1370,7 @@ class TerminalFindingsTests(unittest.TestCase):
             doc = _frame(
                 mode,
                 (*((3,) * failures), *((2,) * (count - failures))),
-                (tuple(range(count)),),
+                (tuple(range(0 if all_managed else 1, count)),),
                 (2 if mode == "audit" else 0,),
                 rows[::-1] if reverse else rows,
             )
@@ -895,13 +1378,19 @@ class TerminalFindingsTests(unittest.TestCase):
                 object_fields(doc["stages"])["publication"] = wire.execution(
                     "skipped", "authority-blocked", None, 0, 0
                 )
-            conflict = failures == 1 and shape != "shared"
+            # A delegated-only query cannot carry a managed selection.
+            impossible = all_managed and shape != "shared"
+            conflict = (failures == 1 or impossible) and shape != "shared"
+            kept = (denial, earlier) if impossible else (earlier,) if conflict else rows
             with self.subTest(
-                mode=mode, count=count, failures=failures, shape=shape, reverse=reverse
+                mode=mode,
+                count=count,
+                failures=failures,
+                shape=shape,
+                reverse=reverse,
+                all_managed=all_managed,
             ):
-                self.assert_handoff(
-                    mode, doc, scope, (earlier,) if conflict else rows, invalid=True
-                )
+                self.assert_handoff(mode, doc, scope, kept, invalid=True)
                 report = decode_report(wire.encode(doc), mode, wire.REVISION)
                 self.assertEqual(
                     assess_report(report, scope).terminal_problem,
@@ -1004,6 +1493,8 @@ class TerminalFindingsTests(unittest.TestCase):
                         len(classes),
                         len(pending),
                         receipts=tuple(eligible for _, _, _, _, eligible in cohort),
+                        managed_selections=selected,
+                        managed_queries=managed,
                     )
                     doc = _frame(
                         "publication",
@@ -1048,8 +1539,8 @@ class TerminalFindingsTests(unittest.TestCase):
         for selected, reverse in product((False, True), repeat=2):
             claims = (denial, note, stop)
             receipts = (
-                AuthoritySlot(Disposition.INCOMPLETE, False),
-                AuthoritySlot(Disposition.FAILURE, selected),
+                AuthoritySlot(Disposition.INCOMPLETE),
+                AuthoritySlot(Disposition.FAILURE, managed=int(selected)),
             )
             with self.subTest(selected=selected, reverse=reverse):
                 # The redacted note cannot share the named stop's query. It
@@ -1073,17 +1564,27 @@ class TerminalFindingsTests(unittest.TestCase):
         )
         denial = _finding("authority", "lease-no-irr")
         delegated = _finding("authority", "delegated-reference-missing")
-        for covering, failures, reverse in product((False, True), (1, 2), (False, True)):
+        for covering, failures, reverse, all_managed in product(
+            (False, True), (1, 2), (False, True), (False, True)
+        ):
             route = "100.0.0.0/8" if covering else "11.0.0.0/24"
             observed = _finding("rpki", "rpki-not-found", route)
             rows = (denial, delegated, observed)
             doc = _frame(
-                "audit", (3, failures + 1), ((0, 1),), (2,), rows[::-1] if reverse else rows
+                "audit",
+                (3, failures + 1),
+                ((0, 1) if all_managed else (1,),),
+                (2,),
+                rows[::-1] if reverse else rows,
             )
             digest = sha256(f"{route}\n".encode("ascii")).hexdigest()
             object_fields(doc["receipts"]).update(observed_sha256=digest, rpki_sha256=digest)
             kept = (delegated, observed) if not covering else rows if failures == 2 else (observed,)
-            with self.subTest(covering=covering, failures=failures, reverse=reverse):
+            if all_managed:
+                kept = (denial, observed) if covering else (observed,)
+            with self.subTest(
+                covering=covering, failures=failures, reverse=reverse, all_managed=all_managed
+            ):
                 self.assert_handoff("audit", doc, scope, kept, invalid=True)
 
     def test_unbound_opaque_stop_multiplicity_preserves_earlier_findings(self) -> None:
@@ -1924,7 +2425,7 @@ class TerminalFindingsTests(unittest.TestCase):
         missing = Finding("authority", "failure", "leased-reference-missing")
         irr = Finding("authority", "info", "lease-supported-by-apnic-irr")
         for second_managed, reverse in product((False, True), repeat=2):
-            failed = AuthoritySlot(Disposition.FAILURE, False)
+            failed = AuthoritySlot(Disposition.FAILURE)
             scope = AuthorityQueries(
                 {},
                 (

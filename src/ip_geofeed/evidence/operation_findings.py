@@ -15,10 +15,14 @@ from ip_geofeed.evidence.finding_contracts import (
 )
 from ip_geofeed.evidence.registration import (
     STOP_ROLES,
+    CellReceipt,
+    CellSlot,
     RegistrationClaim,
     SlotPattern,
     allocate_anonymous,
+    allocate_cells,
     allocate_registration,
+    reserved_stops,
 )
 from ip_geofeed.evidence.route_findings import RouteEvidence
 from ip_geofeed.evidence.terminal_findings import TerminalDisputes
@@ -38,9 +42,18 @@ class AuthoritySlot:
     """A receipt contributor without any assumed prefix identity."""
 
     state: Disposition
-    selected: bool
+    managed: int = 0
+    delegated: int = 0
+
+    @property
+    def selected(self) -> bool:
+        return self.managed + self.delegated > 0
 
     def admits(self, claim: RegistrationClaim) -> bool:
+        # Without interruption or failure a leased cell must have committed
+        # a managed reference. This is knowable even before policy binding.
+        if claim.role == "irr" and self.state in {Disposition.WARNING, Disposition.COMPLETE}:
+            return self.managed > 0
         return self.state in claim.states and (
             claim.role != "selection" or self.selected or self.state == Disposition.INCOMPLETE
         )
@@ -55,6 +68,7 @@ class AuthorityQuery:
     delegated: bool
     conflict: bool
     slot: AuthoritySlot | None
+    remaining: tuple[int, int] | None = field(default=None, repr=False)
 
     def admits(self, claim: RegistrationClaim) -> bool:
         scope = {
@@ -63,7 +77,23 @@ class AuthorityQuery:
             "delegated": self.delegated,
             "conflict": self.conflict,
         }
-        return scope[claim.partition] and (self.slot is None or self.slot.admits(claim))
+        if not scope[claim.partition] or (self.slot is not None and not self.slot.admits(claim)):
+            return False
+        # A bound selection may have used the last address. Remove an
+        # impossible competitor before it can discredit a viable sibling.
+        if self.remaining is not None and self.slot is not None:
+            single = frozenset({claim})
+            return self.cells(single).fits(single)
+        return True
+
+    def cells(self, options: SlotPattern) -> CellSlot:
+        return CellSlot(
+            options,
+            self.remaining,
+            self.span.last - self.span.first + 1,
+            self.slot is not None and self.slot.selected,
+            self.slot is not None and self.slot.managed > 0,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,6 +145,17 @@ def disputed_single_stops(findings: tuple[Finding, ...], stage: ReportStage) -> 
     return stops if len(stops) > 1 else frozenset()
 
 
+def _eligible(
+    claim: RegistrationClaim, query: AuthorityQuery, can_cover: Callable[[Span], bool]
+) -> bool:
+    # Named route coverage is already checked against the public identity.
+    return query.admits(claim) and (
+        claim.finding.prefix is not None
+        or claim.finding.code != "lease-no-irr"
+        or can_cover(query.span)
+    )
+
+
 def _slot_patterns(
     claims: tuple[RegistrationClaim, ...],
     queries: AuthorityQueries | None,
@@ -131,14 +172,44 @@ def _slot_patterns(
     return Counter(
         options
         for query in queries.hidden
-        if (
-            options := frozenset(
-                c
-                for c in opaque
-                if query.admits(c) and (c.finding.code != "lease-no-irr" or can_cover(query.span))
-            )
-        )
+        if (options := frozenset(c for c in opaque if _eligible(c, query, can_cover)))
     )
+
+
+def _cell_slots(
+    claims: tuple[RegistrationClaim, ...],
+    queries: AuthorityQueries | None,
+    can_cover: Callable[[Span], bool],
+) -> Counter[CellSlot]:
+    named = {c.finding.prefix for c in claims if c.finding.prefix is not None}
+    if queries is None:
+        # No policy split is known. Only the total width of a named query is binding.
+        slots = Counter(
+            CellSlot(
+                frozenset(c for c in claims if c.finding.prefix == label),
+                None,
+                network(label).num_addresses,
+                False,
+            )
+            for label in sorted(named)
+        )
+        opaque = frozenset(c for c in claims if c.finding.prefix is None)
+        if opaque:
+            # Opaque queries still compete for receipts, but their widths are unknown.
+            slots[CellSlot(opaque, None, None, False)] = len(opaque)
+        return slots
+    slots = Counter()
+    contributors: list[tuple[str | None, AuthorityQuery]] = [
+        (name, queries.named[name]) for name in sorted(named)
+    ]
+    contributors.extend((None, query) for query in queries.hidden)
+    for label, query in contributors:
+        options = frozenset(
+            c for c in claims if c.finding.prefix == label and _eligible(c, query, can_cover)
+        )
+        if options:
+            slots[query.cells(options)] += 1
+    return slots
 
 
 def disputed_authority_operations(
@@ -158,16 +229,17 @@ def disputed_authority_operations(
     )
     patterns = _slot_patterns(claims, queries, work, can_cover)
     eligible_opaque = frozenset().union(*patterns)
-    anonymous = (
-        Counter(
-            options
+    # Keep cardinalities out of the small incidence-class subset search.
+    receipts: Counter[CellReceipt] | None = None
+    if aggregate is not None:
+        receipts = Counter(
+            CellReceipt(options, slot.managed, slot.delegated)
             for slot in aggregate
             if (options := frozenset(c for c in claims if slot.admits(c)))
         )
-        if aggregate is not None
-        else None
+    aggregate_eligible = (
+        frozenset().union(*(r.eligible for r in receipts)) if receipts is not None else None
     )
-    aggregate_eligible = frozenset().union(*anonymous) if anonymous is not None else None
     impossible = frozenset(
         c.finding
         for c in claims
@@ -182,15 +254,29 @@ def disputed_authority_operations(
     if not work.attempted:
         stage_stops = tuple(f for f in findings if f not in impossible)
         return TerminalDisputes(impossible | disputed_single_stops(stage_stops, "authority"))
-    if anonymous is not None:
-        incidence = allocate_anonymous(
-            viable, work, anonymous, policy=patterns if queries is not None else None
+    if receipts is not None:
+        result = allocate_anonymous(
+            viable,
+            work,
+            receipts,
+            _cell_slots(viable, queries, can_cover),
+            policy=patterns if queries is not None else None,
         )
-    else:
-        incidence = allocate_registration(
-            viable, work, patterns, projected=queries is not None and queries.projected
-        )
-    return TerminalDisputes(impossible | incidence.incompatible, incidence.unverified - impossible)
+        return TerminalDisputes(impossible | result.incompatible, result.unverified)
+    projected = queries is not None and queries.projected
+    slots = _cell_slots(viable, queries, can_cover)
+    if not projected:
+        reserved = reserved_stops(viable, work, slots)
+        impossible |= reserved
+        if reserved:
+            viable = tuple(c for c in viable if c.finding not in reserved)
+            slots = _cell_slots(viable, queries, can_cover)
+    incidence = allocate_registration(viable, work, patterns, projected=projected)
+    # A lease contradiction must not hide overlapping address-capacity
+    # conflicts. Both independent checks need the same viable claims.
+    cells = allocate_cells(viable, work, slots, None)
+    rejected = impossible | incidence.incompatible | cells.incompatible
+    return TerminalDisputes(rejected, (incidence.unverified | cells.unverified) - rejected)
 
 
 def _finding_key(f: Finding) -> tuple[str, str, str]:

@@ -47,6 +47,67 @@ transfer progress to another revision or mode. Reject such changes
 before fitting the report. The receivers must still compare the wire
 identity with their own invocation and accepted revision.
 
+Separate snapshots must not share mutable IP network instances
+with each other or the collector. Preserve opaque identity keys
+without invoking user copy hooks. A shallow replacement of one
+draft is not another call to the collector. Deduplicate equal public
+findings in first-seen order after qualification, before applying
+the wire limits. Do not merge their private contributor obligations.
+Check cardinality and membership when copying a set: a mutated key
+can collapse onto another key or leave a stale hash. Do not restore a
+manually removed diagnosis on the strength of an unrelated collection
+loss marker.
+
+Before interpreting a detached finding, compare it with the original
+collector rows. The only additive exception is an unlabelled input
+warning from the local parser vocabulary. Require the same completed
+input evaluation in both the original and supplied draft. Only the
+collector may introduce extensions. The input evaluation belongs to
+the revision, not the APNIC discovery generation. Rediscovery resets
+authority and downstream work, not that evaluation.
+Reject invented timeouts, loss markers,
+informational notes and severity changes. Omit unsupported additions,
+retain independently supported rows and withhold receipts. An injected
+marker cannot trigger compaction repair. Restoring supersession keeps
+qualified advisories without restoring withdrawn work.
+Before hashing supplied rows, reject drafts longer than the original
+collection plus 200 rows (a full public batch and its replay).
+The original collection has separate per-stage limits.
+
+For authority and downstream work, scrutinise diagnostics recorded
+on either side of the draft boundary. Require a common eligible
+contributor from the same discovery generation or a separately
+supported stage guard. A repeated result key cannot substantiate a
+diagnosis, irrespective of row order. Discarding a contested RPKI
+result cannot establish that the lookup is pending. Removing a binding
+must not remove the obligation. Restoring supersession restores a
+stop decision, not withdrawn evidence. Count only authority and URL attempts
+and unique matching results common to both snapshots. Resetting a
+stage invalidates its private evidence immediately, before any replan.
+A partial audit may retain independently witnessed selections.
+Losing only a registration cell prevents recovery and removes dependent
+attribution, not independent evidence of completed queries or a byte
+mismatch. Shared URL work does not transfer a prefix's delegated role.
+Reject a foreign collector, mode or revision even if all counts and
+epochs match. The collector identity stays private to the draft.
+Publication needs full authority. A confirmed post-input supersession
+preserves the historical input and currency counts. Those counts
+cannot restore a withdrawn input diagnosis or permit recovery.
+On confirmed supersession a reset invalidates the sweep plan, attempts
+and results. Keep the currency stop and skip the abandoned publication.
+Without a confirmed stop, losing the input or currency binding invalidates
+dependent work. An actual missing authority evaluation cannot support
+publication in v4. This differs from losing registration cells alone.
+Check query eligibility and cell conflicts against the same individually
+viable claims. Removing a conflict first can conceal another one. Missing skip justifications cannot
+be regenerated from a stage summary. The trusted pre-input stop requires its empty receipt; reject
+altered drafts that cannot supply one. Discard even loss markers from
+replaced discovery generations. Collision claims require
+surviving completed witnesses with a common reference across roles.
+Match each contributor's generation, partition, disposition and
+coverage separately. Loss of an unrelated partition still prevents
+receipt issuance, but must not erase an independently proved collision.
+
 Keep a private snapshot of the evidence behind that identity.
 Changing public work while leaving the revision untouched must not
 issue receipts. Include equal-count substitutions and removal of an
@@ -64,6 +125,15 @@ invent a replacement stage or issue a verdict for a malformed draft.
 The private route binding is required on every audit (including an
 RPKI skip) and forbidden on publication. Treat a mismatch as the
 same kind of structural error, not a reason to bypass qualification.
+Deleting or contradicting the observation while keeping a completed
+BGP lookup and its original private proof is also a structural error.
+A genuinely interrupted or replaced lookup is not a completed one;
+report it as incomplete and do not credit the previous route checks.
+
+A final publication availability guard requires the same generation,
+the same work plan and at least one planned URL still missing a result
+in both snapshots. An extra result or a different unfinished URL does
+not establish that observation.
 
 | Boundary | Required proof | Negative control |
 | --- | --- | --- |
@@ -193,6 +263,11 @@ for interruption, blocked dependencies and stale revisions.
 | Feeds, audit | Every distinct selected URL, including applicable delegated scopes | No selected URLs after discovery or unavailable discovery without usable selections |
 | Currency, publication | Current accepted revision at the required [checkpoints](adr/0011-publication-currency.md); public counts describe the latest guard | A different confirmed head supersedes. No answer is incomplete. |
 | Publication | Every distinct managed URL from the final discovery; a pass requires full matching bodies in one sweep and final currency | Blocked authority, supersession or a warning for a proven empty managed set |
+
+A BGP interruption requires a real diagnosis and one attempted,
+unevaluated lookup. Receipt loss and report limits do not diagnose
+an outage. Only the finaliser can issue the receipt-loss marker.
+A scope mismatch cannot establish that no feed URLs were selected.
 
 See [ADR 0016](adr/0016-publication-integrity.md) for the rediscovery
 reserve and full-body rule. A 304 cannot stand in for bytes. A failed
@@ -460,6 +535,24 @@ can emit either note before committing its selections. Do not infer
 absence from missing receipts or apply this rule to IRR support:
 lease authorisation can succeed even when no reference is found.
 
+An interrupted selection still needs one address that reached
+selection. Compatible selection notes may share it. For example,
+on one managed /32 a lease denial and a binding note compete for
+the same address. Dispute both, retaining independent evidence.
+A /31 may have room for both. Check each possible policy partition;
+do not charge a committed selection twice or infer a hidden address
+count without accepted scope. Require one assignment satisfying
+eligibility, attempts and remaining addresses together. A failed
+query cannot lend addresses to an interrupted one. If the bounded
+search cannot decide, mark unresolved claims unverified.
+IRR support needs a managed address. It may share a leased miss
+or a managed selection, but not an owned miss or delegated selection.
+On a complete or warning query there was no interruption or leased
+miss: require a committed managed selection for that support even
+when the receipt is anonymous. Do not assign names to hidden queries.
+When no anonymous receipt or attempt pressure connects a supported
+name to that search, retain its evidence even on exhaustion.
+
 Apply the attempted and pending bounds even when policy evidence is
 unavailable. Do not invent a classification for an unknown scope.
 If the available work can support the named and hidden queries
@@ -479,6 +572,26 @@ a query that could have warned. A selection on a clean completion
 and a failure with no selection do not supply that combination.
 Test these cases with the policy, without it and without receipts.
 Never use anonymous support to authorise recovery.
+
+For each occupied query, each committed selection consumes an address
+on its assigned receipt. Charge the managed and delegated selections
+against their respective capacities when known, otherwise against
+the named prefix width. Without policy, a hidden query has no known
+width but still consumes a distinct receipt. Do not deduct bound
+selections twice. Remove individually impossible bound claims before
+checking competition for a query. For example, a /32 cannot explain an owned miss
+on a receipt with one selection; a /31 can. Never let that impossible
+/32 discredit a second, feasible claim for the same receipt. When
+capacity can affect the answer, match whole query groups to receipts
+before deciding conflicts. Never enumerate address ranges. Check the fixed names before and
+during opaque placement. With enough attempts and an exclusive
+receipt, a supported name is independent of unrelated search. Remove
+individually impossible named claims before the subset search. A
+name with more fitting receipts than potential competitors cannot
+lose its last receipt to them. For small named-only cohorts, look
+for a distinct receipt per name that can serve all its locally feasible
+subsets. If this fails, use the remaining budget for joint search.
+Incomplete searches may still withhold otherwise valid detail.
 
 For bounded searches, group indistinguishable redacted claims by
 their role and which results could support them. Keep the original
@@ -780,6 +893,11 @@ retained contributor must still have its finding. A redacted
 failure needs a route that supplied that particular diagnosis.
 Legitimate collection limits remove the corresponding contributor
 with the detail. Subsequent wire fitting has its own loss markers.
+
+The v4 extension `http-timeout` requires pending work, but does not
+identify a specific stopping operation. It can accompany a recognised
+stop. In contrast, `dns-timeout` and `connect-unavailable` name two
+different stops and cannot both describe one lookup.
 
 **Route ownership.** Take route identities by value at admission.
 Freezing a collection does not freeze a caller's network objects.

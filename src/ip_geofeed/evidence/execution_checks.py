@@ -239,8 +239,13 @@ def _check_route_work(
             or (
                 _skip(rpki, StageReason.BGP_UNAVAILABLE)
                 and bgp.state == StageState.INCOMPLETE
-                and bgp.work.attempted == 1
-                and any(finding.severity == "incomplete" for finding in findings)
+                and bgp.work == Work(1, 1, 0)
+                # A transport or retention marker is not a lookup diagnosis.
+                and any(
+                    finding.severity == "incomplete"
+                    and finding.code not in {FINDING_LIMIT, SIZE_LIMIT, RECEIPTS_UNAVAILABLE}
+                    for finding in findings
+                )
             )
         )
     ):
@@ -270,7 +275,7 @@ def _check_audit(
             authority.state == StageState.INCOMPLETE and _skip(feeds, StageReason.AUTHORITY_BLOCKED)
         )
     elif counts.selected_urls == 0:
-        valid = _skip(feeds, StageReason.NO_SELECTED_URLS) or (
+        valid = (_accounted(authority) and _skip(feeds, StageReason.NO_SELECTED_URLS)) or (
             feeds.reason == StageReason.WORK_SCOPE_MISMATCH and _unstarted(feeds)
         )
     else:

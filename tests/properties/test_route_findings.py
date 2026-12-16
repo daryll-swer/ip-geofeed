@@ -119,6 +119,24 @@ def _projectable_observation(origins: tuple[Network, ...]) -> Report:
 
 
 class RouteFindingTests(unittest.TestCase):
+    def test_generic_extension_is_not_a_second_recognised_lookup_stop(self) -> None:
+        prefix = "11.0.0.0/24"
+        interruption = _row((prefix, "interrupted"))
+        dns = interruption | {"code": "dns-timeout"}
+        for code in ("http-timeout", "example-extension", "connect-unavailable"):
+            other = interruption | {"code": code}
+            for rows in ((dns, other), (other, dns)):
+                with self.subTest(rows=rows):
+                    document = _audit((), (), (prefix,)) | {"findings": rows}
+                    report = decode_report(wire.encode(document), "audit", wire.REVISION)
+                    result = assess_report(report, wire.MANAGED_OBLIGATIONS)
+                    conflict = code == "connect-unavailable"
+                    self.assertEqual(result.route_problem is not None, conflict)
+                    self.assertEqual(
+                        {f.code for f in result.findings},
+                        set() if conflict else {code, "dns-timeout"},
+                    )
+
     def test_route_labels_use_admitted_value_not_caller_broadcast_cache(self) -> None:
         for old, prefix, public in (
             ("10.0.0.0/24", "11.0.0.0/24", True),
@@ -412,6 +430,26 @@ class RouteFindingTests(unittest.TestCase):
                 actual = {(f.code, f.prefix) for f in decoded.findings if f.stage == "rpki"}
                 expected = {(_CONTRADICTION, None), ("rpki-invalid-length", str(sibling))}
                 self.assertEqual(actual, expected)
+
+    def test_dropped_results_cannot_recreate_a_pending_route_diagnosis(self) -> None:
+        routes = tuple(map(network, ("11.0.0.0/24", "11.0.1.0/24")))
+        report = _projectable_observation(routes)
+        report.start("rpki", routes)
+        for route, code in zip(routes, ("dns-timeout", "network-io-unavailable"), strict=True):
+            report.attempt("rpki", route)
+            report.record_route_result(route, None, (code,))
+        report.finish("rpki")
+        draft = report.snapshot()
+        done = (routes[0], Disposition.COMPLETE)
+        failed = (routes[0], Disposition.FAILURE)
+        for results in ((), (done,), (done, done), (done, failed), (failed, done)):
+            work = replace(draft.source.rpki, results=results)
+            final = finalise_report(replace(draft, source=replace(draft.source, rpki=work)))
+            codes = {f.code for f in final.findings}
+            self.assertEqual("dns-timeout" in codes, not results)
+            self.assertIn("network-io-unavailable", codes)
+            self.assertEqual(final.exit_status, 2)
+            self.assertEqual(final.receipts is None, bool(results))
 
     def test_frozen_route_projection_rejects_paired_deletion_and_reason_substitution(self) -> None:
         first, sibling = map(network, ("11.0.0.0/24", "11.0.1.0/24"))

@@ -4,24 +4,121 @@ Read [AGENTS.md](AGENTS.md), [architecture](ARCHITECTURE.md) and the applicable 
 
 ## Semantic consistency
 
-**Release status:** [#38 verified](https://github.com/daryll-swer/ip-geofeed/pull/38#issuecomment-7751302943)
-at `a5dc154`. Both hosted validations passed 774 tests. The audit
-covered nine registration queries and seven observed origins.
-Publication matched; the issue was unchanged. Neither partial audit
-is a clean acceptance review.
+**Release candidate:** [detached evidence ownership](#detached-evidence-ownership).
+Check the corresponding PR for hosted results and the accepted tree.
+
+**Release status:** [#39 verified](https://github.com/daryll-swer/ip-geofeed/pull/39#issuecomment-7752538769)
+at `4ad1b95`. Both hosted validations passed 775 tests. Nine registration
+queries, seven valid observed routes and a matching managed feed.
+No issue change. Both final audits remain outstanding.
 
 ### Publisher context
 
-The [independent job](docs/adr/0010-workflow-contracts.md#publisher-context)
-separates exact identity verification from the audit result. The new
-contracts rejected the previous workflow. Verify the exact shell check,
-job dependencies, no new grants and genuine main failure handling.
+The [independent gate](docs/adr/0010-workflow-contracts.md#publisher-context)
+and publisher skipped PR execution. On main, the gate logged metadata
+read only and passed before the publisher started. Both reports matched
+the publisher inputs. Synthetic shell tests accepted three exact
+contexts and rejected 137 others. No live failure was induced.
 
-Next: require strict offline checks and protected reviews, then check
-the gate and publisher are skipped on PRs and verify the accepted main
-run, publisher handoff and unchanged feed. Do not dispatch live test
-events. The separate report evidence follow-up and both final audits
-remain outstanding.
+### Detached evidence ownership
+
+Reproduced offline on the [previous release](https://github.com/daryll-swer/ip-geofeed/pull/38#issuecomment-7751302943):
+
+- Two snapshots shared mutable IP networks. Changing one invalidated
+  an untouched sibling, not an already finalised report.
+- Repeating one advisory 101 times in a detached draft consumed the
+  finding limit and changed warning to incomplete.
+- A pending single-address query admitted both a denial and a
+  selection note. Qualification silently preferred the denial.
+  Neither claim is independently preferable.
+
+The candidate detaches network values, counts distinct public
+findings after checking contributors and disputes incompatible claims
+on interrupted queries. In isolated tests, disabling those guards
+broke four snapshot cases, one retention case and 140 registration
+cases respectively. All controls passed with the guards enabled.
+The initial local checkpoint retained all 774 baseline tests and
+added thirteen regressions. The workflow integration adds the new
+gate contract from #39 and a further regression for partial scope changes.
+
+Review caught two intermediate defects. A draft with an address
+outside its network family could raise before preserving supersession.
+Also, a spare address on an unrelated hidden query could hide a
+conflict on the only pending query. Check capacity and eligibility
+on the same assignment. Preserve unrelated findings and test a
+two-address control as well as the singleton rejection.
+Do not restore withdrawn attempts when an unrelated network value is
+invalid. Distinguish leased and owned misses when charging IRR evidence.
+Exhaustion must not hide an independently supported named denial.
+Restoring a supersession decision cannot restore withdrawn work.
+Never normalise a malformed address into a matching attempt. For a
+warning, IRR support requires a managed selection even when the
+receipt cannot be bound to a prefix. Confirm that removing work
+and its contributor record together cannot revive an unsupported
+finding. Retain a collision only with surviving evidence on both sides.
+
+The follow-up candidate isolates collectors and tracks resets before
+replanning, checks original and surviving contributors, and counts
+only common attempts and unique matching results. It rejects invented
+timeouts. Only validated input advisories can add new information.
+Account for hidden registration selections, lease and interruption
+constraints together. Reserve pending attempts used by coherent named
+queries before checking overlapping conflicts. Charge each proposed
+assignment against the same eligible queries and address capacity.
+
+Verification against `4ad1b95`: all 775 baseline identities retained.
+The 826-test checkpoint passed the strict offline gate. Review exposed
+a pending-slot reservation error, invalidation of input-refusal skips
+and unsupported publication after loss of a currency attempt.
+The next gate passed 829 tests. Review then tightened the receiver's
+unavailable-BGP prerequisite, reset handling, damaged network fallback
+and address capacity before reserving pending slots. The revised
+producer and receiver controls passed 157 focused tests. The 64-way
+route matrix varies original stage, private work and supplied counts.
+Independent checks include 216 registration assignments, all orderings
+of a three-way /32 contradiction, and actual handoff with simulated
+writes for two 32,695-character reports. Search may withhold valid
+detail at its effort limits. No live issue experiment.
+
+The 832-test checkpoint passed before the final review changes.
+A delayed stop must exclude ordinary publication verdicts. A malformed
+caller-held network key now withholds unbound work; a damaged cached
+broadcast bound alone cannot erase a supported comparison. The overflow
+fixture now records the cells selecting its URLs. All 158 focused
+producer and handoff cases passed after these changes.
+
+The 833-test gate passed at 93.8% production statement coverage.
+Review then reproduced a missing broadcast cache raising during
+attribution and a damaged witness hiding an independently recorded
+comparison. Both now have regression coverage. All 159 focused cases
+passed. A two-address named query with one hidden singleton retained
+the named claims in all 24 permutations. Stop counts refer to input
+and currency, not withdrawn URL work. Preserve structural rejection
+when an observation is removed from an otherwise completed BGP lookup.
+
+The 834-test checkpoint passed. Further review reproduced three
+cases: a receipt marker substituted for a BGP interruption, a scope
+mismatch justified skipping all feeds, and a superseded sweep kept
+its URL plan across reset. Reject the unsupported skips and abandon
+the reset sweep. All 161 focused tests passed. The widened named
+query is now also a permanent positive control.
+
+The 836-test offline gate passed with 93.9% production statement
+coverage. All 24 isolated guard mutations were detected. Protected
+review and the adapter handoff confirmed that a zero-evaluation
+mismatch is disputed, not forwarded as a supported observation.
+
+[Accepted policy](docs/adr/0021-execution-receipts.md#clarification-publication-failures):
+retain a separately proven mismatch without receipts if only
+registration cells are lost. If a required authority query or revision
+check is missing, report incomplete and withhold dependent results.
+Neither case permits issue closure.
+
+Next: confirm the final tree and checks on the release PR.
+Require hosted validation, read-only audit and skipped PR writer.
+Verify both production workflows, actual reports, publication and
+reconciliation before two independent audits on one accepted SHA.
+Do not treat historical results below as current release evidence.
 
 ### Report identity and commitments
 
@@ -61,10 +158,8 @@ work identities. Two IPv4/IPv6 matrices rejected or flagged all 880
 observation and 742 evaluation substitutions, with 278 valid controls
 per matrix. These are synthetic checks, not live incidents.
 
-Next: verify the strict gates and independent reviews before protected release.
-Check the tested tree, both production reports and issue handoff.
-Record hosted evidence on the PR. Repeat both whole-repository
-audits on one unchanged accepted revision before sign-off.
+Protected release verification is recorded on PR #38. Repeat both
+whole-repository audits on one unchanged accepted revision before sign-off.
 
 Baseline: [PR #28](https://github.com/daryll-swer/ip-geofeed/pull/28#issuecomment-7677403161)
 at `bbc9268`. Local validation, comparison and strict checks passed:

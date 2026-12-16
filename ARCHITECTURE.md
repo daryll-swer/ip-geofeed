@@ -159,6 +159,10 @@ The two live operations emit [version 4 JSON](docs/evidence-contract.md) on stdo
 before collecting plans, attempts, results and diagnoses. Finalisation
 checks both the draft identity and the original evidence behind it.
 Copying completed work into a different draft must not grant a pass.
+Each snapshot owns its network values. Public message deduplication
+does not replace checks on the work behind each finding. Receivers
+check that interrupted queries leave room for an uncommitted selection
+after accounting for mutually exclusive cell outcomes.
 Rediscovery resets
 authority and dependent work together. A draft contains private
 identities: never log it or use it as a public report. Only

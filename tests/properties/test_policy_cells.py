@@ -8,7 +8,7 @@ from ip_geofeed.evidence.decoding import decode_report
 from ip_geofeed.evidence.validation import assess_report
 from ip_geofeed.github import issues
 from ip_geofeed.github.reporting import render_report_details
-from tests.reference.obligations import accepted_inputs
+from tests.reference.obligations import Scope, accepted_inputs
 from tests.support import wire
 from tests.support.scope import _EMPTY_POLICY, _OPEN, RevisionScopeFixture
 from tools import live_checks
@@ -475,9 +475,14 @@ class RevisionScopeTests(RevisionScopeFixture):
     def test_publisher_omits_impossible_negative_detail_only_when_policy_is_known(self) -> None:
         feed = b"11.0.0.0/31,,,,\r\n"
         scope = accepted_inputs(feed, _EMPTY_POLICY)
-        # Give both reported failures a failed receipt slot when the accepted
-        # scope is unknown. Only the accepted policy can exclude the label.
-        reported_scope = accepted_inputs(b"9.9.9.9/32,,,,\r\n" + feed, _EMPTY_POLICY)
+        # Both receipts have a selection. Only the /31 has room for a
+        # delegated miss as well, even without the accepted scope.
+        for label in ("9.9.9.9/32", "9.9.9.8/31"):
+            with self.subTest(label=label):
+                self._check_publisher_miss(feed, scope, label)
+
+    def _check_publisher_miss(self, feed: bytes, scope: Scope, label: str) -> None:
+        reported_scope = accepted_inputs(f"{label},,,,\r\n".encode("ascii") + feed, _EMPTY_POLICY)
         audit = wire.document(
             "audit", observations=wire.OBSERVED, authority=2, selected=1, managed=1
         ) | {
@@ -487,7 +492,7 @@ class RevisionScopeTests(RevisionScopeFixture):
                     "stage": "authority",
                     "severity": "failure",
                     "code": "delegated-reference-missing",
-                    "prefix": "9.9.9.9/32",
+                    "prefix": label,
                 },
                 {
                     "stage": "authority",
@@ -524,8 +529,9 @@ class RevisionScopeTests(RevisionScopeFixture):
                     "updated",
                 )
                 body = client.write.call_args.args[1]["body"]
-                self.assertEqual("delegated-reference-missing" in body, policy != _EMPTY_POLICY)
+                supported = policy != _EMPTY_POLICY and label == "9.9.9.8/31"
+                self.assertEqual("delegated-reference-missing" in body, supported)
                 self.assertIn("`audit/authority`: **failure**", body)
-                self.assertEqual("unverified detail" in body, policy == _EMPTY_POLICY)
+                self.assertEqual("unverified detail" in body, not supported)
                 self.assertIn("lease-does-not-cover-row", body)
                 self.assertIn("publication-byte-mismatch", body)

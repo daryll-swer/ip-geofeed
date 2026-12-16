@@ -22,6 +22,12 @@ def _minimal_disputes(count: int, fits: Callable[[tuple[int, ...]], bool]) -> fr
     return frozenset().union(*failures)
 
 
+def _available(
+    query: int, choices: frozenset[int], managed: frozenset[int], selected: frozenset[int]
+) -> frozenset[int]:
+    return choices if query in managed else choices - selected
+
+
 def registration_disputed(
     claims: tuple[tuple[frozenset[int], str | None, bool], ...],
     attempted: int,
@@ -29,6 +35,8 @@ def registration_disputed(
     *,
     owners: tuple[str | None, ...] | None = None,
     receipts: tuple[frozenset[int], ...] | None = None,
+    managed_selections: frozenset[int] = frozenset(),
+    managed_queries: frozenset[int] = frozenset(),
 ) -> frozenset[int]:
     """Enumerate fixture query assignments, independently of the receiver search."""
 
@@ -46,7 +54,8 @@ def registration_disputed(
                 _, lease, stops = claims[i]
                 by_query.setdefault(query, []).append((lease, stops))
                 if receipts is not None:
-                    receipt_domains[query] = receipt_domains.get(query, receipts[i]) & receipts[i]
+                    eligible = _available(query, receipts[i], managed_queries, managed_selections)
+                    receipt_domains[query] = receipt_domains.get(query, eligible) & eligible
             if len(by_query) > attempted:
                 continue
             if receipts is not None and not _fits(tuple(receipt_domains.values())):

@@ -53,17 +53,20 @@ _CSV_ERRORS = frozenset(
         "utf8-bom",
     }
 )
-_CSV_CODES = (
-    _CSV_ERRORS
-    | {f"{source}-{code}" for source in ("fetched", "managed") for code in _CSV_ERRORS}
-    | {
+INPUT_ADVISORIES = frozenset(
+    {
         "comma-in-locality",
         "extra-fields-ignored",
         "legacy-blank-country",
-        "lf-line-ending",
         "noncanonical-ipv6",
         "omitted-fields",
     }
+)
+_CSV_CODES = (
+    _CSV_ERRORS
+    | {f"{source}-{code}" for source in ("fetched", "managed") for code in _CSV_ERRORS}
+    | INPUT_ADVISORIES
+    | {"lf-line-ending"}
 )
 _INPUT_CODES = frozenset(
     {

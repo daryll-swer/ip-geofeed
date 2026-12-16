@@ -144,6 +144,14 @@ another URL's disposition. A combined byte-mismatch finding may cover
 several responses only if those responses actually mismatched.
 Reset this support with its work, even if a URL recurs.
 
+Independent drafts must own their network values. Frozen containers
+alone leave these objects shared and mutable. Copy network values at
+the snapshot boundary without copying opaque identity keys. Check
+each contributor before collapsing equal public findings for fitting.
+On interruption, a selection note still requires room for a selection
+after accounting for cells that stopped before selection. Dispute
+competing claims together when the known scope cannot fit both.
+
 Use one retention policy during collection and final fitting. Protect
 decisive representatives, prerequisites and loss markers. Check the
 frozen draft, project receipts and fit the complete line **before**
@@ -185,9 +193,14 @@ for a match, a blocked check or a failure of input or authority.
 
 Require the conclusive adapter path as well. An incomplete handoff
 does not attest the last sweep or final revision confirmation. Keep
-the negative observation without treating it as conclusive. Count
-discoveries separately from sweeps: when the initial download window
+the supported negative observation without treating it as conclusive.
+Count discoveries separately from sweeps: when the initial download window
 has expired, the first download may follow the second discovery.
+
+**Accepted clarification:** Losing
+registration cells alone does not erase a recorded comparison. If
+required authority or revision work is itself missing, v4 cannot
+support dependent publication results. Report incomplete without them.
 
 ## Consequences
 
