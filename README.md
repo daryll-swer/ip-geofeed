@@ -94,10 +94,10 @@ bootstrapping again. No global tool installation is needed.
 
 ### 2. Edit only the intended rows
 
-Use a text editor set to **UTF-8 without BOM and CRLF line endings**.
-Keep the final line ending. Git preserves the bytes of this file; it
-will not repair an editor's conversion to LF. Avoid spreadsheet conversions
-of postal codes and IPv6 addresses.
+Save your edits as **UTF-8**. Your editor can use LF or CRLF. The local
+validation step below takes care of the publication line endings before
+you stage the file. Avoid spreadsheet conversions of postal codes and
+IPv6 addresses.
 
 These examples use documentation ranges, **not addresses to publish**:
 
@@ -118,13 +118,32 @@ These examples use documentation ranges, **not addresses to publish**:
 
 ### 3. Review and validate offline
 
+From the repository root, run **`./geofeed validate` before staging**.
+It removes a leading UTF-8 byte order mark (BOM), converts LF or mixed
+LF/CRLF to CRLF and adds a missing final CRLF. It writes the local
+`geofeed.csv` only if the repaired file passes validation and its bytes
+actually change. Save and close any concurrent edits first.
+
 ```sh
+./geofeed validate
 git diff -- geofeed.csv
 git diff --check
-./geofeed validate
 ./geofeed compare --base-revision="$(git rev-parse origin/main)"
 ./geofeed check
 ```
+
+For a **read-only** check use `./geofeed validate --check`. This is what
+CI runs: it rejects uncorrected bytes rather than fixing a temporary
+checkout. Automatic repair is disabled when `CI` or `GITHUB_ACTIONS` is
+set, even to an empty value. Explicit paths, policy overrides and
+`compare` never repair files. If you already staged the CSV, review and
+stage it again after a repair.
+
+Validation checks CSV structure, prefixes, country and subdivision codes.
+It does not rewrite spaces, insert missing commas, check city spellings
+or verify postal codes. Review warnings about omitted or extra fields:
+a misplaced comma can move values into the wrong column. Invalid UTF-8
+and isolated carriage returns need manual correction.
 
 Review each `before` and `after` value. A missing side (`null`) means an
 addition or removal. A byte-only change may be a comment or formatting
@@ -207,7 +226,7 @@ results even when the issue is closed. A missing run cannot notify you.
 
 | Symptom | Next step |
 | --- | --- |
-| CSV rejected | Check the reported line, UTF-8, CRLF, country/subdivision pair, network boundary and duplicate spellings. |
+| CSV rejected | Diagnose with `./geofeed validate --check`. Check the reported line, encoding, country/subdivision pair, network boundary and duplicate prefixes. Use plain `./geofeed validate` to repair formatting only when editing the local feed. |
 | APNIC reference missing | Inspect the most specific applicable registration and its parents. Do not hardcode a URL in the validator. |
 | Registry limit reached | Check candidate size or the number of distinct selected URLs. This is a local safety limit, not proof of an APNIC outage. |
 | No observed origins | A valid empty snapshot is a warning, not an RPKI pass. An unavailable snapshot means the audit is incomplete. |
@@ -226,7 +245,8 @@ Do not rerun just the writer. For detailed diagnostics see
 [RFC 8805, Section 2](https://www.rfc-editor.org/rfc/rfc8805.html#section-2)
 describes the CSV format. Postal codes are deprecated; we retain existing
 values. Review accuracy, privacy and consent before publishing precise
-information. Strict CRLF for our file is repository policy.
+information. The format uses UTF-8 and CRLF. We also require a final
+CRLF and no BOM in the committed CSV.
 
 [RFC 9632](https://www.rfc-editor.org/rfc/rfc9632.html) describes discovery
 and optional feed authentication. **This feed is unsigned.** WHOIS

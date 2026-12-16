@@ -36,6 +36,9 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("permissions", object_fields(jobs["validate"]))
         self.assertNotIn("ci-live", str(jobs))
         self.assertNotIn("github.token", str(jobs))
+        commands = [step.get("run") for step in steps(jobs["validate"])]
+        self.assertIn("./geofeed validate --check", commands)
+        self.assertNotIn("./geofeed validate", commands)
         self.assertEqual(
             {p.name for p in ROOT.iterdir()},
             {"validate.yml", "live-audit.yml", "python-maintenance.yml"},

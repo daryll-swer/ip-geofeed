@@ -9,7 +9,14 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from ip_geofeed.domain.common import InputError
-from ip_geofeed.feed.files import read_bounded, read_revision, require_accepted_inputs
+from ip_geofeed.feed.comparison import _validate_and_repair
+from ip_geofeed.feed.files import (
+    read_bounded,
+    read_repair_source,
+    read_revision,
+    replace_repair_source,
+    require_accepted_inputs,
+)
 
 CLI = Path(__file__).resolve().parents[2] / "geofeed"
 CANDIDATE = b"8.8.8.0/24,US,US-CA,Current,0007\r\n"
@@ -112,6 +119,85 @@ class LocalInputTests(unittest.TestCase):
                     except OSError as exc:
                         if exc.errno != errno.EBADF:
                             raise
+
+    def test_format_expansion_is_bounded_before_staging(self) -> None:
+        raw = CANDIDATE.replace(b"\r\n", b"\n")
+        self.candidate.write_bytes(raw)
+        with (
+            patch("ip_geofeed.feed.comparison.BODY_LIMIT", len(raw)),
+            patch("ip_geofeed.feed.files.NamedTemporaryFile") as stage,
+            self.assertRaisesRegex(InputError, "^input-size-limit$") as caught,
+        ):
+            _validate_and_repair(self.candidate)
+        self.assertEqual(caught.exception.severity, "incomplete")
+        stage.assert_not_called()
+        self.assertEqual(self.candidate.read_bytes(), raw)
+
+    def test_format_repair_cannot_turn_bare_cr_into_a_separator(self) -> None:
+        for ending in (b"\r", b"\r\r\n"):
+            with self.subTest(ending=ending):
+                raw = CANDIDATE.removesuffix(b"\r\n") + ending
+                self.candidate.write_bytes(raw)
+                with self.assertRaisesRegex(InputError, "^bare-cr$"):
+                    _validate_and_repair(self.candidate)
+                self.assertEqual(self.candidate.read_bytes(), raw)
+                self.assertEqual(list(self.directory.iterdir()), [self.candidate])
+
+    def test_repair_refuses_changed_source_and_removes_staged_file(self) -> None:
+        raw = CANDIDATE.replace(b"\r\n", b"\n")
+        moved = self.directory / "moved.csv"
+        for conflict in ("bytes", "mode", "identity"):
+            with self.subTest(conflict=conflict):
+                self.candidate.write_bytes(raw)
+                self.candidate.chmod(0o640)
+                original, info = read_repair_source(self.candidate)
+                if conflict == "bytes":
+                    self.candidate.write_bytes(raw.replace(b"Current", b"Changed"))
+                elif conflict == "mode":
+                    self.candidate.chmod(0o600)
+                else:
+                    self.candidate.rename(moved)
+                    self.candidate.write_bytes(raw)
+                    self.candidate.chmod(0o640)
+                expected = self.candidate.read_bytes()
+                status = self.candidate.stat()
+                names = set(self.directory.iterdir())
+                with (
+                    patch("ip_geofeed.feed.files.os.replace") as replace,
+                    self.assertRaisesRegex(InputError, "^format-repair-source-changed$"),
+                ):
+                    replace_repair_source(self.candidate, original, info, CANDIDATE)
+                replace.assert_not_called()
+                current = self.candidate.stat()
+                self.assertEqual((current.st_ino, current.st_mode), (status.st_ino, status.st_mode))
+                self.assertEqual(self.candidate.read_bytes(), expected)
+                self.assertEqual(set(self.directory.iterdir()), names)
+
+    def test_failed_replace_keeps_source_and_removes_staged_file(self) -> None:
+        raw = CANDIDATE.replace(b"\r\n", b"\n")
+        self.candidate.write_bytes(raw)
+        original, info = read_repair_source(self.candidate)
+        with (
+            patch("ip_geofeed.feed.files.os.replace", side_effect=PermissionError) as replace,
+            self.assertRaises(PermissionError),
+        ):
+            replace_repair_source(self.candidate, original, info, CANDIDATE)
+        replace.assert_called_once()
+        self.assertEqual(self.candidate.read_bytes(), raw)
+        self.assertEqual(self.candidate.stat().st_ino, info.st_ino)
+        self.assertEqual(list(self.directory.iterdir()), [self.candidate])
+
+    def test_repair_cannot_replace_a_read_only_feed_via_directory_access(self) -> None:
+        raw = CANDIDATE.replace(b"\r\n", b"\n")
+        self.candidate.write_bytes(raw)
+        self.candidate.chmod(0o444)
+        with (
+            patch("ip_geofeed.feed.files.NamedTemporaryFile") as stage,
+            self.assertRaisesRegex(InputError, "^format-repair-source-read-only$"),
+        ):
+            _validate_and_repair(self.candidate)
+        stage.assert_not_called()
+        self.assertEqual(self.candidate.read_bytes(), raw)
 
     def test_missing_git_keeps_historical_and_accepted_classifications(self) -> None:
         revision = "a" * 40
