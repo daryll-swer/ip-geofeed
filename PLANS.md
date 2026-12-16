@@ -1,69 +1,63 @@
-# Balanced geofeed migration
+# AS149794 maintenance checkpoint
 
-## Checkpoint
+## Last verified production baseline
 
-Verified baseline: [PR 44](https://github.com/daryll-swer/ip-geofeed/pull/44)
-on `498c648addb0ed1f6923a4ad7a5bdc0e5bf82aff`.
-[Validation](https://github.com/daryll-swer/ip-geofeed/actions/runs/49757077878)
-and [live checks](https://github.com/daryll-swer/ip-geofeed/actions/runs/49757077864)
-passed. Nine rows, one managed publication and seven valid observed
-origins. Issue #14 remained closed.
+[PR #45](https://github.com/daryll-swer/ip-geofeed/pull/45) completed the
+Balanced migration on 16 December 2026 at
+`1d2f5db6dedda1dc94d8c19a3c467585255fb36a`.
+[PR validation](https://github.com/daryll-swer/ip-geofeed/actions/runs/49758364204)
+tested the accepted tree `e22f5b6f180bf25a9911fabbde9dcfe382458346`.
+[Production validation](https://github.com/daryll-swer/ip-geofeed/actions/runs/49758562541)
+passed the Linux bootstrap, comparison, 262 tests and quality checks.
+[Live monitoring](https://github.com/daryll-swer/ip-geofeed/actions/runs/49758562570)
+returned two complete passes on attempt 1: nine APNIC prefixes, one
+managed feed and seven valid observed origins. Both URLs served the
+accepted bytes. The writer reported `issue-unchanged`; #14 stayed closed.
+These are observations of that revision, not fixed future counts.
 
-- Foundations: 901 offline tests and previous coverage gates passed.
-  Common scenarios, EAFNOSUPPORT fallback, download deadlines,
-  sanitised diagnostics and leaked-thread detection.
-- Balanced replacement: local validation, comparison, strict interpreter,
-  Ruff, mypy, actionlint and limited pattern checks passed. No added
-  dependencies. Both local candidates use the same pinned tools.
-- Protected design packet:
-  `5cd1bd6640d030af211b8f4b164b42c638e885ce7736aebdf68180a04c73f840`.
-  Addressed direct work identity, expiry and the credential boundary.
-  Pre- and post-write guards detect but cannot prevent a concurrent
-  ref change during the GitHub PATCH.
+The protected data baseline for this engineering change is 425 bytes,
+11 CRLF lines, nine rows and SHA-256
+`2b3a14644b09722d2d2674f3319cc5dd889bb633e86227c47ae63a55b446ab16`.
+No data, network policy, workflow, permissions or dependency change.
 
-Preserve `geofeed.csv` at 425 bytes, 11 CRLF lines, nine rows and SHA-256
-`2b3a14644b09722d2d2674f3319cc5dd889bb633e86227c47ae63a55b446ab16`
-during this migration. Retain the unfinished prior collector patch only
-in its separate checkout. Never include it in these changes.
+## Targeted hardening
 
-## Local verification
+- Complete locally: make repeated informational notices harmless at the
+  reporting limit, preserve actionable categories, distinguish registry
+  limits from outages, and share existing work bounds. No format change.
+- Replaced the live command test's assumption of nine rows. The protected
+  geography checks still read the actual CSV. Updated the operator guide,
+  [agent instructions](AGENTS.md), [architecture](ARCHITECTURE.md)
+  and both linked decisions.
+- Local verification: validation and comparison with the baseline passed.
+  All 275 offline tests passed (238 unit, 17 property, 20 acceptance),
+  alongside Ruff, strict mypy, actionlint and the limited pattern scan.
+  Both simulated jobs handled 1,024 distinct prefixes and one shared URL.
+  Under the reporting cap, 96 comparison cases had byte-identical output;
+  48 overflow cases preserved the intended outcomes. The old row-count
+  test failed on an added or removed row; both changes, a location edit
+  and unchanged input passed the corrected checks in memory.
+- Protected design and implementation reviews covered diagnostic retention,
+  authority bounds and recovery. The implementation review found no
+  material Python defect. Its documentation finding was addressed by
+  pinning the download comparison to the exact confirmed Git commit.
+  The runbook also names the full trusted workflow for notification recovery.
 
-262 offline tests passed (226 unit, 17 property, 19 acceptance).
-Protected implementation review covered selected sources, not every file:
-`e36c256c03e82b9c765be759d09c19599a52da8da4efe38d6dfedeed0060b295`.
-Both findings reproduced. Revision checks now follow elapsed time,
-with one reserved final confirmation. Transport setup failure returns
-an incomplete result before inspecting any checks. The single targeted
-recheck confirmed both fixes:
-`7e96356098e170fb648dc2c50d6dbbed104bf535ef687c86b8ee2ce2f613323b`.
+## Release and next action
 
-Local fixtures also verified CLI and adapter handling of a 4,096-URL
-count and retention of input warnings on both startup exception paths.
-These were offline simulations, not hosted runs. Clean bootstrap on
-macOS arm64 and comparison with the accepted baseline passed.
-No further general review cycle is planned.
+The results above are pre-release evidence. Hosted validation and
+production checks are recorded separately on the
+[hardening PR](https://github.com/daryll-swer/ip-geofeed/pulls?q=is%3Apr+head%3Afix%2Fbounded-diagnostics)
+and in [Actions](https://github.com/daryll-swer/ip-geofeed/actions).
+Check the actual remote SHA before resuming; do not repeat a completed
+release.
 
-## Regression scope
+Before merge, require a reviewed tree and matching protected CI. After
+merge, verify [the accepted publication](README.md#5-verify-the-merged-change),
+both main workflows, results, issue action and protections. If already
+verified, the next action is [weekly monitoring](README.md#validation-and-monitoring).
+No further migration or general audit cycle is planned.
 
-The common operator scenarios run with both implementations. Retain
-coverage of input/ISO, local Git and resource limits, actual registration
-splits and leases, distinct route origins, discovery interruption, retries,
-replaced sweeps, stale and malformed handoffs and ambiguous issue updates.
-The cutover removes tests of packed receipts, private collector sequences,
-delegation solvers, historical test identity and custom coverage machinery.
-Their mechanisms no longer ship. See [architecture](ARCHITECTURE.md).
-
-## Release gates
-
-Foundations is complete. The cutover is based on the accepted baseline
-above. All non-Markdown files match the reviewed replacement. Only the
-release checkpoint changed during preparation. Require the protected
-`validate` check on the exact tree, including clean Linux bootstrap.
-PRs now run offline validation only. Confirm deployment from the two
-main push runs on the accepted SHA, not from a successful PR check.
-
-Before each release verify exact reviewed inputs, protections, accepted
-tree and clean bootstrap on supported platforms. After each release inspect
-both production workflows, authority, RPKI, both publication endpoints and
-issue reconciliation. Stop on unresolved material findings or changed
-scope. Use protected revert PRs; never revert only one side of a handoff.
+Known limits: unsigned data and partial route visibility remain. A
+concurrent main update during an issue write is detectable, not atomic.
+See [recovery](docs/adr/0024-issue-recovery.md) before intervening.

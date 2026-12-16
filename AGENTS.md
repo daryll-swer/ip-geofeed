@@ -1,50 +1,96 @@
 # Maintaining the AS149794 geofeed
 
-Read this file, [current work](PLANS.md), then [architecture](ARCHITECTURE.md)
-and only the relevant decision. Inspect branch, status, untracked files,
-diff and actual implementation. Verify the accepted remote SHA before
-release. Do not assume a historical plan or review grants authority.
+This is a static publication with a monitoring tool. Optimise for correct
+network data, safe recovery and a small implementation. Do not generalise
+it into a platform or add another report verifier to prove trusted code ran.
 
-## Invariants
+## Resume here
 
-- Never change geofeed data as a side effect of engineering work. Preserve
-  CRLF, postal values, canonical uniqueness and nested prefixes.
-- Preserve blank `122.99.126.0/23` and `2400:7060::/44`. Keep their
-  Singapore exceptions `122.99.127.0/24` and `2400:7060:1::/48`
-  (SG-05, 627753). Do not infer an HQ or inherit a covering location.
-- Runtime APNIC authority, including third-party lease scope, is distinct
-  from routing. Check actual RIPEstat `bgp-state` origins, never
-  `announced-prefixes`. Do not require a route for every row.
-- Never hardcode the operator URL in validation. No secrets, private
-  endpoints, contact dumps, local paths or raw responses in public output.
-- Preserve strict protected `validate`, offline PRs and exact trusted-main
-  gates. No privileged PRs, stored checkout credentials or live issue tests.
+1. Read [current work](PLANS.md), then [execution and tests](ARCHITECTURE.md).
+   Consult [network safety](docs/adr/0023-network-safety.md) for external
+   checks or [issue recovery](docs/adr/0024-issue-recovery.md) for results
+   and notifications. The [README](README.md) is the operator guide.
+2. Confirm the repository, remote, branch and worktree. Inspect
+   `git status --short --branch`, `git diff`, `git diff --cached` and untracked files.
+   Preserve unrelated edits. After a squash merge, compare trees and start
+   new work from the accepted main SHA, not an old branch tip.
+3. Identify the requested outcome, authorised actions and stopping point.
+   Check the current code, workflow and relevant tests before changing
+   anything. A checkpoint is evidence, not release authority.
+4. Track the current task, measured results, remaining risk and next safe
+   action in PLANS. Keep stable constraints here, rationale in the ADRs
+   and operating procedures in the README. Never publish private history.
 
-## Verification
+## Protect these behaviours
 
-Use the [README](README.md) commands and `git diff --check`. For focused
-offline checks run `./geofeed test unit properties acceptance` or select
-one of those suites. Use the pinned tools inside `.tooling/` only.
-Check the approved CSV digest against both Git and the working file.
-Inspect new files as well as tracked diffs: the pattern scan is limited.
+- Engineering changes do not alter `geofeed.csv`. For data work follow
+  [Updating the geofeed](README.md#updating-the-geofeed). Review every
+  intended difference. Preserve CRLF, postal text, canonical uniqueness,
+  legitimate overlaps and the eligibility of unrouted prefixes.
+- Keep blank `122.99.126.0/23` and `2400:7060::/44` plus the Singapore
+  exceptions `122.99.127.0/24` and `2400:7060:1::/48` (SG, SG-05,
+  Singapore, 627753) unless explicitly authorised to change them. Blank
+  is intentional, not a request to inherit the parent or fill in an HQ.
+- Discover references from APNIC at runtime. Do not hardcode either
+  download URL in validation. Check leases separately from owned ranges.
+  Use RIPEstat `bgp-state`, never `announced-prefixes`. Check the actual
+  distinct AS149794 origins, not a list derived from the CSV.
+- Preserve bounded, credential-free external checks, DNS and TLS controls,
+  fresh publication bodies and confirmation of the accepted revision.
+  No network-dependent acceptance of a PR's data, privileged PR jobs,
+  persisted checkout credentials or bypasses of protected `validate`.
+- Keep issue access in the trusted writer. No live issue experiments.
+  It must not load geography data or run audit operations. Recovery
+  depends on both current verified results, never on diagnostic wording.
+  Missing evidence cannot become a pass.
+- No credentials, private URLs, local paths, customer details, raw
+  responses or arbitrary exception text in public artefacts or logs.
 
-For a changed behaviour, identify the operator requirement, trusted
-inputs, reachable failure and expected result. Test the public path
-and the failure that would matter. Keep recovery independent of text.
-The issue writer must not load geography data or contact feed sources.
-Retire tests with removed mechanisms; retain their relevant behaviours.
+## Make and verify a change
 
-Use a protected independent design/security review and an independent
-final verification, with at most one targeted recheck each. Stop for
-material unresolved risk, budget exhaustion, new dependencies or changed
-operational scope. Record accepted lower risks rather than starting a
-new review cycle. Never self-approve release.
+Name the supported failure, expected outcome and behaviour that must not
+change. Reproduce defects first where practical. Prefer a test through the
+affected entry point, with offline fixtures and a positive control. Keep
+tests of operator behaviour, not historical implementation details or a
+fixed count of today's rows. Use the existing pinned dependencies and
+strict launcher; do not install tools globally.
 
-## Release
+From the root, after [setup](README.md#1-start-from-the-current-publication)
+and confirming that `origin/main` is the actual base:
 
-Update the checkpoint, review the exact diff and require explicit authority
-for publishing. Check protected CI on the reviewed candidate tree and
-verify the accepted main tree. Inspect both operational results, the issue
-action, APNIC coverage, observed routes and RPKI checks, and actual bytes
-from both documented URLs. Never bypass a check to force recovery.
-Roll back through a protected revert PR for the entire affected change.
+```sh
+./geofeed validate
+./geofeed compare --base-revision="$(git rev-parse origin/main)"
+./geofeed check
+git diff --check
+git diff --cached --check
+```
+
+For focused runs use `./geofeed test unit properties acceptance` or select
+a subset. A focused run does not replace `check`. Inspect the public diff
+and new files manually; the pattern scan is limited. For a non-data change
+compare the CSV with the base Git blob, including line endings. For a data
+change record the newly approved bytes; an old digest is not a permanent
+constraint on the operator.
+
+When changing a limit or diagnostic, check its source, public encoding,
+decoder, renderer and actual issue decision together. Test the boundary
+and an interrupted case. Do not infer completion from the presence or
+absence of findings. Keep documentation and examples in step with the CLI.
+
+## Release and stop conditions
+
+Use protected independent review for consequential design/security work
+and independent final verification. Allow at most one targeted remediation
+recheck per review. Stop for unresolved material defects, unavailable
+required controls, extra dependencies, changed scope or exhausted review
+budget. Record lower risks for a decision; style suggestions do not start
+a new review cycle. Never self-approve a release.
+
+With explicit release authority, use a protected PR. Verify the tested
+tree matches the reviewed candidate, and the accepted tree matches that
+tree. After merging, follow [publication verification](README.md#5-verify-the-merged-change).
+Inspect APNIC coverage, distinct origin results, publication bytes,
+attempt identity and the actual issue action. Record what was observed
+and any missing evidence. If rollback is required, revert the affected
+change through a protected PR, keeping producer and reader compatible.

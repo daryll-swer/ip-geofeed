@@ -1,64 +1,123 @@
 # Execution and troubleshooting
 
-Publication is static. The validator is a monitor, not a publication server.
-The shell launcher enforces isolated CPython, bytes warnings, development
-diagnostics, default-encoding warnings and warnings as errors. The pin
-comes from [.python-version](.python-version). Commands load only the
-dependencies they need. The writer and CI adapter run without site packages.
+[The publication](geofeed.csv) is a Git blob on `main`. All Python code
+is for validation, monitoring and maintenance. Nothing here serves the
+CSV, edits APNIC or originates routes. For an ordinary location change
+follow the [operator walkthrough](README.md#updating-the-geofeed).
 
-## Entry points
+## Follow a command
 
-| Path under src/ip_geofeed | Responsibility |
+The [launcher](geofeed) starts isolated CPython with development checks,
+strict bytes handling, default-encoding diagnostics and warnings as errors.
+[Runtime checks](src/ip_geofeed/runtime.py) enforce the final release in
+[.python-version](.python-version). [Dispatch](src/ip_geofeed/cli.py) loads
+only the selected command's dependencies. The CI adapter and issue writer
+run without site packages. The CSV reader needs pinned ISO data.
+
+| Entry point | Owner and data flow |
 | --- | --- |
-| cli.py, runtime.py | Dispatch and interpreter checks |
-| feed/ | Local files, Git blobs, policy, CSV, ISO and comparison |
-| live.py | Accepted input admission before external requests |
-| authority/ | APNIC registration cells, identity and lease evidence |
-| routing.py | RIS observation and RPKI envelope and payload validation |
-| networking/ | Validated connections, HTTP, WHOIS and deadlines |
-| audit.py, publication.py | Distinct work and direct final outcomes |
-| results.py | Bounded public representation, no network calls |
-| github/ | Revision channel, authenticated API, rendering and #14 |
-| operations/maintenance.py | Advisory Python release check |
+| `bootstrap`, `test`, `check` | [Bootstrap](tools/bootstrap.py) installs pinned tools locally. [Verification](tools/verification.py) runs standard unittest discovery with offline guards, strict quality checks and a limited secret scan. |
+| `validate`, `compare` | [Feed](src/ip_geofeed/feed/) reads bounded files, validates policy and CSV, and optionally compares canonical rows with a historical file or Git blob. |
+| `audit`, `verify-publication` | [Live entry](src/ip_geofeed/live.py) checks accepted inputs before creating transport. [Audit](src/ip_geofeed/audit.py) and [publication](src/ip_geofeed/publication.py) own the loops that count actual work. |
+| `ci-live` | [Workflow adapter](tools/live_checks.py) constrains a child process, verifies its output and binds the GitHub run and attempt. |
+| `reconcile-issue` | [Issue writer](src/ip_geofeed/github/issues.py) checks current evidence and reconciles the one bot-owned issue. Never run it as a local experiment. |
+| `check-runtime` | [Maintenance](src/ip_geofeed/operations/maintenance.py) checks stable Python releases separately. It cannot select a new pin. |
 
-[Validation](.github/workflows/validate.yml) runs bootstrap, validate,
-compare and check. [Live monitoring](.github/workflows/live-audit.yml)
-runs on trusted main only. [Maintenance](.github/workflows/python-maintenance.yml)
-is independent. These are the only workflows.
+Operational checks call [authority](src/ip_geofeed/authority/) and
+[routing](src/ip_geofeed/routing.py), which use the bounded
+[network client](src/ip_geofeed/networking/). The client does not decide
+report severity. [Domain primitives](src/ip_geofeed/domain/) have no
+workflow dependency. [Results](src/ip_geofeed/results.py) perform no I/O.
+The [GitHub layer](src/ip_geofeed/github/) consumes results, not registry
+objects or downloaded bodies. See [the workflows](.github/workflows/).
 
-## Investigate in order
+## What counts as checked?
 
-1. Validate the candidate and [policy](geofeed-policy.json). Only the
-   managed-only policy is accepted. More than 1,024 candidate prefixes,
-   non-empty delegations or custom port exceptions are not supported.
-   Do not confuse this with actual third-party lease authorisation.
-2. On a trusted checkout, check CSV and policy against the event commit.
-   A different readable sibling remains evidence of drift even if another
-   file cannot be read. An unavailable comparison base is advisory only.
-3. Check APNIC ranges, registration identity, applicable most-specific
-   references and lease evidence. One URL can serve several rows.
-4. Distinguish unavailable RIS, no matching routes and failed origins.
-   Validate each distinct observed prefix at its actual length. An
-   independent APNIC check can still succeed when RIS is unavailable.
-5. Check published bytes, cache timing, refreshed selection and final
-   revision confirmation. Do not mix responses from different sweeps.
-6. Inspect the writer separately. If #14 is missing or its bot marker
-   changed, stop for operator intervention. If a write raced with a new
-   run or the outcome is unknown, inspect the issue and latest main run.
-   Use a new full trusted run when authorised, not a writer-only rerun.
+1. **Candidate.** Read the working CSV and [managed policy](geofeed-policy.json).
+   Reject duplicate canonical prefixes and malformed geography. The
+   historical base is advisory; live checks instead require the working
+   CSV and policy to match both blobs of the event commit. A proven
+   difference remains a failure even if the other file is unreadable.
+2. **Routing (audit).** Validate a complete RIPEstat `bgp-state` snapshot
+   including row count, timestamp and AS paths. Select terminal AS149794
+   origins, not a terminal AS set. Deduplicate prefixes across peers and
+   check RPKI at each observed length. Invalid or NotFound is conclusive;
+   unavailable is not. Zero matches warns. No usable snapshot means
+   unknown scope, not zero. Continue independent registration work.
+3. **Authority (both jobs).** For each candidate, corroborate APNIC
+   registration ranges, split at overlapping boundaries and check all
+   relevant cells. A leased range needs evidence for the whole row. Only
+   a completed row contributes its selected URLs. An interrupted row
+   cannot donate a partial selection. Count distinct URLs across rows.
+4. **Feeds.** Audit validates the syntax of each selected managed feed,
+   not the presence of proposed rows in yesterday's download. Publication
+   separately compares each complete body to the accepted bytes. On
+   mismatch, allow convergence, refresh APNIC selection and use a fresh
+   sweep. A lost final revision confirmation cannot yield a clean result.
+5. **Handoff.** A conclusive negative counts as evaluated. A timeout does
+   not. A finding is not a unit of work. The [recovery decision](docs/adr/0024-issue-recovery.md)
+   defines which results can close the issue.
 
-For authorised external diagnosis only, from the repository root:
+The policy accepts no independent child publishers or custom HTTPS ports.
+That restriction does not exclude an authorised third-party lease.
+[Network safety](docs/adr/0023-network-safety.md) explains the distinction.
+
+## Limits and failure semantics
+
+| Bound | Owner and meaning |
+| --- | --- |
+| 1,024 candidate prefixes; 4,096 distinct selected URLs | [Common bounds](src/ip_geofeed/domain/common.py). Admission, discovery and result checking share these limits. Historical and fetched CSV parsing is not candidate admission. |
+| 30,000 RIS rows | [Observations](src/ip_geofeed/domain/observations.py). Bounds the raw snapshot and hence distinct RPKI work. Reject snapshots over 12 hours old or over five minutes ahead at evaluation. |
+| 20 MiB feed; 500,000 data rows | [CSV reader](src/ip_geofeed/feed/records.py). Own and selected managed feeds require CRLF. Historical/external parsing accepts LF with a warning. |
+| 15 minutes audit; two hours publication | Operation budgets, not job timeouts. The adapter allows 16 and 121 minutes respectively; Actions allows 20 and 130 minutes for the jobs. |
+| 100 findings; 32,768 ASCII characters | Per live result. Informational compaction cannot establish missing work. See [diagnostic retention](docs/adr/0024-issue-recovery.md#diagnostic-retention). |
+
+For **live commands** exit 0 can mean pass **or warning**; 1 is failure,
+2 incomplete, 3 superseded. The adapter treats confirmed supersession as
+a successful no-op while retaining that outcome. The writer must not
+mutate on an obsolete run. Offline validation has a different contract:
+invalid candidates exit 1; an unavailable comparison base alone warns.
+
+## Diagnose in order
+
+1. Reproduce offline with the [documented commands](AGENTS.md#make-and-verify-a-change).
+   Verify the event SHA, actual diff, policy and comparison base.
+2. Inspect both jobs in the same attempt. Compare evaluated and expected
+   counts. An absent result or mismatched exit needs investigation of
+   checkout, runtime or adapter before drawing network conclusions.
+3. Separate local bounds from unavailable APNIC data. Check covering
+   objects, more specific registrations, lease evidence and references.
+   Separately check snapshot freshness, observed origins and ROAs.
+4. For a mismatch, check the accepted bytes, redirect chain, cache
+   timing, rediscovery and final main revision. Never combine sweeps.
+5. If notification failed, inspect the latest main run and issue identity
+   separately. For recovery use a newly authorised [full trusted run](README.md#troubleshooting),
+   not a writer-only rerun or historical output.
+
+Only for authorised **external diagnosis**, from a trusted clean checkout
+of the current accepted main revision:
 
 ```sh
 ./geofeed audit --revision "$(git rev-parse HEAD)"
 ./geofeed verify-publication --revision "$(git rev-parse HEAD)"
 ```
 
-The outputs are bounded JSON. Exit 0 means pass or warning, 1 failure,
-2 incomplete, 3 superseded. In CI an obsolete publication is a no-op;
-it cannot close the issue. A job failure without output is not a clean run.
+These make external requests and emit JSON; they do not update issues.
+They are not part of offline PR acceptance.
 
-See [network safety](docs/adr/0023-network-safety.md) and
-[automatic recovery](docs/adr/0024-issue-recovery.md).
-Older [decisions and evidence contracts](https://github.com/daryll-swer/ip-geofeed/tree/a97c5e07357cf9d9e7de290cf673ff365d2d1e25/docs)
-describe the retired implementation, not current acceptance requirements.
+## Regression map
+
+Under [tests](tests/), start with the relevant behaviour, then run the
+full checks. Use fixtures for providers and a controlled clock for timing.
+
+| Change | Start with |
+| --- | --- |
+| Candidate, ISO, historical comparison and protected rows | `acceptance/test_cli.py`, `acceptance/test_operator.py`, `unit/test_feed.py`, `properties/test_feed_properties.py` |
+| APNIC ranges, leases, origins and RPKI | `unit/test_registry.py`, `unit/test_audit.py`, `unit/test_routing.py`, `properties/test_networks.py`, `properties/test_routing.py` |
+| DNS, TLS, redirects, response bounds and retries | `unit/test_transport.py`, `unit/test_http_retry.py`, `properties/test_http.py` |
+| Convergence, result bounds and handoff | `unit/test_publication.py`, `unit/test_live_commands.py`, `acceptance/test_handoff.py` |
+| Permissions, currency, ambiguous writes and recovery | `acceptance/test_workflows.py`, `unit/test_github_client.py`, `unit/test_issue_publisher.py`, `unit/test_issue_reconciliation.py` |
+| Toolchain and isolation | `unit/test_bootstrap.py`, `unit/test_runtime.py`, `unit/test_offline.py` |
+
+[Historical decisions](https://github.com/daryll-swer/ip-geofeed/tree/a97c5e07357cf9d9e7de290cf673ff365d2d1e25/docs)
+explain retired mechanisms, not present-day acceptance criteria.
