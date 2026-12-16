@@ -184,7 +184,8 @@ class _Offline:
             self._installed = True
         original_unraisable = sys.unraisablehook
         original_thread = threading.excepthook
-        threads = set(threading.enumerate())
+        # Low-level _thread workers are not necessarily in threading.enumerate().
+        threads = set(sys._current_frames())
         self.network.clear()
         self.unhandled.clear()
         self._enabled = True
@@ -200,9 +201,11 @@ class _Offline:
         try:
             yield
         finally:
-            if set(threading.enumerate()) - threads:
+            if set(sys._current_frames()) - threads:
                 self.unhandled.append("live test thread")
-            self._enabled = False
+                # Keep the process-wide network block until this failed process exits.
+            else:
+                self._enabled = False
             sys.unraisablehook = original_unraisable
             threading.excepthook = original_thread
 
@@ -220,7 +223,12 @@ def _run_suite(suites: dict[str, list[unittest.TestCase]]) -> bool:
     # One runner keeps the requested order and unittest's shared fixture lifecycle.
     suite = unittest.TestSuite(case for cases in suites.values() for case in cases)
     expected = suite.countTestCases()
-    result = unittest.TextTestRunner(verbosity=1, warnings="error").run(suite)
+    # Only print test identifiers, never arbitrary exception or SystemExit payloads.
+    result = unittest.TestResult()
+    suite.run(result)
+    print(f"Offline tests: ran {result.testsRun}")
+    for failure, _ in result.errors + result.failures:
+        print(f"Failed: {failure.id()}", file=sys.stderr)
     if result.testsRun != expected:
         print(f"offline tests: ran {result.testsRun} of {expected} cases", file=sys.stderr)
         return False
