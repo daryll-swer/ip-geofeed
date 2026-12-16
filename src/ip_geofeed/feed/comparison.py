@@ -21,6 +21,28 @@ from ip_geofeed.feed.files import (
 from ip_geofeed.feed.parser import Feed, admit_candidate, parse_feed
 from ip_geofeed.runtime import ROOT
 
+_PUBLICATION_HINTS = {
+    "omitted-fields": "Expected five CSV fields. Keep commas for intentionally empty fields.",
+    "extra-fields-ignored": "Expected five CSV fields. Check for an extra comma or column.",
+    "legacy-blank-country": "Use an empty country field instead of ZZ for an unlocated prefix.",
+    "noncanonical-ipv6": "Use a compressed lowercase IPv6 prefix without surrounding spaces.",
+    "comma-in-locality": "Use a city and postal code without embedded commas.",
+    "utf8-bom": "Save the file as UTF-8 without a byte order mark.",
+    "invalid-utf8": "Save the file as UTF-8 without a byte order mark.",
+    "bare-cr": "Replace isolated carriage returns with complete line endings.",
+    "publication-requires-crlf": "Use CRLF line endings throughout the file.",
+    "publication-requires-final-crlf": "End the last line with CRLF.",
+    "control-character": "Remove control characters from the CSV fields.",
+    "invalid-csv": "Check CSV quoting and field separators on this line.",
+    "invalid-prefix": "Check the address, prefix length and network boundary.",
+    "duplicate-prefix": "Keep only one row for each distinct network.",
+    "invalid-country": "Use a two-letter ISO 3166-1 country code or leave the field empty.",
+    "unknown-country": "Check the country code against ISO 3166-1.",
+    "invalid-subdivision": "Use a full ISO 3166-2 code such as IN-KA or leave the field empty.",
+    "unknown-subdivision": "Check the subdivision code against ISO 3166-2.",
+    "inconsistent-subdivision": "Check that the subdivision belongs to the specified country.",
+}
+
 
 class _Arguments(argparse.Namespace):
     geofeed: Path
@@ -34,7 +56,7 @@ def _arguments(command: str, argv: list[str]) -> _Arguments:
     description = __doc__
     if command == "validate":
         description = (
-            "Validate the candidate feed and policy. Without arguments at the checkout root "
+            "Require a warning-free feed and valid policy. Without arguments at the checkout root "
             "and outside CI, repair a leading UTF-8 BOM, LF line endings, or a missing final "
             "CRLF in geofeed.csv."
         )
@@ -81,9 +103,14 @@ def _compare(candidate: bytes, feed: Feed, args: _Arguments) -> None:
             )
 
 
-def _candidate(raw: bytes) -> Feed:
+def _candidate(raw: bytes, *, publication: bool) -> Feed:
     feed = parse_feed(raw, own=True)
     admit_candidate(feed)
+    # Interoperable parsing and historical comparisons may tolerate a row
+    # that we would not publish. Decide before installing any repaired bytes.
+    if publication and feed.warnings:
+        code, line = feed.warnings[0]
+        raise InputError(code, line=line)
     return feed
 
 
@@ -101,7 +128,7 @@ def _repair_format(raw: bytes) -> bytes:
 def _validate_and_repair(path: Path) -> Feed:
     original, info = read_repair_source(path)
     repaired = _repair_format(original)
-    feed = _candidate(repaired)
+    feed = _candidate(repaired, publication=True)
     if repaired != original:
         replace_repair_source(path, original, info, repaired)
         print(f"FIXED: normalised {FEED_NAME} to BOM-free UTF-8 with CRLF line endings")
@@ -127,7 +154,7 @@ def main(command: str, argv: list[str]) -> int:
             feed = _validate_and_repair(ROOT / FEED_NAME)
         else:
             candidate = read_bounded(args.geofeed)
-            feed = _candidate(candidate)
+            feed = _candidate(candidate, publication=command == "validate")
             if args.check and not candidate.endswith(b"\r\n"):
                 raise InputError("publication-requires-final-crlf")
             if command == "compare":
@@ -135,6 +162,9 @@ def main(command: str, argv: list[str]) -> int:
     except (OSError, InputError) as exc:
         reason = exc if isinstance(exc, InputError) else "local-file-unavailable"
         print(f"ERROR: {reason}", file=sys.stderr)
+        hint = _PUBLICATION_HINTS.get(exc.code) if isinstance(exc, InputError) else None
+        if command == "validate" and hint:
+            print(f"{hint}\nNo changes written.", file=sys.stderr)
         return 1
     for code, line in feed.warnings:
         print(f"WARNING: {code} (line {line})")
