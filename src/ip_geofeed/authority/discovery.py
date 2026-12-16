@@ -7,19 +7,22 @@ from itertools import pairwise
 from ip_geofeed.authority.authorisation import supporting_route
 from ip_geofeed.authority.evidence import Evidence
 from ip_geofeed.authority.registration import Registration, merge_reference
+from ip_geofeed.domain.common import CANDIDATE_LIMIT, SELECTED_URL_LIMIT
 from ip_geofeed.domain.networks import Network, Span, net_key
 from ip_geofeed.feed.parser import Feed
 from ip_geofeed.networking.addresses import url_target
 from ip_geofeed.networking.deadlines import Deadline, FetchError
 from ip_geofeed.results import Check, Finding
 
-_MAX_ROWS = 1024
-_MAX_URLS = 4096
 _LEASE_DENIAL = {
     "invalid": "lease-invalid",
     "no-irr": "lease-no-irr",
     "no-route": "lease-no-route",
 }
+
+
+class _SelectionLimit(Exception):
+    """Locally selected distinct URLs exceeded the row or aggregate cap."""
 
 
 @dataclass(frozen=True)
@@ -132,8 +135,8 @@ class _Row:
             ref = self._cell(cell, primary, by_span)
             if ref is not None:
                 urls.add(ref)
-                if len(urls) > _MAX_URLS:
-                    raise FetchError("registry-selection-limit")
+                if len(urls) > SELECTED_URL_LIMIT:
+                    raise _SelectionLimit
         self.deadline.remaining()
         return urls
 
@@ -148,9 +151,11 @@ def discover(
     expected = len(feed.rows)
     if not expected:
         return Discovery(frozenset(), Check("authority", 0, 0))
+    if expected > CANDIDATE_LIMIT:
+        return Discovery(
+            frozenset(), Check("authority", None, 0), (Finding("registry-query-count-limit"),)
+        )
     try:
-        if expected > _MAX_ROWS:
-            raise FetchError("registry-query-count-limit")
         deadline.remaining()
         own_registrant = evidence.as_registrant(deadline)
         deadline.remaining()
@@ -168,8 +173,10 @@ def discover(
         row = _Row(prefix, own_registrant, evidence, deadline, observations)
         try:
             selected = row.select()
-            if len(urls | selected) > _MAX_URLS:
-                raise FetchError("registry-selection-limit")
+            if len(urls | selected) > SELECTED_URL_LIMIT:
+                raise _SelectionLimit
+        except _SelectionLimit:
+            row.codes["registry-selection-limit"] = None
         except FetchError, OSError:
             row.codes["authority-unavailable"] = None
         else:

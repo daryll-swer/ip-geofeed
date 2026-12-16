@@ -4,8 +4,9 @@ import json
 import re
 from dataclasses import dataclass
 
-from ip_geofeed.domain.common import load_json, object_fields
+from ip_geofeed.domain.common import CANDIDATE_LIMIT, SELECTED_URL_LIMIT, load_json, object_fields
 from ip_geofeed.domain.networks import Network, network, public_ip
+from ip_geofeed.domain.observations import SNAPSHOT_ROW_LIMIT
 
 SHA = re.compile(r"[0-9a-f]{40}")
 CURRENCY_CHECK_SECONDS = 45
@@ -13,7 +14,7 @@ PUBLICATION_WINDOW = 7200
 MAX_BYTES = 32768
 MAX_FINDINGS = 100
 SCOPES = {"audit": ("authority", "feeds", "rpki"), "publication": ("authority", "feeds")}
-LIMITS = {"authority": 1024, "feeds": 4096, "rpki": 30000}
+LIMITS = {"authority": CANDIDATE_LIMIT, "feeds": SELECTED_URL_LIMIT, "rpki": SNAPSHOT_ROW_LIMIT}
 EXIT = {"pass": 0, "warning": 0, "failure": 1, "incomplete": 2, "superseded": 3}
 
 # Only these operator-facing labels cross the credential boundary. Protocol
@@ -130,6 +131,29 @@ class Result:
         return EXIT[self.outcome]
 
 
+def _compact(findings: tuple[Finding, ...]) -> tuple[Finding, ...]:
+    actionable = tuple(f for f in findings if f.code not in INFO)
+    if len(actionable) <= MAX_FINDINGS:
+        notices = tuple(dict.fromkeys(Finding(f.code) for f in findings if f.code in INFO))
+        return (*actionable, *notices[: MAX_FINDINGS - len(actionable)])
+
+    # Reserve one original record per code before spending space on repeats.
+    # Keep failure records first, with input order stable within each group.
+    budget = MAX_FINDINGS - 1
+    ordered = sorted(
+        (f for f in actionable if f.code != "detail-limit"), key=lambda f: f.code not in FAILURES
+    )
+    representatives: dict[str, Finding] = {}
+    for finding in ordered:
+        representatives.setdefault(finding.code, finding)
+    keep = set(tuple(representatives.values())[:budget])
+    for finding in ordered:
+        if len(keep) == budget:
+            break
+        keep.add(finding)
+    return (*(f for f in ordered if f in keep), Finding("detail-limit"))
+
+
 def _public(result: Result) -> Result:
     # Redact after classification. Never clip a long problem list to a pass.
     # If one pending query is claimed both anonymously and by name, neither
@@ -154,8 +178,7 @@ def _public(result: Result) -> Result:
         )
     )
     if len(findings) > MAX_FINDINGS:
-        important = sorted(findings, key=lambda f: f.code not in FAILURES)
-        findings = (*important[: MAX_FINDINGS - 1], Finding("detail-limit"))
+        findings = _compact(findings)
     return Result(result.checks, findings, result.superseded)
 
 

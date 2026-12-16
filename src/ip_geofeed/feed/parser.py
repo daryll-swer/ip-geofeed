@@ -5,7 +5,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 
-from ip_geofeed.domain.common import InputError
+from ip_geofeed.domain.common import CANDIDATE_LIMIT, InputError
 from ip_geofeed.domain.networks import Network
 from ip_geofeed.feed.geography import known_country, known_subdivision
 from ip_geofeed.feed.records import Warnings, feed_records
@@ -64,5 +64,5 @@ def parse_feed(raw: bytes, *, own: bool, check_budget: Callable[[], float] | Non
 
 def admit_candidate(feed: Feed) -> None:
     """Bound live lookups without limiting historical or remote feeds."""
-    if len(feed.rows) > 1024:
+    if len(feed.rows) > CANDIDATE_LIMIT:
         raise InputError("candidate-scope-limit", severity="incomplete")

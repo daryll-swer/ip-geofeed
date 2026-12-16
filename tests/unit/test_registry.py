@@ -1,15 +1,15 @@
 import json
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from ip_geofeed.authority.discovery import discover
 from ip_geofeed.authority.evidence import Evidence
 from ip_geofeed.authority.registration import Registration
-from ip_geofeed.domain.networks import Span, network
-from ip_geofeed.feed.parser import Feed
+from ip_geofeed.domain.networks import Network, Span, network
+from ip_geofeed.feed.parser import Feed, parse_feed
 from ip_geofeed.networking.deadlines import Clock, Deadline, FetchError
 from ip_geofeed.networking.transport import Response, Transport
-from ip_geofeed.results import Check, Finding
+from ip_geofeed.results import Check, Finding, Result, decode, encode
 from ip_geofeed.routing import Rpki, Vrp
 
 _PARENT = "https://parent.example/feed.csv"
@@ -194,3 +194,113 @@ class RegistryTests(unittest.TestCase):
         self.assertFalse(result.urls)
         self.assertEqual(result.check, Check("authority", 1, 0))
         self.assertEqual(result.findings, (Finding("authority-unavailable", _AREA),))
+
+    def test_direct_discovery_never_reports_unrepresentable_authority_scope(self) -> None:
+        def ranges(prefix: Network, _: Deadline) -> tuple[list[Registration], Registration]:
+            record = Registration(Span.of(prefix), "OWNER", (_PARENT,))
+            return [record], record
+
+        for count in (1023, 1024, 1025):
+            with self.subTest(count=count):
+                self.evidence.reset_mock()
+                self.evidence.ranges.side_effect = ranges
+                raw = "".join(f"8.9.{i // 256}.{i % 256}/32,,,,\r\n" for i in range(count))
+                result = discover(
+                    parse_feed(raw.encode(), own=True), self.evidence, _DEADLINE, lambda: None
+                )
+                if count <= 1024:
+                    self.assertEqual(result.check, Check("authority", count, count))
+                    self.assertEqual(result.urls, frozenset({_PARENT}))
+                    self.assertEqual(result.findings, ())
+                    self.assertEqual(self.evidence.ranges.call_count, count)
+                else:
+                    self.assertEqual(result.check, Check("authority", None, 0))
+                    self.assertFalse(result.urls)
+                    self.assertEqual(result.findings, (Finding("registry-query-count-limit"),))
+                    self.assertEqual(self.evidence.mock_calls, [])
+                revision = "a" * 40
+                handoff = Result(
+                    (result.check, Check("feeds", len(result.urls), len(result.urls))),
+                    result.findings,
+                )
+                self.assertEqual(
+                    decode(encode(handoff, "publication", revision), "publication", revision),
+                    handoff,
+                )
+
+    def test_row_and_global_url_limits_discard_the_entire_overflowing_row(self) -> None:
+        urls = [f"https://feeds.example/{i}" for i in range(4097)]
+        owned = Registration(Span.of(_AREA), "OWNER", ())
+        self.evidence.ranges.return_value = [owned], owned
+        second = network("9.9.9.0/24")
+        two_rows = Feed({**self.feed.rows, second: ("", "", "", "")}, ())
+        for count in (4095, 4096, 4097):
+            # Supply distinct cell references without creating thousands of registry ranges.
+            with (
+                self.subTest(count=count, scope="row"),
+                patch(
+                    "ip_geofeed.authority.discovery.partition", return_value=[owned.span] * count
+                ),
+                patch("ip_geofeed.authority.discovery._Row._cell", side_effect=urls[:count]),
+            ):
+                result = discover(self.feed, self.evidence, _DEADLINE, lambda: None)
+                if count > 4096:
+                    self.assertEqual(result.check, Check("authority", 1, 0))
+                    self.assertEqual(result.findings, (Finding("registry-selection-limit", _AREA),))
+                    self.assertFalse(result.urls)
+                else:
+                    self.assertEqual(result.check, Check("authority", 1, 1))
+                    self.assertEqual(result.urls, frozenset(urls[:count]))
+                    self.assertEqual(result.findings, ())
+
+            # The second row is small and overlaps the first; only distinct URLs count.
+            first = set(urls[:4094])
+            with (
+                self.subTest(count=count, scope="global"),
+                patch(
+                    "ip_geofeed.authority.discovery._Row.select",
+                    side_effect=[first, set(urls[4093:count])],
+                ),
+            ):
+                result = discover(two_rows, self.evidence, _DEADLINE, lambda: None)
+                if count > 4096:
+                    self.assertEqual(result.check, Check("authority", 2, 1))
+                    self.assertEqual(
+                        result.findings, (Finding("registry-selection-limit", second),)
+                    )
+                    self.assertEqual(result.urls, first)
+                else:
+                    self.assertEqual(result.check, Check("authority", 2, 2))
+                    self.assertEqual(result.urls, frozenset(urls[:count]))
+                    self.assertEqual(result.findings, ())
+
+    def test_ordinary_registry_errors_have_generic_public_diagnostics(self) -> None:
+        for error in (FetchError("registry-selection-limit"), OSError("private path")):
+            for stage, prefix in (("as_registrant", None), ("ranges", _AREA)):
+                with self.subTest(error=type(error).__name__, stage=stage):
+                    operation = getattr(self.evidence, stage)
+                    operation.side_effect = error
+                    result = discover(self.feed, self.evidence, _DEADLINE, lambda: None)
+                    operation.side_effect = None
+                    self.assertEqual(result.check, Check("authority", 1, 0))
+                    self.assertFalse(result.urls)
+                    self.assertEqual(result.findings, (Finding("authority-unavailable", prefix),))
+
+    def test_late_cell_error_retains_conclusive_findings_but_no_partial_urls(self) -> None:
+        first = Registration(Span.of(network("8.8.8.0/26")), "OWNER", (_CHILD,))
+        missing = Registration(Span.of(_AREA), "OWNER", ())
+        late = Registration(Span.of(network("8.8.8.128/25")), "OWNER", (_PARENT,))
+        self.evidence.ranges.return_value = [first, missing, late], missing
+        self.evidence.corroborate.side_effect = [first, OSError("private path")]
+
+        result = discover(self.feed, self.evidence, _DEADLINE, lambda: None)
+
+        self.assertEqual(result.check, Check("authority", 1, 0))
+        self.assertFalse(result.urls)
+        self.assertEqual(
+            result.findings,
+            (
+                Finding("owned-reference-undiscoverable", _AREA),
+                Finding("authority-unavailable", _AREA),
+            ),
+        )
