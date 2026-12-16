@@ -1,179 +1,193 @@
 import unittest
-from datetime import UTC, datetime
-from unittest.mock import Mock
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
+from ip_geofeed.audit import audit
 from ip_geofeed.authority.evidence import Evidence
-from ip_geofeed.authority.routing import Observation
-from ip_geofeed.domain.networks import Network, network
-from ip_geofeed.domain.observations import ObservationEvidence
-from ip_geofeed.domain.reports import Report, Work
-from ip_geofeed.evidence.validation import validate_report
-from ip_geofeed.geofeed.parser import Feed
-from ip_geofeed.networking.deadlines import Deadline, FetchError
-from ip_geofeed.operations.audit import audit
-from tests.support.audit import NO_POLICY, OUTSIDE_UTC, fake_evidence, reg
-from tests.support.fixtures import (
-    OBSERVATION_TIME,
-    Timer,
-    complete_work,
-    response,
-    serialise_fixture,
-)
+from ip_geofeed.authority.registration import Registration
+from ip_geofeed.domain.common import InputError, InputSeverity
+from ip_geofeed.domain.networks import Network, Span, network
+from ip_geofeed.feed.parser import Feed
+from ip_geofeed.networking.deadlines import Clock, Deadline, FetchError
+from ip_geofeed.networking.transport import Response, Transport
+from ip_geofeed.results import Check, Finding
+from ip_geofeed.routing import RpkiState
+
+_URL = "https://publish.example/feed.csv"
+_OTHER = "https://extra.example/feed.csv"
+_ROW = network("8.8.8.8")
+_PREFIX = network("8.8.8.0/24")
+_ROUTE = network("2001:4860:11::/48")
 
 
-class RoutingTests(unittest.TestCase):
+class AuditTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.timer = Timer()
-        self.transport = Mock()
-        self.evidence = Evidence(self.transport, 149794)
-        self.time = datetime.fromtimestamp(self.timer.clock.wall(), UTC).isoformat()
+        self.evidence = Mock(spec=Evidence)
+        self.evidence.transport = Mock(spec=Transport)
+        self.evidence.transport.ports = frozenset()
+        self.evidence.as_registrant.return_value = "OWNER"
+        self.evidence.observations.return_value = SimpleNamespace(prefixes=())
+        owned = Registration(Span.of(_PREFIX), "OWNER", (_URL,))
+        self.evidence.ranges.return_value = [owned], owned
+        self.evidence.transport.get.return_value = Response(200, b"8.8.8.0/24,,,,\r\n", {}, _URL)
+        self.feed = Feed({_ROW: ("", "", "", "")}, ())
+        self.now = 0.0
+        self.deadline = Deadline(Clock(now=lambda: self.now), 10.0)
 
-    def ripe(self, endpoint: str, **data: object) -> None:
-        self.transport.get.return_value = response(
-            {
-                "status": "ok",
-                "status_code": 200,
-                "data_call_name": endpoint,
-                "data": {"resource": "149794", **data},
-            }
+    def test_checks_distinct_routes_and_urls_not_candidate_membership(self) -> None:
+        feed = Feed(dict.fromkeys((_ROW, _PREFIX), ("", "", "", "")), ())
+        self.evidence.observations.return_value = SimpleNamespace(
+            prefixes=(_ROUTE, _PREFIX, _ROUTE)
         )
+        self.evidence.rpki.side_effect = ["not-found", "invalid-asn-and-length"]
 
-    def test_fresh_empty_origin_is_warning_and_rpki_unevaluated(self) -> None:
-        self.ripe("bgp-state", timestamp=self.time, bgp_state=[], nr_routes=0)
-        self.assertEqual(self.evidence.observations(self.timer.deadline).prefixes, ())
-        evidence = fake_evidence()
-        evidence.observations.return_value = Observation(
-            (), ObservationEvidence(OBSERVATION_TIME, OBSERVATION_TIME, 0, 0, 0, 0)
-        )
-        item = reg("8.8.8.0/24")
-        evidence.ranges.return_value = ([item], item)
-        report = Report("audit")
-        audit(
-            Feed({network("8.8.8.8"): ("", "", "", "")}, ()),
-            NO_POLICY,
-            evidence,
-            self.timer.deadline,
-            report,
-        )
-        self.assertEqual(report.stages["bgp"].state, "complete")
-        self.assertEqual(report.stages["rpki"].reason, "no-observed-routes")
-        self.assertIn("no-observed-origin-routes", {item["code"] for item in report.findings})
+        result = audit(feed, self.evidence, self.deadline)
 
-    def test_distinct_route_plan_keeps_failure_and_unattempted_route_at_deadline(self) -> None:
-        revision = "a" * 40
-        first, second, third = map(network, ("8.8.8.0/24", "8.8.9.0/24", "8.8.10.0/24"))
-        evidence = fake_evidence()
-        evidence.observations.return_value = Observation(
-            (first, first, second, third),
-            ObservationEvidence(OBSERVATION_TIME, OBSERVATION_TIME, 4, 2, 4, 3),
-        )
-
-        def rpki(prefix: Network, deadline: Deadline) -> str:
-            if prefix == first:
-                return "invalid-asn"
-            self.timer.sleep(deadline.remaining())
-            deadline.remaining()
-            raise AssertionError("deadline crossing did not interrupt lookup")
-
-        evidence.rpki.side_effect = rpki
-        report = Report("audit", revision)
-        complete_work(report, "input")
-        audit(Feed({first: ("", "", "", "")}, ()), NO_POLICY, evidence, self.timer.deadline, report)
-
-        assert report.observations is not None
-        self.assertEqual(report.observations.prefixes, 3)
-        self.assertEqual(report.stages["rpki"].work, Work(3, 2, 1))
-        self.assertEqual(report.stages["authority"].work, Work(1, 0, 0))
         self.assertEqual(
-            [row["code"] for row in report.findings if row["stage"] == "rpki"],
-            ["rpki-invalid-asn", "deadline-exceeded"],
+            result.checks, (Check("authority", 2, 2), Check("feeds", 1, 1), Check("rpki", 2, 2))
         )
         self.assertEqual(
-            validate_report(serialise_fixture(report), "audit", revision), "incomplete"
+            result.findings,
+            (Finding("rpki-not-found", _PREFIX), Finding("rpki-invalid-asn-and-length", _ROUTE)),
         )
+        self.assertEqual(result.outcome, "failure")
+        self.assertEqual(
+            [call.args[0] for call in self.evidence.rpki.call_args_list], [_PREFIX, _ROUTE]
+        )
+        self.evidence.transport.get.assert_called_once_with(_URL, self.deadline)
 
-    def test_bgp_filters_terminal_as_and_validates_freshness_and_entire_path(self) -> None:
-        valid = {"target_prefix": "8.8.8.0/24", "source_id": "00-8.8.4.4", "path": [210, 149794]}
-        foreign = dict(valid, path=[149794, 123])
-        self.ripe("bgp-state", timestamp=self.time, bgp_state=[valid, foreign], nr_routes=2)
-        result = self.evidence.observations(self.timer.deadline)
-        self.assertEqual(result.prefixes, (network("8.8.8.0/24"),))
-        self.assertEqual(result.evidence.matching_paths, 1)
-        for time, route, code in (
-            (self.time, dict(valid, path=[None, 149794]), "malformed-bgp-observation"),
-            ("2020-01-01T01:01:01Z", valid, "stale-bgp-observation"),
-            (OUTSIDE_UTC[0], valid, "malformed-bgp-observation"),
-            (OUTSIDE_UTC[1], valid, "malformed-bgp-observation"),
+    def test_empty_bgp_warns_but_its_count_is_known(self) -> None:
+        result = audit(self.feed, self.evidence, self.deadline)
+
+        self.assertEqual(
+            result.checks, (Check("authority", 1, 1), Check("feeds", 1, 1), Check("rpki", 0, 0))
+        )
+        self.assertEqual(result.findings, (Finding("no-observed-origin-routes"),))
+        self.assertEqual(result.outcome, "warning")
+        self.evidence.rpki.assert_not_called()
+
+    def test_bgp_and_authority_evidence_can_fail_without_blocking_completed_row_urls(self) -> None:
+        second = network("8.8.9.0/24")
+        first = Registration(Span.of(_PREFIX), "OWNER", (_URL,))
+        parent = Registration(Span.of(second), "OWNER", (_OTHER,))
+        child = Registration(Span.of(network("8.8.9.128/25")), "OWNER", ())
+        self.evidence.observations.side_effect = FetchError("private BGP detail")
+        self.evidence.ranges.side_effect = [([first], first), ([parent, child], parent)]
+        self.evidence.corroborate.side_effect = OSError("private registry detail")
+        feed = Feed(dict.fromkeys((_ROW, second), ("", "", "", "")), ())
+
+        result = audit(feed, self.evidence, self.deadline)
+
+        self.assertEqual(
+            result.checks, (Check("authority", 2, 1), Check("feeds", 1, 1), Check("rpki", None, 0))
+        )
+        self.assertEqual(
+            result.findings, (Finding("bgp-unavailable"), Finding("authority-unavailable", second))
+        )
+        self.assertEqual(result.outcome, "incomplete")
+        self.evidence.rpki.assert_not_called()
+        self.evidence.transport.get.assert_called_once_with(_URL, self.deadline)
+
+    def test_deadline_preserves_completed_failure_but_never_counts_late_result(self) -> None:
+        third = network("2001:4860:12::/48")
+        self.evidence.observations.return_value = SimpleNamespace(prefixes=(_PREFIX, _ROUTE, third))
+
+        def validate(route: Network, _: Deadline) -> RpkiState:
+            if route == _PREFIX:
+                return "invalid-length"
+            self.now = self.deadline.end
+            return "valid"
+
+        self.evidence.rpki.side_effect = validate
+
+        result = audit(self.feed, self.evidence, self.deadline)
+
+        self.assertEqual(
+            result.checks, (Check("authority", 1, 0), Check("feeds", 0, 0), Check("rpki", 3, 1))
+        )
+        self.assertIn(Finding("rpki-invalid-length", _PREFIX), result.findings)
+        self.assertIn(Finding("rpki-unavailable", _ROUTE), result.findings)
+        self.assertEqual(self.evidence.rpki.call_count, 2)
+        self.evidence.as_registrant.assert_not_called()
+        self.evidence.transport.get.assert_not_called()
+
+    def test_conclusive_http_and_lf_failures_are_evaluated(self) -> None:
+        for response, code in (
+            (Response(404, b"", {}, _URL), "feed-http-status"),
+            (Response(200, b"8.8.8.0/24,,,,\n", {}, _URL), "fetched-feed-invalid"),
         ):
-            self.ripe("bgp-state", timestamp=time, bgp_state=[route], nr_routes=1)
-            with self.assertRaisesRegex(FetchError, code):
-                self.evidence.observations(self.timer.deadline)
+            with self.subTest(code=code):
+                self.evidence.transport.get.return_value = response
+                result = audit(self.feed, self.evidence, self.deadline)
+                self.assertIn(Check("feeds", 1, 1), result.checks)
+                self.assertEqual(
+                    result.findings, (Finding("no-observed-origin-routes"), Finding(code))
+                )
 
-    def test_bgp_rejects_reduced_timestamp_and_scoped_peer_literals(self) -> None:
-        row = {"target_prefix": "8.8.8.0/24", "source_id": "01-8.8.4.4", "path": [149794]}
-        for when, route in (
-            (self.time[:16] + "Z", row),
-            (self.time, dict(row, source_id="01-fe80::1%eth0")),
-        ):
-            with self.subTest(when=when, route=route):
-                self.ripe("bgp-state", timestamp=when, bgp_state=[route], nr_routes=1)
-                with self.assertRaisesRegex(FetchError, "malformed-bgp-observation"):
-                    self.evidence.observations(self.timer.deadline)
-
-    def test_bgp_normalises_equivalent_source_times_and_counts_nonorigin_rows(self) -> None:
-        self.timer.sleep(0.234567)
-        rows = [
-            {"target_prefix": "8.8.8.0/24", "source_id": "01-8.8.4.4", "path": [149794]},
-            {"target_prefix": "8.8.8.0/24", "source_id": "02-2001:4860::1", "path": [210]},
+    def test_unavailable_feed_does_not_suppress_other_selected_urls(self) -> None:
+        second = network("8.8.9.0/24")
+        first = Registration(Span.of(_PREFIX), "OWNER", (_OTHER,))
+        next_reg = Registration(Span.of(second), "OWNER", (_URL,))
+        self.evidence.ranges.side_effect = [([first], first), ([next_reg], next_reg)]
+        self.evidence.transport.get.side_effect = [
+            FetchError("private fetch detail"),
+            Response(200, b"8.8.9.0/24,,,,\r\n", {}, _URL),
         ]
-        self.ripe(
-            "bgp-state",
-            timestamp="2026-11-21T17:00:00.123456+01:00",
-            query_time="2026-11-21T16:00:00.123456",
-            bgp_state=rows,
-            nr_routes=2,
+
+        result = audit(
+            Feed(dict.fromkeys((_ROW, second), ("", "", "", "")), ()),
+            self.evidence,
+            self.deadline,
         )
-        result = self.evidence.observations(self.timer.deadline)
+
+        self.assertIn(Check("feeds", 2, 1), result.checks)
         self.assertEqual(
-            result.evidence.document(),
-            {
-                "scope": "ripe-ris-bgp-state",
-                "snapshot_at": "2026-11-21T16:00:00.123456Z",
-                "evaluated_at": "2026-11-21T16:00:00.234567Z",
-                "snapshot_rows": 2,
-                "collectors": 2,
-                "matching_paths": 1,
-                "prefixes": 1,
-            },
+            result.findings, (Finding("no-observed-origin-routes"), Finding("feed-unavailable"))
+        )
+        self.assertEqual(
+            [call.args[0] for call in self.evidence.transport.get.call_args_list], [_OTHER, _URL]
         )
 
-    def test_irr_route_with_wrong_address_family_is_malformed(self) -> None:
-        self.transport.whois.return_value = (
-            "% APNIC\n\nroute: ::808:808/128\norigin: AS149794\nsource: APNIC\n"
+    def test_parser_error_class_not_message_controls_completion(self) -> None:
+        cases: tuple[tuple[InputSeverity, str, int], ...] = (
+            ("failure", "fetched-feed-invalid", 1),
+            ("incomplete", "feed-unavailable", 0),
         )
-        with self.assertRaisesRegex(FetchError, "malformed-whois-route"):
-            self.evidence.irr_routes(network("8.8.8.8"), self.timer.deadline)
+        for severity, code, evaluated in cases:
+            with (
+                self.subTest(severity=severity),
+                patch(
+                    "ip_geofeed.audit.parse_feed",
+                    side_effect=InputError("identical-private-code", severity=severity),
+                ),
+            ):
+                result = audit(self.feed, self.evidence, self.deadline)
+                self.assertIn(Check("feeds", 1, evaluated), result.checks)
+                self.assertEqual(
+                    result.findings, (Finding("no-observed-origin-routes"), Finding(code))
+                )
 
-    def test_rpki_outcomes_and_max_lengths(self) -> None:
-        route = network("2001:4860:11::/48")
-        for state, roas, expected in (
-            ("valid", [("149794", 48)], "valid"),
-            ("invalid_asn", [("15169", 48)], "invalid-asn"),
-            ("invalid_length", [("149794", 32)], "invalid-length"),
-            ("unknown", [], "not-found"),
-        ):
-            self.evidence.rpki_cache.clear()
-            self.ripe(
-                "rpki-validation",
-                prefix=str(route),
-                status=state,
-                validating_roas=[
-                    {"origin": asn, "prefix": "2001:4860::/32", "max_length": maximum}
-                    for asn, maximum in roas
-                ],
-            )
-            self.assertEqual(self.evidence.rpki(route, self.timer.deadline), expected)
-        self.evidence.rpki_cache.clear()
-        self.ripe("rpki-validation", prefix=str(route), status="valid", validating_roas=[])
-        with self.assertRaisesRegex(FetchError, "malformed-rpki-evidence"):
-            self.evidence.rpki(route, self.timer.deadline)
+    def test_parser_warning_codes_deduplicate_without_line_numbers(self) -> None:
+        self.evidence.transport.get.return_value = Response(
+            200, b"8.8.8.0/24\r\n8.8.9.0/24\r\n", {}, _URL
+        )
+
+        result = audit(self.feed, self.evidence, self.deadline)
+
+        self.assertIn(Check("feeds", 1, 1), result.checks)
+        self.assertEqual(
+            result.findings, (Finding("no-observed-origin-routes"), Finding("omitted-fields"))
+        )
+
+    def test_late_parser_rejection_does_not_count_as_a_completed_check(self) -> None:
+        def reject(*_: object, **_options: object) -> Feed:
+            self.now = self.deadline.end
+            raise InputError("invalid-csv")
+
+        with patch("ip_geofeed.audit.parse_feed", side_effect=reject):
+            result = audit(self.feed, self.evidence, self.deadline)
+
+        self.assertIn(Check("feeds", 1, 0), result.checks)
+        self.assertEqual(
+            result.findings, (Finding("no-observed-origin-routes"), Finding("feed-unavailable"))
+        )

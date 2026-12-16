@@ -324,11 +324,11 @@ class TransportTests(unittest.TestCase):
             with self.assertRaisesRegex(FetchError, "http-retry-after-budget-exceeded"):
                 client.get("https://api.github.com" + path, timer.deadline)
             with self.assertRaisesRegex(ApiError, "status=302 attempt=1 throttle=none"):
-                auth.get(Operation.ISSUES, path)
+                auth.get(Operation.ISSUE, path)
             with self.assertRaisesRegex(
                 ApiError, "status=503 attempt=1 throttle=retry-after"
             ) as err:
-                auth.write(Operation.CREATE, path, {"title": "fixture"})
+                auth.write(Operation.PATCH, path, {"title": "fixture"})
             self.assertTrue(err.exception.ambiguous)
             self.assertEqual(
                 client.get("https://api.github.com/elsewhere", timer.deadline).body, FEED

@@ -4,7 +4,7 @@ from itertools import permutations, product
 
 from ip_geofeed.domain.common import InputError
 from ip_geofeed.domain.networks import network
-from ip_geofeed.geofeed.parser import parse_feed
+from ip_geofeed.feed.parser import parse_feed
 
 
 class FeedProperties(unittest.TestCase):

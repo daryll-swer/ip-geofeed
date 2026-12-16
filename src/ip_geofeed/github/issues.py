@@ -4,23 +4,15 @@ from __future__ import annotations
 
 import argparse
 import os
-import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Literal
-from urllib.parse import urlencode
 
 from ip_geofeed import runtime
 from ip_geofeed.domain.common import object_fields
-from ip_geofeed.domain.obligations import InputObligations
 from ip_geofeed.domain.observations import EvaluationWindow
-from ip_geofeed.domain.reports import SHA, ReportMode, RunBinding
-from ip_geofeed.evidence.decoding import DecodedReport, decode_report
-from ip_geofeed.evidence.validation import ReportAssessment, assess_report
-from ip_geofeed.geofeed.scope import revision_obligations
 from ip_geofeed.github.client import (
     PUBLISHER_SECONDS,
-    READ_ATTEMPTS,
     ApiError,
     GitHubAPI,
     Operation,
@@ -30,19 +22,21 @@ from ip_geofeed.github.client import (
 from ip_geofeed.github.currency import (
     PUBLICATION_REPOSITORY,
     TRUSTED_EVENTS,
+    WORKFLOW,
     publisher_current,
-    repository_name,
     workflow_binding,
 )
 from ip_geofeed.github.reporting import render_issue_lines
 from ip_geofeed.networking.deadlines import Clock, Deadline, FetchError
 from ip_geofeed.networking.transport import Transport, validate_github_token
+from ip_geofeed.results import INFO, SHA, Result, RunBinding, decode
 
 TITLE = "Geofeed validation findings"
 MARKER = "<!-- ip-geofeed-live-audit:v1 -->"
 BOT = "github-actions[bot]"
-LOGIN = re.compile(r"[A-Za-z0-9_-]+(?:\[bot\])?")
-NEXT_LINK = re.compile(r';\s*rel\s*=\s*(?:"next"|next)(?=\s*[,;]|\s*$)', re.IGNORECASE)
+ISSUE_NUMBER = 14
+ISSUE_PATH = f"/repos/{PUBLICATION_REPOSITORY}/issues/{ISSUE_NUMBER}"
+WORKFLOW_REF = f"{PUBLICATION_REPOSITORY}/.github/workflows/{WORKFLOW}@refs/heads/main"
 READBACK_DELAYS = (0, 1, 2)
 
 
@@ -50,36 +44,28 @@ READBACK_DELAYS = (0, 1, 2)
 class TrackingIssue:
     """Identity and mutable state of the one issue this publisher owns."""
 
-    number: int
     title: str
     body: str
     state: str
     state_reason: str | None
 
-    def confirms(self, number: int | None, payload: dict[str, str]) -> bool:
-        """Require the intended identity and every requested state change."""
+    def confirms(self, payload: dict[str, str]) -> bool:
+        """Confirm every requested change on an already identity-checked issue."""
         fields = {
             "title": self.title,
             "body": self.body,
             "state": self.state,
             "state_reason": self.state_reason,
         }
-        return (
-            (number is None or self.number == number)
-            and self.state == payload.get("state", "open")
-            and all(fields.get(key) == expected for key, expected in payload.items())
-        )
+        return all(fields.get(key) == expected for key, expected in payload.items())
 
 
-def tracking_issue(issue: dict[str, object], number: int) -> TrackingIssue | None:
-    """Match by bot and first-line marker, not by the editable title."""
-    if "pull_request" in issue:
-        object_fields(issue["pull_request"])
-        return None
-    login = object_fields(issue["user"])["login"]
-    if not isinstance(login, str) or not LOGIN.fullmatch(login):
-        raise ValueError
-    if login != BOT:
+def _tracking_issue(issue: dict[str, object]) -> TrackingIssue | None:
+    if (
+        positive_int(issue["number"]) != ISSUE_NUMBER
+        or "pull_request" in issue
+        or object_fields(issue["user"])["login"] != BOT
+    ):
         return None
     body, title = issue["body"], issue["title"]
     if not isinstance(title, str) or (body is not None and not isinstance(body, str)):
@@ -96,99 +82,54 @@ def tracking_issue(issue: dict[str, object], number: int) -> TrackingIssue | Non
         or (reason is not None and not isinstance(reason, str))
     ):
         raise ValueError
-    return TrackingIssue(number, title, body, state, reason)
+    return TrackingIssue(title, body, state, reason)
 
 
 def tracking_reply(reply: Reply) -> TrackingIssue | None:
     """Parse an issue reply without exposing its text in diagnostics."""
     try:
-        issue = object_fields(reply.json())
-        return tracking_issue(issue, positive_int(issue["number"]))
+        return _tracking_issue(object_fields(reply.json()))
     except KeyError, ValueError:
         raise reply.receipt.error("invalid-issue-response") from None
 
 
-def _scan_page(
-    reply: Reply, seen: set[int], match: TrackingIssue | None, *, more: bool
-) -> tuple[TrackingIssue | None, int]:
-    try:
-        issues = reply.json()
-        if not isinstance(issues, list) or len(issues) > 100 or (more and not issues):
-            raise ValueError
-        for row in issues:
-            issue = object_fields(row)
-            number = positive_int(issue["number"])
-            if number in seen:
-                raise ValueError
-            seen.add(number)
-            candidate = tracking_issue(issue, number)
-            if candidate is not None:
-                if match is not None:
-                    raise reply.receipt.error("multiple-tracking-issues")
-                match = candidate
-    except KeyError, ValueError:
-        raise reply.receipt.error("issue-search-unavailable") from None
-    return match, len(issues)
-
-
 class Issues:
-    """Read all bot issue states and reconcile a single marked tracking issue."""
+    """Read and reconcile only the fixed tracking issue."""
 
-    def __init__(self, api: GitHubAPI, repository: str) -> None:
+    def __init__(self, api: GitHubAPI) -> None:
         self.api = api
-        self.path = f"/repos/{repository_name(repository)}/issues"
 
-    def find(self) -> TrackingIssue | None:
-        """Return the unique marked issue only after a complete, consistent search."""
-        match = None
-        seen: set[int] = set()
-        more = False
-        for page in range(1, 11):
-            query = urlencode(
-                {
-                    "state": "all",
-                    "creator": BOT,
-                    "sort": "created",
-                    "direction": "asc",
-                    "per_page": 100,
-                    "page": page,
-                }
-            )
-            reply = self.api.get(Operation.ISSUES, self.path + "?" + query)
-            match, size = _scan_page(reply, seen, match, more=more)
-            more = bool(NEXT_LINK.search(reply.response.headers.get("link", "")))
-            if size < 100:
-                if more:
-                    raise reply.receipt.error("issue-pagination-inconsistent")
-                return match
-        raise reply.receipt.error("issue-search-limit")
+    def read(self) -> TrackingIssue:
+        """Require an existing non-PR issue with the expected number, bot and marker."""
+        reply = self.api.get(Operation.ISSUE, ISSUE_PATH)
+        issue = tracking_reply(reply)
+        if issue is None:
+            raise reply.receipt.error("tracking-issue-identity-mismatch")
+        return issue
 
-    def _send(
-        self, number: int | None, path: str, payload: dict[str, str]
-    ) -> tuple[int | None, ApiError | None]:
-        operation = Operation.CREATE if number is None else Operation.PATCH
+    def _send(self, payload: dict[str, str]) -> ApiError | None:
         try:
-            reply = self.api.write(operation, path, payload)
+            reply = self.api.write(Operation.PATCH, ISSUE_PATH, payload)
         except ApiError as exc:
             if not exc.ambiguous:
                 raise
-            return number, exc
+            return exc
         try:
             observed = tracking_reply(reply)
         except ApiError as exc:
             # An unreadable response is not proof that the mutation failed.
-            return number, exc
-        if observed is None or (number is not None and observed.number != number):
+            return exc
+        if observed is None:
             raise reply.receipt.error("issue-write-unconfirmed")
-        if observed.confirms(observed.number, payload):
-            return observed.number, None
-        return observed.number, reply.receipt.error("issue-write-response-unconfirmed")
+        return (
+            None
+            if observed.confirms(payload)
+            else reply.receipt.error("issue-write-response-unconfirmed")
+        )
 
-    def write(self, issue: TrackingIssue | None, payload: dict[str, str]) -> None:
-        """Send one mutation and, if ambiguous, confirm it with read-only observations."""
-        number = None if issue is None else issue.number
-        path = self.path if number is None else f"{self.path}/{number}"
-        expected_number, problem = self._send(number, path, payload)
+    def write(self, issue: TrackingIssue, payload: dict[str, str]) -> None:
+        """Send one PATCH and, if ambiguous, confirm it with bounded reads only."""
+        problem = self._send(payload)
         if problem is None:
             return
 
@@ -200,108 +141,58 @@ class Issues:
                     self.api.deadline.pause(delay)
                 except FetchError:
                     raise unconfirmed from None
-            observed = (
-                self.find()
-                if number is None
-                else tracking_reply(self.api.get(Operation.ISSUE, path))
-            )
-            if observed is not None and observed.confirms(expected_number, payload):
+            observed = self.read()
+            if observed.confirms(payload):
                 return
-            # Only poll for absence after POST, or for the exact pre-write state after PATCH.
-            # Any other observation is conflicting or unreadable, not propagation delay.
+            # Only the exact old state could be propagation delay.
             if observed != issue:
                 break
         raise unconfirmed
 
 
-IssueAction = Literal["superseded", "unchanged", "closed", "updated", "opened"]
-type RecoveryDecision = Literal["recover", "attention", "invalid-evidence", "superseded"]
+type IssueAction = Literal["superseded", "unchanged", "closed", "updated", "reopened"]
 type Current = Callable[[], EvaluationWindow | None]
 
 
 def _plan(
-    existing: TrackingIssue | None, complete: bool, body: str
+    existing: TrackingIssue, complete: bool, body: str
 ) -> tuple[IssueAction, dict[str, str] | None]:
     if complete:
-        if existing is not None and existing.state == "open":
+        if existing.state == "open":
             return "closed", {"state": "closed", "state_reason": "completed"}
         return "unchanged", None
-    if existing is None:
-        return "opened", {"title": TITLE, "body": body}
-    if existing.state != "open" or existing.body != body:
+    if existing.state == "closed":
+        return "reopened", {"title": TITLE, "body": body, "state": "open"}
+    if existing.body != body or existing.title != TITLE:
         return "updated", {"title": TITLE, "body": body, "state": "open"}
     return "unchanged", None
 
 
-def _decode(raw: str, mode: ReportMode, revision: str, run: RunBinding) -> DecodedReport | None:
+def _decode(raw: str, mode: str, revision: str, run: RunBinding) -> Result | None:
     try:
-        return decode_report(raw, mode, revision, run=run)
+        return decode(raw, mode, revision, run)
     except ValueError:
         return None
 
 
-def _in_attempt(audit: DecodedReport | None, window: EvaluationWindow) -> bool:
+def _clean(result: Result | None, status: str) -> bool:
     return (
-        audit is None
-        or audit.observations is None
-        or window.includes(audit.observations.evaluated_at)
+        status == "success"
+        and result is not None
+        and result.outcome == "pass"
+        and all(finding.code in INFO for finding in result.findings)
     )
 
 
-def _superseded(audit: DecodedReport | None, publication: DecodedReport | None) -> bool:
-    return any(
-        report is not None and report.outcome == "superseded" for report in (audit, publication)
-    )
-
-
-@dataclass(frozen=True, slots=True)
-class Recovery:
-    """A decision and per-report evidence status, independent of diagnostic text."""
-
-    decision: RecoveryDecision
-    audit: ReportAssessment | None = None
-    publication: ReportAssessment | None = None
-    in_attempt: bool = True
-
-
-def decide_recovery(
-    audit: DecodedReport | None,
-    publication: DecodedReport | None,
-    *,
-    obligations: InputObligations | None,
-    window: EvaluationWindow | None,
-) -> Recovery:
-    """Combine run-bound evidence with the accepted scope and current attempt window."""
-    if window is None or _superseded(audit, publication):
-        return Recovery("superseded")
-    in_attempt = _in_attempt(audit, window)
-    audited = assess_report(audit, obligations) if audit is not None and in_attempt else None
-    published = assess_report(publication, obligations) if publication is not None else None
-    if audited is None or published is None or audited.has_problem or published.has_problem:
-        return Recovery("invalid-evidence", audited, published, in_attempt)
-    if audited.report.outcome == published.report.outcome == "pass":
-        return Recovery("recover", audited, published)
-    return Recovery("attention", audited, published)
-
-
-def _issue_body(recovery: Recovery) -> str:
-    if recovery.decision == "recover":
-        return ""
-    lines = render_issue_lines(recovery.audit, "audit") + render_issue_lines(
-        recovery.publication, "publication"
-    )
-    return MARKER + "\n\nCurrent geofeed checks require attention.\n\n" + "\n".join(lines) + "\n"
-
-
-def _write_reselected(
-    issues: Issues, existing: TrackingIssue | None, payload: dict[str, str], pauses: int
-) -> None:
-    # Recheck the marker and exact selected state (or absence) after currency.
-    if issues.find() != existing:
-        raise FetchError("issue-selection-changed")
-    if issues.api.pauses != pauses:
-        raise FetchError("issue-reconciliation-interrupted")
-    issues.write(existing, payload)
+def _confirm_write_currency(current: Current, window: EvaluationWindow) -> None:
+    try:
+        latest = current()
+    except FetchError as exc:
+        raise FetchError(f"issue-write-currency-unconfirmed: {exc.code}") from None
+    if latest is None:
+        raise FetchError("issue-write-superseded")
+    if latest.start != window.start:
+        raise FetchError("issue-write-currency-unconfirmed")
 
 
 def update(
@@ -312,49 +203,50 @@ def update(
     revision: str,
     *,
     run: RunBinding,
+    audit_status: str,
+    publication_status: str,
 ) -> IssueAction:
-    """Choose one issue action and revalidate issue identity and currency before writing."""
+    """Reconcile #14 only on current evidence and check currency again after PATCH."""
     audited = _decode(audit, "audit", revision, run)
     published = _decode(publication, "publication", revision, run)
-    if _superseded(audited, published):
+    if any(result is not None and result.superseded for result in (audited, published)):
         return "superseded"
-    obligations = revision_obligations(revision)
     window = current()
-    recovery = decide_recovery(audited, published, obligations=obligations, window=window)
-    if window is None or recovery.decision == "superseded":
+    if window is None:
         return "superseded"
-    complete = recovery.decision == "recover"
-    body = _issue_body(recovery)
-    for _ in range(READ_ATTEMPTS):
-        pauses = issues.api.pauses
-        existing = issues.find()
-        rechecked_absence = not complete and existing is None
-        if rechecked_absence:
-            # A just-created issue can be missing from one list snapshot. Never create on it.
-            issues.api.deadline.pause(1)
-            existing = issues.find()
-        action, payload = _plan(existing, complete, body)
-        if payload is not None or rechecked_absence or issues.api.pauses != pauses:
-            newest = current()
-            if newest is None:
-                return "superseded"
-            if newest.start != window.start or _in_attempt(audited, newest) != recovery.in_attempt:
-                raise FetchError("workflow-report-window-changed")
-        if issues.api.pauses != pauses:
-            # The issue selector is no fresher than the main/run evidence after a wait.
-            continue
-        if payload is not None:
-            _write_reselected(issues, existing, payload, pauses)
+    complete = _clean(audited, audit_status) and _clean(published, publication_status)
+    lines = [MARKER, "", "Current geofeed checks require attention.", ""]
+    if not complete:
+        lines.extend(render_issue_lines(audited, "audit", audit_status))
+        lines.append("")
+        lines.extend(render_issue_lines(published, "publication", publication_status))
+    existing = issues.read()
+    action, payload = _plan(existing, complete, "\n".join(lines) + "\n")
+    if payload is None:
         return action
-    raise FetchError("issue-reconciliation-interrupted")
+
+    newest = current()
+    if newest is None:
+        return "superseded"
+    if newest.start != window.start:
+        raise FetchError("workflow-report-window-changed")
+    pauses = issues.api.pauses
+    if issues.read() != existing:
+        raise FetchError("issue-selection-changed")
+    if issues.api.pauses != pauses or not issues.api.ready:
+        raise FetchError("issue-reconciliation-interrupted")
+
+    # GitHub does not atomically bind PATCH to workflow currency. Report the
+    # race even after a confirmed write; only the next current run may correct it.
+    try:
+        issues.write(existing, payload)
+    finally:
+        _confirm_write_currency(current, newest)
+    return action
 
 
 def publisher_context(env: Mapping[str, str]) -> tuple[Issues, Current, str, RunBinding]:
     """Build the bounded publisher after the workflow authorisation gate."""
-    try:
-        repository = repository_name(env.get("GITHUB_REPOSITORY", ""))
-    except ValueError:
-        raise FetchError("invalid-workflow-repository") from None
     revision = env.get("GITHUB_SHA", "")
     if not SHA.fullmatch(revision):
         raise FetchError("invalid-workflow-revision")
@@ -371,8 +263,8 @@ def publisher_context(env: Mapping[str, str]) -> tuple[Issues, Current, str, Run
     except OSError:
         raise FetchError("transport-initialisation-unavailable") from None
     return (
-        Issues(api, repository),
-        lambda: publisher_current(api, repository, revision, run.id, run.attempt),
+        Issues(api),
+        lambda: publisher_current(api, PUBLICATION_REPOSITORY, revision, run.id, run.attempt),
         revision,
         run,
     )
@@ -380,7 +272,7 @@ def publisher_context(env: Mapping[str, str]) -> tuple[Issues, Current, str, Run
 
 def main(argv: list[str]) -> int:
     """Reconcile only in the authorised workflow, using arguments after the command."""
-    runtime.require_runtime()
+    runtime.require_runtime(no_site=True)
     parser = argparse.ArgumentParser(
         prog="geofeed reconcile-issue", description=__doc__, allow_abbrev=False
     )
@@ -392,6 +284,7 @@ def main(argv: list[str]) -> int:
         or env.get("GITHUB_ACTIONS") != "true"
         or env.get("GITHUB_REPOSITORY") != PUBLICATION_REPOSITORY
         or env.get("GITHUB_REF") != "refs/heads/main"
+        or env.get("GITHUB_WORKFLOW_REF") != WORKFLOW_REF
         or env.get("GITHUB_EVENT_NAME") not in TRUSTED_EVENTS
     ):
         print("issue-publisher-not-authorised")
@@ -405,6 +298,8 @@ def main(argv: list[str]) -> int:
             env.get("PUBLICATION_REPORT", ""),
             revision,
             run=run,
+            audit_status=env.get("AUDIT_STATUS", ""),
+            publication_status=env.get("PUBLICATION_STATUS", ""),
         )
         print(f"issue-{result}")
         return 0

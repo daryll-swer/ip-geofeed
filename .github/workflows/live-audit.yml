@@ -3,8 +3,6 @@ name: Live geofeed checks
 on:
   push:
     branches: [main]
-  pull_request:
-    branches: [main]
   schedule:
     - cron: '30 6 * * 6'
   workflow_dispatch:
@@ -12,18 +10,34 @@ on:
 permissions: {}
 
 jobs:
-  live:
-    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+  # Independent of both checks: a genuine audit failure still needs notification.
+  # Expressions filter events; the shell comparison establishes exact identity.
+  publisher-context:
+    if: >-
+      github.repository == 'daryll-swer/ip-geofeed' && github.ref == 'refs/heads/main'
+      && (github.event_name == 'push' || github.event_name == 'schedule'
+      || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
-    timeout-minutes: 140
-    concurrency:
-      group: geofeed-live-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
-      cancel-in-progress: true
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Verify exact publisher context
+        run: |
+          case "$GITHUB_EVENT_NAME" in push|schedule|workflow_dispatch) ;; *) exit 1 ;; esac
+          test "$GITHUB_REPOSITORY" = daryll-swer/ip-geofeed &&
+          test "$GITHUB_REF" = refs/heads/main
+
+  audit:
+    needs: publisher-context
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
+    concurrency:
+      group: geofeed-audit-main
+      cancel-in-progress: true
     outputs:
-      audit: ${{ steps.checks.outputs.audit }}
-      publication: ${{ steps.checks.outputs.publication }}
+      result: ${{ steps.check.outputs.result }}
     steps:
       - name: Check out run revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -41,58 +55,51 @@ jobs:
           python -I -B -bb -X dev -X warn_default_encoding -W error -m pip --python .tooling/bin/python install \
             --no-cache-dir --no-compile --require-hashes --only-binary=:all: --no-deps -r requirements.txt
 
-      - name: Audit pull request
-        if: github.event_name == 'pull_request'
-        run: ./geofeed ci-live
+      - name: Run audit for accepted revision
+        id: check
+        run: ./geofeed ci-live audit
 
-      # Actions expression equality is case-insensitive. Check the exact identity without a token.
-      - name: Check exact trusted run context
-        id: trusted-context
-        if: >-
-          github.repository == 'daryll-swer/ip-geofeed' && github.ref == 'refs/heads/main'
-          && (github.event_name == 'push' || github.event_name == 'schedule'
-          || github.event_name == 'workflow_dispatch')
+  publication:
+    needs: publisher-context
+    runs-on: ubuntu-latest
+    timeout-minutes: 130
+    permissions:
+      contents: read
+    concurrency:
+      group: geofeed-publication-main
+      cancel-in-progress: true
+    outputs:
+      result: ${{ steps.check.outputs.result }}
+    steps:
+      - name: Check out run revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up pinned Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: .python-version
+
+      - name: Install pinned ISO data
         run: |
-          case "$GITHUB_EVENT_NAME" in push|schedule|workflow_dispatch) ;; *) exit 1 ;; esac
-          test "$GITHUB_REPOSITORY" = daryll-swer/ip-geofeed &&
-          test "$GITHUB_REF" = refs/heads/main
+          python -I -B -bb -X dev -X warn_default_encoding -W error -m venv --without-pip .tooling
+          python -I -B -bb -X dev -X warn_default_encoding -W error -m pip --python .tooling/bin/python install \
+            --no-cache-dir --no-compile --require-hashes --only-binary=:all: --no-deps -r requirements.txt
 
-      - name: Audit and verify accepted publication
-        id: checks
-        if: >-
-          steps.trusted-context.outcome == 'success'
-          && github.repository == 'daryll-swer/ip-geofeed' && github.ref == 'refs/heads/main'
-          && (github.event_name == 'push' || github.event_name == 'schedule'
-          || github.event_name == 'workflow_dispatch')
+      - name: Run publication for accepted revision
+        id: check
         env:
           GH_REF_TOKEN: ${{ github.token }}
-        run: ./geofeed ci-live
-
-  # Independent of live: a genuine audit failure still needs notification.
-  # Expressions filter events; the shell comparison establishes exact identity.
-  publisher-context:
-    if: >-
-      github.repository == 'daryll-swer/ip-geofeed' && github.ref == 'refs/heads/main'
-      && (github.event_name == 'push' || github.event_name == 'schedule'
-      || github.event_name == 'workflow_dispatch')
-    runs-on: ubuntu-latest
-    timeout-minutes: 2
-    permissions: {}
-    steps:
-      - name: Verify exact publisher context
-        run: |
-          case "$GITHUB_EVENT_NAME" in push|schedule|workflow_dispatch) ;; *) exit 1 ;; esac
-          test "$GITHUB_REPOSITORY" = daryll-swer/ip-geofeed &&
-          test "$GITHUB_REF" = refs/heads/main
+        run: ./geofeed ci-live publication
 
   publish-issue:
-    needs: [live, publisher-context]
+    needs: [audit, publication, publisher-context]
     if: >-
       ${{ always() && !cancelled() && github.repository == 'daryll-swer/ip-geofeed'
         && github.ref == 'refs/heads/main' && (github.event_name == 'push'
         || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
-        && needs.publisher-context.result == 'success'
-        && (needs.live.result == 'success' || needs.live.result == 'failure') }}
+        && needs.publisher-context.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     concurrency:
@@ -115,7 +122,9 @@ jobs:
 
       - name: Reconcile tracking issue
         env:
-          AUDIT_REPORT: ${{ needs.live.outputs.audit }}
-          PUBLICATION_REPORT: ${{ needs.live.outputs.publication }}
+          AUDIT_REPORT: ${{ needs.audit.outputs.result }}
+          PUBLICATION_REPORT: ${{ needs.publication.outputs.result }}
+          AUDIT_STATUS: ${{ needs.audit.result }}
+          PUBLICATION_STATUS: ${{ needs.publication.result }}
           GH_ISSUE_TOKEN: ${{ github.token }}
         run: ./geofeed reconcile-issue --apply

@@ -9,16 +9,12 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Never
 
-from ip_geofeed.domain.reports import CURRENCY_CHECK_SECONDS
 from ip_geofeed.networking.deadlines import Deadline, FetchError
+from ip_geofeed.results import CURRENCY_CHECK_SECONDS
 
 FD_ENV = "GEOFEED_CI_REF_FD"
 END_ENV = "GEOFEED_CI_DEADLINE"
 CHECK = b"?"
-DISCOVER = b"D"
-BEFORE_SWEEP = b"S"
-START_SWEEP = b"B"
-POLL = b"P"
 FINAL = b"F"
 CURRENT = b"+"
 SUPERSEDED = b"-"
@@ -33,14 +29,10 @@ class MainRefChecks:
 
     current: MainRefCheck
     final: MainRefCheck
-    discover: MainRefCheck
-    before_sweep: MainRefCheck
-    start_sweep: MainRefCheck
-    poll: MainRefCheck
 
 
 def _failed_checks() -> MainRefChecks:
-    return MainRefChecks(*((_unavailable,) * 6))
+    return MainRefChecks(_unavailable, _unavailable)
 
 
 def _unavailable(_deadline: Deadline) -> Never:
@@ -119,9 +111,5 @@ def inherited_main_ref(deadline: Deadline) -> Iterator[tuple[Deadline, MainRefCh
             MainRefChecks(
                 lambda remaining: _query(sock, remaining, CHECK),
                 lambda remaining: _query(sock, remaining, FINAL),
-                lambda remaining: _query(sock, remaining, DISCOVER),
-                lambda remaining: _query(sock, remaining, BEFORE_SWEEP),
-                lambda remaining: _query(sock, remaining, START_SWEEP),
-                lambda remaining: _query(sock, remaining, POLL),
             ),
         )
