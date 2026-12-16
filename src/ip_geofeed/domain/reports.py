@@ -692,6 +692,8 @@ class Report:
                 routes.add(self._detached_route(identity))
             ids = routes
         plan = Plan(frozenset(ids))
+        if stage == "authority" and len(plan.ids) > MAX_CANDIDATES:
+            raise ValueError("authority scope exceeds report capacity")
         if stage == "currency" and plan.ids != {"head"}:
             raise ValueError("currency requires a head check")
         self._progress[stage] = plan
@@ -742,6 +744,8 @@ class Report:
         scope: AuthorityScope | None = None,
     ) -> bool:
         """Track the input obligation and refuse an unequal registry query plan."""
+        if len(required) > MAX_CANDIDATES:
+            return False
         self.start("authority", required)
         self._generation += 1
         if (
@@ -801,6 +805,9 @@ class Report:
             and work_id in progress.attempted
             and progress.results.get(work_id, result) == result
         ):
+            # Attempts survive a guard refresh, not permission to commit results.
+            if stage == "publication" and not self._confirmed_currency():
+                raise ValueError("publication requires confirmed currency")
             progress.results[work_id] = result
         else:
             self._progress[stage] = terminal(
@@ -823,6 +830,16 @@ class Report:
             raise self._stage_error(stage, "cannot skip planned work")
         self._progress[stage] = terminal(None, StageState.SKIPPED, reason)
 
+    def _confirmed_currency(self) -> bool:
+        currency = self._progress["currency"]
+        view = describe(currency)
+        _, _, results = identities(currency)
+        return (
+            view.work == Work(1, 1, 1)
+            and (view.state == StageState.COMPLETE or view.reason == StageReason.WORK_UNFINISHED)
+            and results[0][1] == Disposition.COMPLETE
+        )
+
     def supersede(self) -> None:
         """Record a conclusive negative currency check for the accepted revision."""
         if self.mode != "publication":
@@ -830,13 +847,7 @@ class Report:
         currency = self._progress["currency"]
         # Validate both transitions before replacing either stage. Counts
         # alone can survive an unknown work ID or a contradictory result.
-        view = describe(currency)
-        _, _, results = identities(currency)
-        if (
-            view.work != Work(1, 1, 1)
-            or (view.state != StageState.COMPLETE and view.reason != StageReason.WORK_UNFINISHED)
-            or results[0][1] != Disposition.COMPLETE
-        ):
+        if not self._confirmed_currency():
             raise ValueError("currency was not evaluated")
         publication = self._progress["publication"]
         plan, _, _ = identities(publication)
@@ -847,6 +858,7 @@ class Report:
             if (
                 plan is None
                 or not plan.ids
+                or self.has_failure("authority")
                 or len(plan.ids) != self._known_scope("publication")
                 or (self._scope is not None and plan.ids != managed)
                 or describe(publication).reason == StageReason.WORK_ID_UNKNOWN

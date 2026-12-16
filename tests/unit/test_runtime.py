@@ -1,4 +1,5 @@
 import io
+import os
 import runpy
 import subprocess
 import sys
@@ -305,6 +306,27 @@ class ReleaseTests(unittest.TestCase):
 
 
 class VerificationTests(unittest.TestCase):
+    def test_actionlint_inputs_require_regular_in_tree_files(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch).resolve() / "checkout"
+            directory = root / ".github" / "workflows"
+            directory.mkdir(parents=True)
+            good = directory / "regular.yml"
+            good.write_text("name: ok\n", encoding="ascii")
+            outside = root.parent / "outside"
+            outside.touch()
+            bad = directory / "extra.yaml"
+            with patch.object(verification, "ROOT", root):
+                self.assertEqual(verification._quality_commands()["actionlint"][3:], [str(good)])
+                for kind in ("link", "pipe"):
+                    if kind == "link":
+                        bad.symlink_to(outside)
+                    else:
+                        os.mkfifo(bad)
+                    with self.assertRaisesRegex(ValueError, "workflow"):
+                        verification._quality_commands()
+                    bad.unlink()
+
     def test_real_offline_audit_hook_records_caught_event_and_restores_exception_hooks(
         self,
     ) -> None:

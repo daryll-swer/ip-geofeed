@@ -38,10 +38,13 @@ REDIRECT = {301, 302, 303, 307, 308}
 class GitHubWireError(FetchError):
     """Retain the status and headers if a GitHub exchange fails after reading them."""
 
-    def __init__(self, error: FetchError, status: int | None, fields: dict[str, str]) -> None:
+    def __init__(
+        self, error: FetchError, status: int | None, fields: dict[str, str] | None
+    ) -> None:
         """Preserve only the HTTP evidence received before the failure."""
         super().__init__(error.code, transient=error.transient)
-        self.status, self.headers = status, fields
+        self.status, self.headers = status, fields or {}
+        self.incomplete_head = status is not None and fields is None
 
 
 class _RetryAfter(FetchError):
@@ -184,7 +187,7 @@ class Transport:
     ) -> Response:
         request = _request_bytes(target, extra, method, body, github_token)
         status = None
-        fields: dict[str, str] = {}
+        fields: dict[str, str] | None = None
         primary: FetchError | None = None
         try:
             with dial(target.host, target.port, deadline, self.context) as sock:
@@ -209,16 +212,20 @@ class Transport:
         except (FetchError, OSError) as exc:
             if primary is not None and isinstance(exc, OSError):
                 exc = primary
-            if github_token is None and not isinstance(exc, _RetryAfter):
-                # A complete public head still constrains the responder if
-                # framing, deadline or connection teardown rejects the response.
-                # _RetryAfter already carries the original monotonic expiry.
-                if isinstance(exc, AmbiguousHeader) and exc.retry_after is not None:
-                    fields = {"retry-after": exc.retry_after}
-                if (status in REDIRECT or status in TRANSIENT) and (
-                    not_before := _public_retry_at(fields, deadline)
-                ) is not None:
-                    self._remember_public_wait(target.url, not_before)
+            # A rejected interim head has no final status. Never attribute
+            # its fields to the final response or trust a truncated head.
+            if status is not None and fields is None and isinstance(exc, AmbiguousHeader):
+                fields = exc.cooldown
+            # A complete public head still constrains the responder on
+            # framing or teardown failure. _RetryAfter owns its original expiry.
+            if (
+                github_token is None
+                and fields is not None
+                and not isinstance(exc, _RetryAfter)
+                and (status in REDIRECT or status in TRANSIENT)
+                and (not_before := _public_retry_at(fields, deadline)) is not None
+            ):
+                self._remember_public_wait(target.url, not_before)
             error = (
                 exc
                 if isinstance(exc, FetchError)

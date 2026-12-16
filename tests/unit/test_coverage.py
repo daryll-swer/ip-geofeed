@@ -75,6 +75,18 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         return result.stdout
 
+    def test_docstrings_exclude_nodes_not_other_statements_on_their_line(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            probe = Path(scratch) / "sample.py"
+            for source, expected in (
+                ('"doc"\n', set[int]()),
+                ('"doc"; answer = 42\n', {1}),
+                ('"doc"\nanswer = 42\n', {2}),
+                ('def f(): "doc"; return 42\n', {1}),
+            ):
+                probe.write_text(source, encoding="ascii")
+                self.assertEqual(statement_coverage._inventory(probe)[0], expected)
+
     def test_no_one_and_both_arms_preserve_statement_line_semantics(self) -> None:
         for flags, statements, arms in (([], 1, 0), ([True, True], 3, 1), ([True, False], 4, 2)):
             with self.subTest(flags=flags):

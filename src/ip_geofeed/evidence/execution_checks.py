@@ -295,12 +295,14 @@ def _check_publication(
     currency, authority, publication = (
         stages[key] for key in ("currency", "authority", "publication")
     )
+    denied = any(finding.severity == "failure" for finding in findings["authority"])
     stale = any(finding.code == _SUPERSEDED for finding in findings["currency"])
     if currency.state == StageState.SUPERSEDED:
         stopped = _skip(publication, StageReason.STALE_REVISION) or (
             publication.state == StageState.SUPERSEDED
             and counts is not None
             and _accounted(authority)
+            and not denied
             and publication.work.expected == counts.managed_urls
         )
         if (
@@ -319,11 +321,7 @@ def _check_publication(
         authority.work.expected is not None or counts is not None or publication.work.attempted
     ):
         raise ValueError
-    if (
-        not _accounted(authority)
-        or counts is None
-        or any(finding.severity == "failure" for finding in findings["authority"])
-    ):
+    if not _accounted(authority) or counts is None or denied:
         valid = _unstarted(publication) or _skip(publication, StageReason.AUTHORITY_BLOCKED)
     elif counts.managed_urls == 0:
         valid = (

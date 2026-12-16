@@ -1285,28 +1285,31 @@ def _independent_slot(
 
 
 def _local_options(
-    slot: CellSlot, receipts: Counter[CellReceipt]
+    slot: CellSlot, receipts: Counter[CellReceipt] | None
 ) -> tuple[list[CellReceipt], set[Finding]]:
     """Find receipts usable for every feasible subset of one named cohort."""
-    common = set(receipts)
+    common = set(receipts or ())
     conflicts: list[SlotPattern] = []
     for size in range(1, len(slot.eligible) + 1):
         for group in combinations(slot.eligible, size):
             rows = frozenset(group)
             if any(core <= rows for core in conflicts):
                 continue
-            options = {r for r in receipts if rows <= r.eligible and slot.fits(rows, r)}
-            if not options or any(
+            options = {r for r in receipts or () if rows <= r.eligible and slot.fits(rows, r)}
+            admissible = slot.fits(rows) if receipts is None else bool(options)
+            if not admissible or any(
                 not _compatible(a.role, b.role) for a, b in combinations(group, 2)
             ):
                 conflicts.append(rows)
             else:
                 common.intersection_update(options)
-    return [r for r in receipts if r in common], {c.finding for core in conflicts for c in core}
+    return [r for r in receipts or () if r in common], {
+        c.finding for core in conflicts for c in core
+    }
 
 
 def _separate_names(
-    named: Mapping[str, CellSlot], receipts: Counter[CellReceipt], budget: Iterator[bool]
+    named: Mapping[str, CellSlot], receipts: Counter[CellReceipt] | None, budget: Iterator[bool]
 ) -> frozenset[Finding] | None:
     # A fixed matching that works for every locally feasible subset proves
     # that no cross-name conflict exists. Avoid a Cartesian search through
@@ -1322,7 +1325,7 @@ def _separate_names(
         options, local = _local_options(slot, receipts)
         edges.append(options)
         disputed.update(local)
-    return frozenset(disputed) if _assign_edges(edges, receipts) else None
+    return frozenset(disputed) if receipts is None or _assign_edges(edges, receipts) else None
 
 
 def _remaining_receipts(
@@ -1392,6 +1395,13 @@ def allocate_cells(
             if _independent_slot(slot, receipts, maximum_queries)
         }
         claims = tuple(c for c in claims if c.finding.prefix not in independent)
+        # Without shared receipts or competing attempts, local address
+        # conflicts cannot constrain a different name or a hidden query.
+        if receipts is None:
+            coupled = {k: slot for k, slot in named.items() if k not in independent}
+            if (local := _separate_names(coupled, None, budget)) is not None:
+                rejected |= local
+                claims = tuple(c for c in claims if c.finding.prefix is None)
     result = _search_cells(claims, work, named, hidden, receipts, budget)
     return TerminalDisputes(rejected | result.incompatible, result.unverified)
 

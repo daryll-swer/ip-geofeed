@@ -1,6 +1,7 @@
 """Offline regressions for HTTP response heads and authenticated throttling."""
 
 import unittest
+from itertools import product
 from unittest.mock import Mock, patch
 
 from ip_geofeed.github.client import ApiError, GitHubAPI, Operation
@@ -17,6 +18,201 @@ _BUSY = b"HTTP/1.1 429 Busy\r\n"
 
 
 class ProtocolEdgeTests(unittest.TestCase):
+    def test_joint_primary_and_secondary_limits_use_the_longer_delay(self) -> None:
+        # Each row gives reset offset, Retry-After and independently expected waits.
+        cases = (
+            (-1, None, 60, 120),
+            (None, None, 60, 120),
+            (7, None, 60, 120),
+            (90, None, 90, 120),
+            (140, None, 140, 140),
+            (-1, "0", 0, 0),
+            (7, "2", 7, 7),
+            (7, "9", 9, 9),
+            (7, "bad", None, None),
+        )
+        for status in (403, 429):
+            for balance in ("0", "00"):
+                for offset, after, first, second in cases:
+                    timer = Timer(120)
+                    api = GitHubAPI(Transport(), "synthetic", timer.deadline, Mock())
+                    headers = {"x-ratelimit-remaining": balance}
+                    if offset is not None:
+                        headers["x-ratelimit-reset"] = str(int(timer.clock.wall()) + offset)
+                    if after is not None:
+                        headers["retry-after"] = after
+                    body = b'{"message":"secondary rate limit"}' if status == 403 else b""
+                    for attempt, delay in enumerate((first, second), start=1):
+                        expected = float("inf") if delay is None else delay
+                        self.assertEqual(
+                            api._throttle(status, headers, body, attempt), ("primary", expected)
+                        )
+
+    def test_joint_limit_at_deadline_blocks_both_reads_and_mutations(self) -> None:
+        for status in (403, 429):
+            timer = Timer(180)
+            api = GitHubAPI(Transport(), "synthetic", timer.deadline, Mock())
+            body = b'{"message":"secondary rate limit"}'
+            head = (
+                f"HTTP/1.1 {status} Quota\r\nX-RateLimit-Remaining: 00\r\n"
+                f"X-RateLimit-Reset: 1\r\nContent-Length: {len(body)}\r\n\r\n"
+            ).encode()
+            replies = [http_wire(head + body), http_wire(head + body), feed_wire()]
+            with patch(_DIAL, side_effect=replies) as dial:
+                with self.assertRaisesRegex(ApiError, "backoff-budget-exceeded.*attempt=2"):
+                    api.get(Operation.ISSUES, _API)
+                with self.assertRaisesRegex(ApiError, "write-requires-fresh-currency"):
+                    api.write(Operation.PATCH, _API, {"title": "fixture"})
+                self.assertEqual((dial.call_count, timer.tick), (2, 60))
+
+    def test_lost_forbidden_body_requires_explicit_retry_after(self) -> None:
+        for reset, teardown, explicit, block in (
+            (-1, 0, False, True),
+            (0, 0, False, True),
+            (2, 3, False, True),
+            (7, 0, False, True),
+            (7, 0, True, False),
+            (-1, 0, True, False),
+        ):
+            with self.subTest(reset=reset, teardown=teardown, explicit=explicit):
+                timer = Timer(120)
+                api = GitHubAPI(Transport(), "synthetic", timer.deadline, Mock())
+                epoch = int(timer.clock.wall()) + reset
+                head = (
+                    "HTTP/1.1 403 Forbidden\r\nX-RateLimit-Remaining: 0\r\n"
+                    f"X-RateLimit-Reset: {epoch}\r\nContent-Length: 20\r\n"
+                ).encode()
+                if explicit:
+                    head += b"Retry-After: 0\r\n"
+                wire = http_wire(head + b"\r\n")
+                wire.recv.side_effect = [wire.recv.return_value, b""]
+                wire.__exit__.side_effect = lambda *_, clock=timer, seconds=teardown: clock.sleep(
+                    seconds
+                )
+                with patch(_DIAL, side_effect=[wire, feed_wire()]) as dial:
+                    with self.assertRaises(ApiError) as failure:
+                        api.write(Operation.CREATE, _API, {"title": "fixture"})
+                    self.assertFalse(failure.exception.ambiguous)
+                    if block:
+                        with self.assertRaisesRegex(ApiError, "write-requires-fresh-currency"):
+                            api.write(Operation.PATCH, _API, {"title": "fixture"})
+                        with self.assertRaisesRegex(ApiError, "backoff-budget-exceeded"):
+                            api.get(Operation.ISSUES, _API)
+                        self.assertEqual((dial.call_count, timer.tick), (1, teardown))
+                    else:
+                        api.get(Operation.ISSUES, _API)
+                        self.assertEqual((dial.call_count, timer.tick), (2, max(reset, 0)))
+
+    def test_failed_forbidden_reply_cannot_erase_a_body_only_limit(self) -> None:
+        faults = ("teardown", "deadline", "duplicate", "truncated", "explicit")
+        limits = ("ordinary", "missing", "future")
+        for fault, limit in (("plain", "ordinary"), *product(faults, limits)):
+            with self.subTest(fault=fault, limit=limit):
+                timer = Timer(120)
+                api = GitHubAPI(Transport(), "synthetic", timer.deadline, Mock())
+                message = b'{"message":"secondary rate limit"}' if fault != "plain" else b"{}"
+                length = f"Content-Length: {len(message)}\r\n".encode()
+                fields = length * (2 if fault in {"duplicate", "explicit"} else 1)
+                if limit != "ordinary":
+                    fields += b"X-RateLimit-Remaining: 0\r\n"
+                if limit == "future":
+                    reset = int(timer.clock.wall()) + 4
+                    fields += f"X-RateLimit-Reset: {reset}\r\n".encode()
+                if fault == "explicit":
+                    fields += b"Retry-After: 7\r\n"
+                head = b"HTTP/1.1 403 Forbidden\r\n" + fields + b"\r\n"
+                wire = http_wire(head + message)
+                if fault == "teardown":
+                    wire.__exit__.side_effect = OSError("closed")
+                elif fault == "deadline":
+                    wire.__exit__.side_effect = lambda *_, clock=timer: clock.sleep(31)
+                elif fault == "truncated":
+                    wire.recv.side_effect = [head + message[:1], b""]
+                with patch(_DIAL, side_effect=[wire, feed_wire()]) as dial:
+                    with self.assertRaises(ApiError) as failure:
+                        api.write(Operation.CREATE, _API, {"title": "fixture"})
+                    self.assertEqual(failure.exception.receipt.status, 403)
+                    self.assertFalse(failure.exception.ambiguous)
+                    if fault != "plain":
+                        with self.assertRaisesRegex(ApiError, "write-requires-fresh-currency"):
+                            api.write(Operation.PATCH, _API, {"title": "fixture"})
+                    if fault in {"plain", "explicit"}:
+                        api.get(Operation.ISSUES, _API)
+                        self.assertEqual(
+                            (dial.call_count, timer.tick), (2, 7 if fault == "explicit" else 0)
+                        )
+                    else:
+                        with self.assertRaisesRegex(ApiError, "backoff-budget-exceeded"):
+                            api.get(Operation.ISSUES, _API)
+                        dial.assert_called_once()
+
+    def test_github_balance_ambiguity_cannot_hide_a_primary_limit(self) -> None:
+        for remaining, delay in (
+            ("1", 1),
+            ("0", 7),
+            ("00", 7),
+            ("0\r\nX-RateLimit-Remaining: 0", None),
+            ("2\r\nX-RateLimit-Remaining: 0", None),
+            ("0\r\nX-RateLimit-Remaining: 2", None),
+            ("bad", None),
+        ):
+            for lengths in (1, 2):
+                timer = Timer(120)
+                api = GitHubAPI(Transport(), "synthetic", timer.deadline, Mock())
+                reset = int(timer.clock.wall()) + 7
+                fields = (
+                    f"X-RateLimit-Remaining: {remaining}\r\nX-RateLimit-Reset: {reset}\r\n"
+                ).encode()
+                wire = http_wire(
+                    b"HTTP/1.1 503 Busy\r\n" + b"Content-Length: 0\r\n" * lengths + fields + b"\r\n"
+                )
+                with patch(_DIAL, side_effect=[wire, feed_wire()]) as dial:
+                    if delay is None:
+                        with self.assertRaisesRegex(ApiError, "backoff-budget-exceeded.*primary"):
+                            api.get(Operation.ISSUES, _API)
+                        with self.assertRaisesRegex(ApiError, "write-requires-fresh-currency"):
+                            api.write(Operation.CREATE, _API, {"title": "test"})
+                        self.assertEqual((dial.call_count, timer.tick), (1, 0))
+                    else:
+                        api.get(Operation.ISSUES, _API)
+                        self.assertEqual((dial.call_count, timer.tick), (2, delay))
+
+    def test_ambiguous_final_framing_preserves_github_cooldown(self) -> None:
+        length = b"Content-Length: 0\r\n"
+        for delay in (b"7", b"120", b"600", b"bad", b"1\r\nRetry-After: 2"):
+            retry = b"Retry-After: " + delay + b"\r\n"
+            for fields in (retry + length * 2, length * 2 + retry, retry + length):
+                timer = Timer(120)
+                api = GitHubAPI(Transport(), "synthetic", timer.deadline, Mock())
+                wire = http_wire(b"HTTP/1.1 503 Busy\r\n" + fields + b"\r\n")
+                with patch(_DIAL, side_effect=[wire, feed_wire()]) as dial:
+                    if delay == b"7":
+                        api.get(Operation.ISSUES, _API)
+                        self.assertEqual((dial.call_count, timer.tick), (2, 7))
+                    else:
+                        for _ in range(2):
+                            with self.assertRaisesRegex(ApiError, "github-backoff-budget-exceeded"):
+                                api.get(Operation.ISSUES, _API)
+                        self.assertEqual((dial.call_count, timer.tick), (1, 0))
+
+    def test_incomplete_github_final_head_is_not_a_retry_or_write_permit(self) -> None:
+        for status in (200, 403, 429, 503):
+            for write in (False, True):
+                timer = Timer(120)
+                api = GitHubAPI(Transport(), "synthetic", timer.deadline, Mock())
+                wire = http_wire(f"HTTP/1.1 {status} Test\r\nRetry-After: 1\r\n".encode())
+                wire.recv.side_effect = [wire.recv.return_value, b""]
+                with patch(_DIAL, side_effect=[wire, feed_wire()]) as dial:
+                    with self.assertRaises(ApiError) as failure:
+                        if write:
+                            api.write(Operation.CREATE, _API, {"title": "test"})
+                        else:
+                            api.get(Operation.ISSUES, _API)
+                    self.assertNotIn("synthetic", str(failure.exception))
+                    with self.assertRaisesRegex(ApiError, "github-backoff-budget-exceeded"):
+                        api.get(Operation.ISSUES, _API)
+                    self.assertEqual((dial.call_count, timer.tick), (1, 0))
+
     def test_ambiguous_framing_respects_only_a_unique_complete_retry_instruction(self) -> None:
         length = b"Content-Length: 0\r\n"
         delay = b"Retry-After: 180\r\n"

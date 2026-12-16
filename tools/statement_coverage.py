@@ -52,13 +52,18 @@ def _compile_source(file: Path) -> tuple[ast.Module, CodeType]:
 def _inventory(file: Path) -> tuple[set[int], dict[_Arm, int]]:
     # Count executable AST statement lines, not continuation lines or docstrings.
     tree, code = _compile_source(file)
-    statements = {node.lineno for node in ast.walk(tree) if isinstance(node, ast.stmt)}
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
-            and ast.get_docstring(node, clean=False) is not None
-        ):
-            statements.discard(node.body[0].lineno)
+    docstrings = {
+        node.body[0]
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+        and ast.get_docstring(node, clean=False) is not None
+    }
+    # Another statement can share the same physical line as a docstring.
+    statements = {
+        node.lineno
+        for node in ast.walk(tree)
+        if isinstance(node, ast.stmt) and node not in docstrings
+    }
     codes = tuple(_code_objects(code))
     lines = {line for code in codes for _, line in dis.findlinestarts(code) if line is not None}
     events = sys.monitoring.events

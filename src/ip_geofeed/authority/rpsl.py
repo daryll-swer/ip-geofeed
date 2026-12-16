@@ -46,7 +46,9 @@ class _Objects:
 
     def attribute(self, row: str) -> None:
         if row[0].isspace() or row.startswith("+"):
-            if self.previous and self.previous in self.current:
+            if self.previous is None:
+                raise FetchError("malformed-whois-response")
+            if self.previous in self.current:
                 self.current[self.previous][-1] += "\n" + row[1:].strip()
                 if len(self.current[self.previous][-1]) > 8192:
                     raise FetchError("whois-attribute-limit")
