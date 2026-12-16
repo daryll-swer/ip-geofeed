@@ -31,11 +31,13 @@ it into a platform or add another report verifier to prove trusted code ran.
   exceptions `122.99.127.0/24` and `2400:7060:1::/48` (SG, SG-05,
   Singapore, 627753) unless explicitly authorised to change them. Blank
   is intentional, not a request to inherit the parent or fill in an HQ.
-- Discover references from APNIC at runtime. Do not hardcode either
-  download URL in validation. Check leases separately from owned ranges.
+- Discover references from APNIC at runtime. Support for another RIR
+  needs a reviewed registration and lease model before adding its space.
+  Never hardcode a download URL in validation. Check leases separately.
   Use RIPEstat `bgp-state`, never `announced-prefixes`. Check the actual
   distinct AS149794 origins, not a list derived from the CSV.
-- Preserve bounded, credential-free external checks, DNS and TLS controls,
+- Preserve HTTPS port 443 at every hop, APNIC WHOIS on port 43,
+  bounded credential-free external checks, DNS and TLS controls,
   fresh publication bodies and confirmation of the accepted revision.
   No network-dependent acceptance of a PR's data, privileged PR jobs,
   persisted checkout credentials or bypasses of protected `validate`.
@@ -55,7 +57,7 @@ tests of operator behaviour, not historical implementation details or a
 fixed count of today's rows. Use the existing pinned dependencies and
 strict launcher; do not install tools globally.
 
-From the root, after [setup](README.md#1-start-from-the-current-publication)
+From the root, after [setup](README.md#1-create-a-branch)
 and confirming that `origin/main` is the actual base:
 
 ```sh
@@ -70,6 +72,13 @@ Plain `./geofeed validate` can rewrite the local CSV. Use it only for an
 authorised data edit, before staging. Inspect the byte diff afterwards.
 Use `--check` for CI, reviews and engineering changes. Neither validation
 mode verifies real-world city names, postal codes or geographic intent.
+
+The [offline validator](src/ip_geofeed/feed/comparison.py) must reject
+every row warning in both validation modes before any repair is written.
+Keep the shared parser interoperable. When changing a warning, exercise
+the real CLI with canonical and repairable bytes, verify rejection leaves
+the file intact, and check comparison and live results separately.
+The real-feed acceptance test checks policy; it does not define it.
 
 For focused runs use `./geofeed test unit properties acceptance` or select
 a subset. A focused run does not replace `check`. Inspect the public diff

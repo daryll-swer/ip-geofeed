@@ -31,10 +31,18 @@ workflow dependency. [Results](src/ip_geofeed/results.py) perform no I/O.
 The [GitHub layer](src/ip_geofeed/github/) consumes results, not registry
 objects or downloaded bodies. See [the workflows](.github/workflows/).
 
+The [parser](src/ip_geofeed/feed/parser.py) returns checked rows and
+line-numbered warnings. Both offline validation modes reject the first
+row warning after parsing and admission. This is a publication rule,
+not a change to CSV interoperability. Comparison stays advisory about
+warnings and the historical base. Live jobs retain their own warning
+and recovery semantics.
+
 ## Local file repairs
 
 The [offline CLI](src/ip_geofeed/feed/comparison.py) owns the only
-repair path: bare `validate` at the checkout root outside CI. A leading
+repair path: bare `validate` at the checkout root with neither `CI` nor
+`GITHUB_ACTIONS` set. Explicit paths and policy overrides are read-only. A leading
 UTF-8 BOM, LF separators and a missing final CRLF are byte-level changes.
 Do not serialise parsed rows back to CSV: that would lose comments,
 spacing and original field text. Check policy, syntax and admission
@@ -81,8 +89,11 @@ a disposable checkout, including failure and no-op cases.
    not. A finding is not a unit of work. The [recovery decision](docs/adr/0024-issue-recovery.md)
    defines which results can close the issue.
 
-The policy accepts no independent child publishers or custom HTTPS ports.
-That restriction does not exclude an authorised third-party lease.
+Registration discovery is APNIC-specific. Registration parsing and HTTP
+requests use the same [HTTPS URL rules](src/ip_geofeed/networking/addresses.py);
+registration does not take port exceptions from a transport. The policy
+requires empty `delegations` and `https_ports` arrays. That does not
+exclude an authorised third-party lease.
 [Network safety](docs/adr/0023-network-safety.md) explains the distinction.
 
 ## Limits and failure semantics

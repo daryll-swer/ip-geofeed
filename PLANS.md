@@ -1,54 +1,49 @@
 # AS149794 maintenance checkpoint
 
-## Local CSV repair
+## Publication policy and operator guidance
 
-Implemented on top of [PR #46](https://github.com/daryll-swer/ip-geofeed/pull/46).
-Only bare `./geofeed validate` in the checkout root outside CI may
-normalise the managed CSV. It repairs one leading UTF-8 BOM, LF or mixed
-separators and a missing final CRLF. It does not infer text encoding or
-change location fields. [CI](.github/workflows/validate.yml) uses
-`./geofeed validate --check` and must reject unrepaired bytes.
+Based on PR #47. Both offline validation modes now reject row warnings
+before any local write. The shared parser, advisory comparison and live
+results are unchanged. Removed unused observation and run helpers and
+the unused HTTPS port override. The [operator guide](README.md) covers
+the APNIC scope, update procedure and live checks.
 
-- Reproduced the old behaviour with disposable files: LF and BOM were
-  rejected without repair; a missing terminator was accepted.
-- Candidate: 285 offline tests passed (243 unit, 17 property, 25
-  acceptance), plus Ruff, strict mypy, actionlint and the limited scan.
-  Read-only validation and comparison with the accepted base passed.
-  The real launcher ran on disposable candidate files, including
-  mixed endings, invalid input, repeated validation and read-only CI.
-- Protected design and final review completed. The targeted recheck
-  confirmed external input compatibility, CI marker isolation and
-  read-only troubleshooting guidance. The 17 CLI tests also passed
-  locally with both CI markers inherited by the test process.
-- No change to published data, authority, routes, issue recovery,
-  permissions or dependencies. Use one editor at a time. Replacement
-  checks the source again, but a save racing the final rename cannot be
-  ruled out. See [local file repairs](ARCHITECTURE.md#local-file-repairs).
+Before the change, all five warning classes returned success in both
+modes and allowed formatting repairs. The 15 corresponding CLI cases
+now fail without a write. Valid repairs remain idempotent. The offline
+suite passed 289 tests (245 unit, 17 property, 27 acceptance), Ruff,
+strict mypy, actionlint and the limited secret scan.
 
-At submission: local verification is complete. Hosted CI, tested-tree
-agreement and post-merge verification are pending. See the protected PR
-and its linked runs for release evidence. Follow the
-[release checks](AGENTS.md#release-and-stop-conditions) before treating
-this as deployed.
+## Last verified production checkpoint: 2026-12-16
 
-## Last verified production baseline
+[PR #47](https://github.com/daryll-swer/ip-geofeed/pull/47) merged as
+`c40f95db6856f2ab0a73d2fd0e5dc64ec86c3986` through the protected
+GitHub CLI flow. The [PR check](https://github.com/daryll-swer/ip-geofeed/actions/runs/49772706487)
+and accepted revision matched reviewed tree
+`7622f100837ce83e5f5d9cd3c356df0171e17fd9`. The required `validate`
+check and main protection settings were unchanged.
 
-[PR #46](https://github.com/daryll-swer/ip-geofeed/pull/46) merged as
-`8e9077d430a524909be823c9d1554ceaf3713074`. The
-[protected PR check](https://github.com/daryll-swer/ip-geofeed/actions/runs/49766870212)
-tested the accepted tree `3435e9e951b2c899d2a665a5d31fca97feb5bb86`.
-[Production validation](https://github.com/daryll-swer/ip-geofeed/actions/runs/49767111430)
-passed 275 tests. [Live checks](https://github.com/daryll-swer/ip-geofeed/actions/runs/49767111353)
-passed on attempt 1: nine APNIC prefixes, one managed feed and seven
-valid observed origins. The writer reported `issue-unchanged`; #14
-remained closed. These are observations, not future count requirements.
+[Production validation](https://github.com/daryll-swer/ip-geofeed/actions/runs/49773068995)
+passed 285 tests with read-only validation. Both reports from
+[live checks](https://github.com/daryll-swer/ip-geofeed/actions/runs/49773068718)
+matched the accepted SHA and attempt 1: complete passes, nine APNIC
+prefix checks, one managed feed and seven valid observed origins. The writer
+reported `issue-unchanged`; the verified bot-owned #14 remained closed.
+These are observations, not future count requirements.
 
-Both URLs served 425 bytes, 11 CRLF lines and nine rows with SHA-256
+The operator URL returned 301 to the expected raw URL. Both downloads
+matched the accepted blob: 425 bytes, 11 CRLF lines, nine rows, SHA-256
 `2b3a14644b09722d2d2674f3319cc5dd889bb633e86227c47ae63a55b446ab16`.
 Keep these bytes unchanged during engineering work.
 
-[PR #45](https://github.com/daryll-swer/ip-geofeed/pull/45) completed
-the Balanced migration. No further migration or general audit is pending.
-Continue [weekly monitoring](README.md#validation-and-monitoring).
-Unsigned data, partial route visibility and the non-atomic issue update
+## Next action
+
+At submission, require [protected review and release checks](AGENTS.md#release-and-stop-conditions).
+Inspect the PR and its check runs for the current state. Do not merge
+without explicit release authority. After an authorised merge, verify
+the accepted tree, both live reports, issue #14, public bytes and
+branch protections. Use a protected revert PR if needed.
+
+Continue [weekly monitoring](README.md#understanding-live-checks).
+Unsigned data, partial route visibility and non-atomic issue updates
 remain [known limitations](docs/adr/0024-issue-recovery.md).
