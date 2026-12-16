@@ -21,7 +21,10 @@ Read the candidate CSV and policy as bounded regular files. Publication
 requires both byte strings to match their respective blobs at the same
 accepted commit. Override paths select local inputs, not alternative Git
 objects. Validate the same bytes used for comparison. A proven mismatch
-is a failure; unavailable evidence is incomplete. Neither is permission
+is a failure even if the other working file or Git blob is unavailable.
+A malformed policy remains a failure even if the CSV is unavailable.
+Parse first when both files are readable. Otherwise compare the available
+pair if policy parsing did not already fail. Absence alone is incomplete. Neither outcome is permission
 to start live checks. Ordinary audit and advisory comparison retain their
 different input contracts.
 

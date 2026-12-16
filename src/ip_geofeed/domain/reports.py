@@ -43,7 +43,7 @@ from ip_geofeed.domain.findings import Finding as Finding
 from ip_geofeed.domain.findings import ReportOutcome as ReportOutcome
 from ip_geofeed.domain.findings import ReportSeverity as ReportSeverity
 from ip_geofeed.domain.networks import Network, net_key, public_ip
-from ip_geofeed.domain.obligations import AuthorityScope, CellWitness, PrefixWitness
+from ip_geofeed.domain.obligations import AuthorityScope, CellWitness, PrefixWitness, cover
 from ip_geofeed.domain.observations import ObservationEvidence
 from ip_geofeed.domain.retention import MAX_FINDINGS as MAX_FINDINGS
 from ip_geofeed.domain.retention import (
@@ -143,6 +143,14 @@ class DiscoveryCounts:
 
     selected_urls: int
     managed_urls: int
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.selected_urls) is not int
+            or type(self.managed_urls) is not int
+            or not 0 <= self.managed_urls <= self.selected_urls <= MAX_SELECTIONS
+        ):
+            raise ValueError("invalid discovery totals")
 
     def document(self) -> dict[str, int]:
         return {"selected_urls": self.selected_urls, "managed_urls": self.managed_urls}
@@ -595,6 +603,7 @@ class _DraftBaseline:
     discovery: DiscoveryCounts | None
     source: ReceiptSource
     source_intact: bool
+    bound_urls: frozenset[Hashable] | None
 
     def matches(self, draft: ReportDraft) -> bool:
         return (
@@ -619,6 +628,12 @@ class ReportDraft:
     source: ReceiptSource = field(repr=False)
     _route_projection: _RouteProjection | None = field(repr=False)
     _baseline: _DraftBaseline = field(repr=False)
+
+
+# Retirement and rejected admission have the same public execution. Only
+# scope adoption creates this marker in the live collector. Compare by
+# identity so a rejected scoped plan cannot be erased by supersession.
+_RETIRED_UNSCOPED = terminal(None, StageState.INCOMPLETE, StageReason.WORK_SCOPE_MISMATCH)
 
 
 @dataclass
@@ -648,6 +663,7 @@ class Report:
     _unsupported_work_findings: set[ReportStage] = field(
         default_factory=set, init=False, repr=False
     )
+    _bound_urls: frozenset[Hashable] | None = field(default=None, init=False, repr=False)
     _urls: dict[Hashable, _UrlEvidence] = field(default_factory=dict, init=False, repr=False)
     _guards: dict[ReportStage, set[str]] = field(default_factory=dict, init=False, repr=False)
     _generation: int = field(default=0, init=False)
@@ -682,6 +698,7 @@ class Report:
 
     def start(self, stage: ReportStage, ids: Iterable[Hashable]) -> None:
         """Declare the full logical work set before beginning any of it."""
+        self._require_running()
         if self._progress[stage] is not None:
             raise self._stage_error(stage, "stage already planned")
         if stage == "rpki":
@@ -699,6 +716,25 @@ class Report:
         self._progress[stage] = plan
         if stage in {"feeds", "publication"}:
             self._bind_urls(stage)
+            # Freeze the applicable identities now. Later discovery cannot
+            # turn an unscoped diagnostic into an authorised comparison.
+            if (
+                self._scope is not None
+                and self._known_scope(stage) is not None
+                and self._registration_coverage(stage)
+            ):
+                self._bound_urls = frozenset(
+                    url
+                    for url, evidence in self._urls.items()
+                    if stage == "feeds" or evidence.managed
+                )
+            if not self._admitted_urls(stage, plan):
+                # Do not retain the caller's proposed identities as evidence
+                # when they are not the selected work of this generation.
+                self._unsupported_work_findings.add(stage)
+                self._progress[stage] = terminal(
+                    None, StageState.INCOMPLETE, StageReason.WORK_SCOPE_MISMATCH
+                )
 
     def _stage_error(self, stage: ReportStage, message: str) -> ValueError:
         if stage == "rpki":
@@ -718,6 +754,93 @@ class Report:
         if detached != route:
             raise self._stage_error("rpki", "invalid RPKI route identity")
         return detached
+
+    def _intact_registrations(self, scope: AuthorityScope) -> bool:
+        # Equal network keys can carry different cached bounds. Check each
+        # occurrence before admission; never repair or replace the evidence.
+        check = _ReceiptCopy()
+        try:
+            check.scope(scope)
+            check.work(freeze(self._progress["authority"]))
+            for prefix, witness in self._prefixes.items():
+                check.prefix(prefix)
+                check.prefix(witness.prefix)
+        except ValueError:
+            return False
+        return check.intact
+
+    def _registration_coverage(self, stage: ReportStage) -> bool:
+        """Replay contributing registration cells before authorising downstream work."""
+        scope = self._scope
+        publication = stage == "publication"
+        if (
+            scope is None
+            or self._discovery is None
+            or max(
+                len(scope.required_prefixes),
+                len(scope.partitions),
+                len(scope.candidate_prefixes),
+                len(scope.delegation_prefixes),
+            )
+            > MAX_CANDIDATES
+            or not self._intact_registrations(scope)
+        ):
+            return False
+        plan, attempted, results = identities(self._progress["authority"])
+        required = set(scope.required_prefixes)
+        outcomes = dict(results)
+        parts = {part.prefix: part for part in scope.partitions}
+        if (
+            plan is None
+            or plan.ids != required
+            or parts.keys() != required
+            or not self._prefixes.keys() <= outcomes.keys() <= attempted <= required
+            or len(required) != len(scope.required_prefixes)
+            or len(parts) != len(scope.partitions)
+            or len(outcomes) != len(results)
+        ):
+            return False
+        # Partial audit can use completed queries. Publication requires
+        # the full authority decision, including queries sharing one URL.
+        if publication and (
+            self.has_failure("authority")
+            or scope.explicit_delegation_conflicts
+            or self._prefixes.keys() != required
+        ):
+            return False
+        # Multiple prefixes may legitimately select the same URL. Counting
+        # URLs cannot establish that the other registrations were checked.
+        managed: set[str] = set()
+        delegated: set[str] = set()
+        selections = 0
+        for prefix, proof in self._prefixes.items():
+            selections += sum(cell.reference is not None for cell in proof.cells)
+            if selections > MAX_SELECTIONS:
+                return False
+            try:
+                if cover(parts[prefix], proof.cells) != proof:
+                    return False
+            except ValueError:
+                return False
+            if outcomes[prefix] == Disposition.COMPLETE and any(
+                cell.reference is None for cell in proof.cells
+            ):
+                return False
+            for _, independent, url in proof.references:
+                (delegated if independent else managed).add(url)
+        return (
+            (not publication or managed.isdisjoint(delegated))
+            and len(managed) == self._discovery.managed_urls
+            and len(managed | delegated) == self._discovery.selected_urls
+        )
+
+    def _admitted_urls(self, stage: ReportStage, plan: Plan) -> bool:
+        if self._scope is None:
+            # Unscoped diagnostics cannot prove URL identity or project receipts.
+            return True
+        if stage == "publication" and self.has_failure("authority"):
+            return False
+        return plan.ids == self._bound_urls and self._known_scope(stage) == len(plan.ids)
 
     def _bind_urls(self, stage: ReportStage) -> None:
         references = (
@@ -744,8 +867,11 @@ class Report:
         scope: AuthorityScope | None = None,
     ) -> bool:
         """Track the input obligation and refuse an unequal registry query plan."""
+        self._require_running()
         if len(required) > MAX_CANDIDATES:
             return False
+        if scope is not None and self.mode == "publication" and not self._confirmed_currency():
+            raise ValueError("publication discovery requires confirmed currency")
         self.start("authority", required)
         self._generation += 1
         if (
@@ -753,6 +879,9 @@ class Report:
             and required == set(planned)
             and (scope is None or required == set(scope.required_prefixes))
         ):
+            if scope is not None:
+                self._retire_unscoped("authority")
+                self._retire_unscoped("publication" if self.mode == "publication" else "feeds")
             self._scope = scope
             return True
         self._progress["authority"] = terminal(
@@ -762,6 +891,7 @@ class Report:
 
     def attempt(self, stage: ReportStage, work_id: Hashable) -> None:
         """Record one logical attempt; repeats do not increase the count."""
+        self._require_running()
         progress = self._progress[stage]
         if isinstance(progress, Terminal):
             if progress.state != StageState.INCOMPLETE:
@@ -790,6 +920,7 @@ class Report:
         self, stage: ReportStage, work_id: Hashable, result: Disposition = Disposition.COMPLETE
     ) -> None:
         """Record a conclusive result, positive or negative, for attempted work."""
+        self._require_running()
         if not result.evaluated:
             raise self._stage_error(stage, "evaluation must be conclusive")
         if stage == "rpki":
@@ -805,6 +936,12 @@ class Report:
             and work_id in progress.attempted
             and progress.results.get(work_id, result) == result
         ):
+            if (
+                stage == "input"
+                and not progress.results
+                and any(work is not None for key, work in self._progress.items() if key != "input")
+            ):
+                raise ValueError("input must precede dependent work")
             # Attempts survive a guard refresh, not permission to commit results.
             if stage == "publication" and not self._confirmed_currency():
                 raise ValueError("publication requires confirmed currency")
@@ -816,6 +953,7 @@ class Report:
 
     def finish(self, stage: ReportStage) -> None:
         """Freeze completed or interrupted work without counting retries as results."""
+        self._require_running()
         progress = self._progress[stage]
         if not isinstance(progress, Terminal):
             view = describe(progress)
@@ -826,9 +964,30 @@ class Report:
 
     def skip(self, stage: ReportStage, reason: StageReason) -> None:
         """Record zero applicable work with an explicit, verifiable prerequisite."""
+        if reason != StageReason.STALE_REVISION or stage not in {"authority", "publication"}:
+            self._require_running()
         if reason in INCOMPLETE_REASONS or self._progress[stage] is not None:
             raise self._stage_error(stage, "cannot skip planned work")
+        if (
+            stage == "publication"
+            and reason == StageReason.NO_MANAGED_URLS
+            and self._scope is not None
+            and not self._registration_coverage(stage)
+        ):
+            self._unsupported_work_findings.add(stage)
+            self._progress[stage] = terminal(
+                None, StageState.INCOMPLETE, StageReason.WORK_SCOPE_MISMATCH
+            )
+            return
         self._progress[stage] = terminal(None, StageState.SKIPPED, reason)
+
+    def _stopped(self) -> bool:
+        guard = self._progress.get("currency")
+        return isinstance(guard, Terminal) and guard.state == StageState.SUPERSEDED
+
+    def _require_running(self) -> None:
+        if self._stopped():
+            raise ValueError("cannot resume a superseded revision")
 
     def _confirmed_currency(self) -> bool:
         currency = self._progress["currency"]
@@ -840,6 +999,30 @@ class Report:
             and results[0][1] == Disposition.COMPLETE
         )
 
+    def _check_stop_input(self) -> None:
+        # Only the trusted parent can stop before input. It has no child
+        # work or diagnostics. Partial input is not an empty parent.
+        if self._progress["input"] is None:
+            if (
+                self._progress["authority"] is not None
+                or self._progress["publication"] is not None
+                or self._generation
+                or self._discovery is not None
+                or self._scope is not None
+                or self._prefixes
+                or any(self._findings.values())
+                or self._lost
+                or self._unsupported_work_findings
+            ):
+                raise ValueError("invalid pre-input supersession")
+            return
+        candidate = self.execution("input")
+        if self.has_failure("input") or (
+            candidate.state != StageState.COMPLETE
+            and candidate.reason != StageReason.WORK_UNFINISHED
+        ):
+            raise ValueError("supersession requires accounted input")
+
     def supersede(self) -> None:
         """Record a conclusive negative currency check for the accepted revision."""
         if self.mode != "publication":
@@ -849,26 +1032,32 @@ class Report:
         # alone can survive an unknown work ID or a contradictory result.
         if not self._confirmed_currency():
             raise ValueError("currency was not evaluated")
+        self._check_stop_input()
         publication = self._progress["publication"]
         plan, _, _ = identities(publication)
-        if publication is not None:
-            # Historical, coherent results can survive a confirmed stop as
-            # work counts, never as evidence of current publication.
-            managed = {url for url, evidence in self._urls.items() if evidence.managed}
-            if (
+        # Historical, coherent results can survive a confirmed stop as
+        # work counts, never as evidence of current publication.
+        retired = publication is _RETIRED_UNSCOPED
+        if (
+            publication is not None
+            and not retired
+            and (
                 plan is None
                 or not plan.ids
                 or self.has_failure("authority")
                 or len(plan.ids) != self._known_scope("publication")
-                or (self._scope is not None and plan.ids != managed)
+                or (self._scope is not None and plan.ids != self._bound_urls)
                 or describe(publication).reason == StageReason.WORK_ID_UNKNOWN
-            ):
-                raise ValueError("inconsistent publication before supersession")
+            )
+        ):
+            raise ValueError("inconsistent publication before supersession")
         self._progress["currency"] = terminal(
             currency, StageState.SUPERSEDED, StageReason.STALE_REVISION
         )
         self._retain_finding(Finding("currency", "superseded", "main-revision-superseded"))
         if plan is None:
+            if retired:
+                self._clear_stage("publication")
             self.skip("publication", StageReason.STALE_REVISION)
         else:
             self._progress["publication"] = terminal(
@@ -877,6 +1066,7 @@ class Report:
 
     def begin_currency_check(self) -> None:
         """Replace the live guard without discarding an in-flight sweep."""
+        self._require_running()
         # Guards run between downloads and before assessment. Once results
         # are committed, a new check cannot rebind them to another guard.
         sweep = self._progress["publication"]
@@ -887,15 +1077,35 @@ class Report:
         self.start("currency", ("head",))
 
     def _clear_stage(self, stage: ReportStage) -> None:
-        if (
-            stage in {"input", "currency"}
-            and self.mode == "publication"
-            and describe(self._progress["currency"]).state == StageState.SUPERSEDED
-        ):
-            raise ValueError("cannot resume a superseded revision")
+        if stage in {"input", "currency"}:
+            self._require_running()
         # A reset invalidates private evidence before the next plan exists.
         self._epochs[stage] = self._epochs.get(stage, 0) + 1
         self._progress[stage] = None
+        self._clear_diagnostics(stage)
+
+    def _retire_unscoped(self, stage: ReportStage) -> None:
+        # A note about unsigned discovery can legitimately precede planning.
+        # Diagnoses and their decisive flags cannot migrate to the new scope.
+        notes = [row for row in self._findings[stage] if row.severity == "info"]
+        prior = self._progress[stage]
+        if stage != "authority" and prior is not None:
+            # Only a non-empty proposal with no attempts can be discarded
+            # on supersession. Skips and work begun before discovery are
+            # disputed until reset, even though all lose their identities.
+            self._progress[stage] = (
+                _RETIRED_UNSCOPED
+                if type(prior) is Plan and prior.ids
+                else terminal(None, StageState.INCOMPLETE, StageReason.WORK_SCOPE_MISMATCH)
+            )
+        elif len(notes) == len(self._findings[stage]) and stage not in self._lost:
+            return
+        self._clear_diagnostics(stage)
+        self._unsupported_work_findings.add(stage)
+        for note in notes:
+            self._retain_finding(note)
+
+    def _clear_diagnostics(self, stage: ReportStage) -> None:
         self._findings[stage].clear()
         self._lost.discard(stage)
         self._decisive = {key for key in self._decisive if key[0] != stage}
@@ -909,10 +1119,19 @@ class Report:
         }
         if stage in {"feeds", "publication"}:
             self._urls.clear()
+            self._bound_urls = None
 
     def reset(self, stage: ReportStage) -> None:
         """Discard stale work and findings, including dependent evidence."""
+        if stage not in {"authority", "publication"}:
+            self._require_running()
         self._clear_stage(stage)
+        if self._stopped():
+            # Withdrawal cannot reopen work. A skipped registry has no
+            # generation; a skipped sweep keeps the registry it depended on.
+            if stage == "authority":
+                self._generation = 0
+            self.skip(stage, StageReason.STALE_REVISION)
         if stage == "input":
             # Even reusing the same logical input ID requires fresh evidence.
             self._generation = 0
@@ -939,6 +1158,7 @@ class Report:
 
     def record_prefix(self, witness: PrefixWitness, result: Disposition) -> None:
         """Commit one actual query, only after its entire registration coverage."""
+        self._require_running()
         prefix = witness.prefix
         progress = self._progress["authority"]
         if (
@@ -984,12 +1204,9 @@ class Report:
 
     def record_discovery(self, selected_urls: int, managed_urls: int) -> None:
         """Publish distinct URL totals from fully evaluated authority prefixes."""
-        if (
-            self._discovery is not None
-            or type(selected_urls) is not int
-            or type(managed_urls) is not int
-            or not 0 <= managed_urls <= selected_urls <= MAX_SELECTIONS
-        ):
+        self._require_running()
+        counts = DiscoveryCounts(selected_urls, managed_urls)
+        if self._discovery is not None:
             raise ValueError("invalid discovery totals")
         authority = describe(self._progress["authority"])
         if authority.work.expected is not None and authority.work.expected > MAX_CANDIDATES:
@@ -999,7 +1216,7 @@ class Report:
             or authority.reason == StageReason.WORK_UNFINISHED
             or (selected_urls and authority.work.evaluated)
         ):
-            self._discovery = DiscoveryCounts(selected_urls, managed_urls)
+            self._discovery = counts
 
     def has_failure(self, stage: ReportStage) -> bool:
         """Keep failed authority work blocking even if its diagnosis is rejected."""
@@ -1072,6 +1289,7 @@ class Report:
         self, route: Network, result: Disposition | None, codes: tuple[str, ...]
     ) -> None:
         """Record one attempted route's complete diagnosis before committing work."""
+        self._require_running()
         reasons = frozenset(codes)
         if not _route_batch_fits(result, reasons):
             self._unsupported_route_finding = True
@@ -1158,6 +1376,7 @@ class Report:
         work_id: str | None = None,
     ) -> None:
         """Record a classified finding without changing execution progress."""
+        self._require_running()
         if not CODE.fullmatch(code) or code in _REPORT_ONLY_CODES:
             raise self._stage_error(stage, "invalid diagnostic code")
         if severity not in {"info", "warning", "failure", "incomplete"}:
@@ -1270,7 +1489,9 @@ class Report:
             return False
         representatives.setdefault(key, finding)
         if stage in {"feeds", "publication"}:
-            self._record_url_claim(identity, finding, prefix)
+            # A publication claim describes the URL, not one of the
+            # registrations selecting it. Check labels separately at fitting.
+            self._record_url_claim(identity, finding, None if stage == "publication" else prefix)
         self._work_contributors.setdefault(finding, set()).add(identity)
         return True
 
@@ -1278,6 +1499,11 @@ class Report:
         evidence = self._urls.get(url)
         if evidence is None or (prefix is not None and prefix not in evidence.prefixes):
             return False
+        if finding.stage == "publication":
+            return evidence.managed and finding.code not in {
+                DELEGATED_FEED_WARNING,
+                "lf-line-ending",
+            }
         if finding.code == DELEGATED_FEED_WARNING:
             return prefix in evidence.delegated
         if finding.code == "lf-line-ending":
@@ -1660,6 +1886,7 @@ class Report:
             self._discovery,
             private_source,
             source_intact,
+            self._bound_urls,
         )
         original = (
             _RouteProjection(

@@ -74,6 +74,41 @@ Before hashing supplied rows, reject drafts longer than the original
 collection plus 200 rows (a full public batch and its replay).
 The original collection has separate per-stage limits.
 
+An input evaluation cannot first be committed after dependent stages
+have started. Scoped publication discovery requires confirmed currency.
+These are collector preconditions, not timestamps the receiver can
+verify. Treat out-of-order calls as programming errors. Discovery and
+work counts must be exact integers, never Boolean or float substitutes.
+Only unknown expected work may be null.
+
+At scope admission, retire unscoped registry and URL diagnoses, not
+the informational note about unsigned discovery. Missing ownership
+precludes receipts even if later work succeeds. Require a surviving
+contributor for every scoped warning or failure except a corroborated
+cross-query collision or a justified empty publication.
+
+For scoped work, admit the exact URL set, not just its size. Audit
+can use selected URLs from completed queries during partial discovery.
+Replay their registration cells before admitting the URL plan. Check
+network bounds on every occurrence, even equal but separately allocated
+query and registration keys. Later loss is not retroactive admission. At scope
+adoption, retire earlier unscoped plans immediately; require a reset
+before starting a new one.
+Publication requires accounted authority without a failure and only
+managed URLs. Before a publication plan or an empty managed skip,
+replay cell coverage for every required registration and reconcile
+both URL totals. A direct evaluation without a witness is insufficient,
+even if the URL is shared. Bind the set at sweep start and clear it on reset. Later
+discovery cannot authorise even an identical earlier comparison. Reject
+the wrong plan before counting attempts. Recheck
+actual contributors against the original selection before retention,
+even without receipts. A damaged registration label alone does not
+undo a separately supported comparison or establish recovery. Keep an
+optional publication prefix only with surviving managed registration
+evidence for that URL. Multiple labels for the same URL observation
+do not constitute separate results. Omit ambiguous labels, not the
+underlying observation.
+
 For authority and downstream work, scrutinise diagnostics recorded
 on either side of the draft boundary. Require a common eligible
 contributor from the same discovery generation or a separately
@@ -107,8 +142,12 @@ dependent work. An actual missing authority evaluation cannot support
 publication in v4. This differs from losing registration cells alone.
 Check query eligibility and cell conflicts against the same individually
 viable claims. Removing a conflict first can conceal another one. Missing skip justifications cannot
-be regenerated from a stage summary. The trusted pre-input stop requires its empty receipt; reject
-altered drafts that cannot supply one. Discard even loss markers from
+be regenerated from a stage summary. Before input, only a clean parent currency check may supersede.
+Reject partial input, earlier skips, child work or diagnostics, and
+prior discovery generations. The parent must explicitly skip authority
+as stale before finalisation and bind the run before delivery. Require
+its empty receipt. After input a confirmed stop can survive incomplete
+authority without making the missing work complete. Discard even loss markers from
 replaced discovery generations. Collision claims require
 surviving completed witnesses with a common reference across roles.
 Match each contributor's generation, partition, disposition and
@@ -210,8 +249,11 @@ Missing output is never a pass.
 ## Candidate admission
 
 The candidate is the proposed local CSV paired with the reviewed
-policy. Parse both. Publication must also compare both byte strings
-with the accepted Git revision before applying the combined check.
+policy. If both publication inputs are readable, parse them before
+comparing each against its accepted Git blob. Otherwise still compare
+the readable sibling, preserving an earlier policy parse error. Proven drift concludes input failure (exit 1)
+even if the other pair is unavailable; absence alone is incomplete
+(exit 2). Compare before applying the combined check.
 Do not apply candidate admission to historical or remote feeds.
 
 | First applicable condition | Offline validation and comparison | Live input and dependent stages |
@@ -279,8 +321,12 @@ comparisons. Only a conclusive currency transition can record
 supersession. Check the single `head` identity and reject contradictory
 guard results, prior skips or an inconsistent URL plan before changing
 either stage. A valid stop can retain historical work counts, not a
-current publication verdict. A superseded collector cannot resume with new input or
-a fresh guard.
+current publication verdict. Scope adoption can retire only a non-empty
+proposal with no work started. Empty, active and terminal states,
+including all skips, remain disputed until reset. A rejected scoped
+plan or skip is not retirement, even with identical public counts. Reject that transition without changing either stage. Supersession
+is terminal: withdrawing authority or publication evidence leaves a
+stale skip, never a fresh opportunity to record work or diagnostics.
 
 A BGP interruption requires a real diagnosis and one attempted,
 unevaluated lookup. Receipt loss and report limits do not diagnose

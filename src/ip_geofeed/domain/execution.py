@@ -59,6 +59,15 @@ class Work:
     attempted: int
     evaluated: int
 
+    def __post_init__(self) -> None:
+        # Dataclass equality alone cannot distinguish True or 1.0 from 1.
+        if (
+            (self.expected is not None and type(self.expected) is not int)
+            or type(self.attempted) is not int
+            or type(self.evaluated) is not int
+        ):
+            raise ValueError("invalid work counts")
+
     def document(self) -> dict[str, int | None]:
         return {"expected": self.expected, "attempted": self.attempted, "evaluated": self.evaluated}
 

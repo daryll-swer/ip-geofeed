@@ -207,9 +207,10 @@ class ReceiptCompactionTests(unittest.TestCase):
             with self.subTest(mode=mode, size=size):
                 report = Report(mode, wire.REVISION)
                 complete_work(report, "input")
-                feed, policy, urls = capped_discovery(report, size)
                 if mode == "publication":
                     complete_work(report, "currency")
+                feed, policy, urls = capped_discovery(report, size)
+                if mode == "publication":
                     report.skip("publication", StageReason.NO_MANAGED_URLS)
                     report.add("publication", "warning", "no-managed-publications")
                     prerequisites = {"no-managed-publications"}

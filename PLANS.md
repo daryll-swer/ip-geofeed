@@ -9,7 +9,52 @@ at `a6c6528`, tree `d9eb5f3`. PR and production validation passed
 836 tests each. Nine authority queries, seven valid observed routes,
 one matching publication and no issue mutation.
 
-### Work boundary follow-up
+### Downstream obligations
+
+[PR 42 verified](https://github.com/daryll-swer/ip-geofeed/pull/42#issuecomment-7758625318)
+on `77e9559`, tree `1a3b9c2`. Both workflows passed. 865 tests, nine
+authority queries, seven RPKI-valid observations and one matching
+managed publication. No issue change.
+
+The post-merge audits found partial authority and wrong-role URLs
+could still produce inconsistent diagnostic counts in direct collector
+use. The collector checks the plan at admission; the finaliser bounds
+contributions independently. A readable sibling can prove publication
+drift even when the other file is unavailable. The schedule oracle
+now rejects an omitted refreshed read before the guard cutoff, or
+before the body cutoff if a guard has already started. A finish
+requests assessment, not a successful comparison. These trace checks
+model one URL, ready discovery, successful reads and advancing waits;
+they do not model all live interruptions.
+
+Candidate: [fix/derive-downstream-obligations](https://github.com/daryll-swer/ip-geofeed/pulls?q=is%3Apr+head%3Afix%2Fderive-downstream-obligations).
+Base `77e9559cb4db5d3f9c5fdbee4e487776eab44fd2`. SHA-256 of
+`git diff --no-ext-diff --no-textconv --full-index 77e9559 HEAD -- src tools tests`
+(omit HEAD before commit): `6ec6e1a9fa1a2423453a004e15e3486c0b4c2d554c3cef7c9e12e2cc96c4d5c1`.
+Eighteen new tests and an extended schedule test detected 33 isolated
+guard removals. Check collector ordering, exact integer counts and
+policy parse precedence. Check all registration witnesses even for
+shared URLs and empty managed sets. Unsupported publication labels
+must not erase supported comparisons. Equal later discovery cannot
+legitimise earlier work. Withdrawing evidence must not reopen a
+superseded collector. Distinguish rejected scoped plans and skips
+from retired work. Only non-empty, unstarted plans qualify. Check the
+trusted parent stop with a real stamped report and reject partial
+input, premature skips and unfinished parent snapshots. No feed,
+workflow, permission, dependency or schema changes. Two existing fixtures now model the intended currency boundary.
+Positive controls passed. Find the added methods with
+`git diff -U0 77e9559 HEAD -- tests` (omit HEAD before commit), plus
+`test_oracle_rejects_missing_final_stale_sweep_and_work_after_terminal`.
+See the [contract](docs/evidence-contract.md)
+and [ADR 0016](docs/adr/0016-publication-integrity.md).
+
+Run `./geofeed check`, validate and compare. Require fresh independent
+review, then check the PR for exact head, tested tree, full diff digest
+and hosted results. Verify both production workflows, reports and issue
+state on the accepted revision before proceeding. Repeat both audits on
+that SHA. Tooling hardening is separate and remains outstanding.
+
+### Work boundary follow-up (historical)
 
 [PR 41 production evidence](https://github.com/daryll-swer/ip-geofeed/pull/41#issuecomment-7757933928):
 `50b11fc`, tree `5aaed85`, 848 tests. The workflow-run read failed its
