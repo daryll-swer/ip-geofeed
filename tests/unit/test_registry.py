@@ -39,7 +39,6 @@ def _rdap(first: str, last: str, url: str) -> Response:
 class RegistryTests(unittest.TestCase):
     def test_non_cidr_child_crosses_row_boundary_and_overrides_only_its_cell(self) -> None:
         transport = Mock(spec=Transport)
-        transport.ports = frozenset()
         transport.get.side_effect = [
             _json(
                 {
@@ -50,7 +49,7 @@ class RegistryTests(unittest.TestCase):
                 }
             ),
             _rdap("8.8.8.0", "8.8.8.255", _PARENT),
-            _rdap("8.8.8.32", "8.8.8.159", _CHILD),
+            _rdap("8.8.8.32", "8.8.8.159", "https://child.example:443/feed.csv"),
         ]
         transport.whois.side_effect = [
             "% APNIC\n\ninetnum: 8.8.8.0 - 8.8.8.255\n"
@@ -81,8 +80,6 @@ class RegistryTests(unittest.TestCase):
 
     def setUp(self) -> None:
         self.evidence = Mock(spec=Evidence)
-        self.evidence.transport = Mock(spec=Transport)
-        self.evidence.transport.ports = frozenset()
         self.evidence.asn = 149794
         self.evidence.as_registrant.return_value = "OWNER"
         self.feed = Feed({_AREA: ("", "", "", "")}, ())
@@ -167,7 +164,6 @@ class RegistryTests(unittest.TestCase):
     def test_unsafe_specific_reference_is_not_replaced_by_safe_ancestor(self) -> None:
         parent = Registration(Span.of(_AREA), "OWNER", (_PARENT,))
         row = network("8.8.8.8")
-        self.evidence.transport.ports = frozenset({("child.example", 8443)})
         for url in (
             "https://user:secret@child.example/feed.csv",
             "https://child.example:8443/feed.csv",

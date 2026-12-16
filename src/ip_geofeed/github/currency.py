@@ -250,12 +250,6 @@ def _attempt_listing(
     return started, listed
 
 
-def current_run(api: GitHubAPI, repository: str, revision: str, run_id: int, attempt: int) -> bool:
-    """Establish run currency from a complete, consistent workflow listing."""
-    attempt_listing = _attempt_listing(api, repository, revision, run_id, attempt)
-    return attempt_listing is not None and attempt_listing[1]()
-
-
 def _checked_window(started: datetime, deadline: Deadline, reply: Reply) -> EvaluationWindow:
     try:
         checked = datetime.fromtimestamp(deadline.clock.wall(), UTC)

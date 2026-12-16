@@ -71,8 +71,8 @@ class _Row:
             reg = (
                 primary if primary.span == span else self.evidence.corroborate(span, self.deadline)
             )
-            ref = merge_reference(reg, records, self.evidence.transport)
-            # A supplied transport cannot grant a registration a port exception.
+            ref = merge_reference(reg, records)
+            # Percent-encoding can push a canonical URL over the input limit.
             self.references[span] = (reg, url_target(ref).url if ref is not None else None)
         return self.references[span]
 

@@ -95,20 +95,18 @@ def _host_authority(parsed: urllib.parse.SplitResult) -> tuple[str, str]:
     return host, f"[{host}]" if ip.version == 6 else host
 
 
-def url_target(url: str, ports: frozenset[tuple[str, int]] = frozenset()) -> Target:
-    """Approve and canonicalise an HTTPS target without resolving its hostname."""
+def url_target(url: str) -> Target:
+    """Approve and canonicalise an HTTPS target on port 443 without resolving its hostname."""
     try:
         parsed = _split_https(url)
-        port = parsed.port if parsed.port is not None else 443
+        port = parsed.port
         host, authority = _host_authority(parsed)
-        if port != 443:
-            if (host, port) not in ports:
-                raise FetchError("unapproved-https-port")
-            authority += f":{port}"
+        if port not in (None, 443):
+            raise FetchError("unapproved-https-port")
         path = urllib.parse.quote(parsed.path or "/", safe="/%:@!$&'()*+,;=-._~")
         if "?" in url.partition("#")[0]:
             path += "?" + urllib.parse.quote(parsed.query, safe="/?%:@!$&'()*+,;=-._~")
-        return Target(f"https://{authority}{path}", host, port, authority, path)
+        return Target(f"https://{authority}{path}", host, 443, authority, path)
     except UnicodeError, ValueError:
         raise FetchError("unsafe-https-url") from None
 

@@ -126,6 +126,7 @@ class FeedTests(unittest.TestCase):
                 load_policy(path)
             for doc in (
                 '{"version":1,"version":1,"delegations":[],"https_ports":[]}',
+                '{"version":1,"delegations":[],"https_ports":[{"host":"data.example","port":8443}]}',
                 '{"version":1,"delegations":["8.8.8.0/24","8.8.8.0/25"],"https_ports":[]}',
                 '{"version":1,"delegations":[],"https_ports":[],"geofeed_url":"https://example.com"}',
             ):

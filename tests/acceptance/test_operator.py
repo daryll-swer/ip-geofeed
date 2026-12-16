@@ -62,7 +62,6 @@ class OperatorTests(unittest.TestCase):
                     source.rpki.side_effect = FetchError("network-io-unavailable")
                 else:
                     source.rpki.return_value = status
-                source.transport.ports = frozenset()
                 source.transport.get.return_value = Response(200, CANDIDATE, {}, MANAGED)
                 clock = Clock()
                 self.assertEqual(

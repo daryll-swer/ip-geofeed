@@ -24,6 +24,5 @@ def reg(
 def fake_evidence() -> Mock:
     source = Mock()
     source.asn = 149794
-    source.transport.ports = frozenset()
     source.as_registrant.return_value = "ORG-OWNER"
     return source
