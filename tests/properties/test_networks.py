@@ -107,7 +107,11 @@ class NetworkProperties(unittest.TestCase):
         paths: list[list[int | str]] = [[210, ASN], [ASN, 210], [ASN, "{210,149794}"]]
         routes = [
             route
-            for aggregate in (network("8.8.8.0/24"), network("2001:4860:11::/48"))
+            for aggregate in (
+                network("8.8.8.0/24"),
+                network("10.0.0.0/24"),
+                network("2001:4860:11::/48"),
+            )
             for route in (aggregate, *subnets(aggregate, 2))
         ]
         for _ in range(30):
@@ -126,7 +130,8 @@ class NetworkProperties(unittest.TestCase):
                 ripe("bgp-state", timestamp=when, bgp_state=snapshot, nr_routes=len(snapshot))
             )
             result = evidence.observations(timer.deadline)
-            self.assertCountEqual(result.prefixes, set(matching))
+            # The fixture is in numeric family/address/length order, unlike the wire rows.
+            self.assertEqual(result.prefixes, tuple(route for route in routes if route in matching))
             self.assertEqual(result.evidence.matching_paths, len(matching))
             self.assertEqual(result.evidence.collectors, 2)
             self.assertEqual(result.evidence.snapshot_rows, len(snapshot))

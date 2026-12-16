@@ -1,19 +1,18 @@
 """Operator scenarios shared across the two implementations, without live I/O."""
 
 import unittest
-from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import Mock
 
 from ip_geofeed.audit import audit
+from ip_geofeed.authority.evidence import Evidence
 from ip_geofeed.authority.registration import Registration
 from ip_geofeed.domain.common import InputError
 from ip_geofeed.domain.networks import Network, Span, network
-from ip_geofeed.domain.observations import ObservationEvidence
 from ip_geofeed.feed.parser import Feed, parse_feed
-from ip_geofeed.networking.deadlines import Clock, Deadline, FetchError
+from ip_geofeed.networking.deadlines import Deadline, FetchError
 from ip_geofeed.networking.transport import Response
-from ip_geofeed.routing import Observation
+from tests.support.fixtures import OBSERVATION_TIME, Timer, response
 
 MANAGED = "https://example.org/feed"
 CANDIDATE = b"8.8.8.0/24,,,,\r\n2001:4860::/32,,,,\r\n"
@@ -45,30 +44,63 @@ class OperatorTests(unittest.TestCase):
     def test_independent_route_and_registry_scope(self) -> None:
         feed = parse_feed(CANDIDATE, own=True)
         route = network("9.9.9.0/24")
-        now = datetime.now(UTC)
-        observed = Observation((route, route), ObservationEvidence(now, now, 2, 2, 2, 1))
+        timer = Timer()
+        snapshot = response(
+            {
+                "status": "ok",
+                "status_code": 200,
+                "data_call_name": "bgp-state",
+                "data": {
+                    "resource": "AS149794",
+                    "timestamp": OBSERVATION_TIME.isoformat(),
+                    "nr_routes": 2,
+                    "bgp_state": [
+                        {"target_prefix": str(route), "source_id": source, "path": [149794]}
+                        for source in ("01-8.8.4.4", "02-8.8.8.8")
+                    ],
+                },
+            }
+        )
 
         def ranges(prefix: Network, _: Deadline) -> tuple[list[Registration], Registration]:
             row = Registration(Span.of(prefix), "ORG-OWNER", (MANAGED,), None)
             return [row], row
 
-        for status, expected in (("valid", 0), ("invalid-asn", 1), ("unavailable", 2)):
+        for status, origin, expected in (
+            ("valid", 149794, 0),
+            ("invalid_asn", 210, 1),
+            ("unavailable", 0, 2),
+        ):
             with self.subTest(status=status):
-                source = Mock(asn=149794)
+                rpki = (
+                    FetchError("network-io-unavailable")
+                    if status == "unavailable"
+                    else response(
+                        {
+                            "status": "ok",
+                            "status_code": 200,
+                            "data_call_name": "rpki-validation",
+                            "data": {
+                                "resource": "AS149794",
+                                "status": status,
+                                "prefix": str(route),
+                                "validating_roas": [
+                                    {"prefix": str(route), "origin": origin, "max_length": 24}
+                                ],
+                            },
+                        }
+                    )
+                )
+                transport = Mock()
+                transport.get.side_effect = [snapshot, rpki, Response(200, CANDIDATE, {}, MANAGED)]
+                source = Mock(wraps=Evidence(transport, 149794), asn=149794)
+                source.transport = transport
                 source.as_registrant.return_value = "ORG-OWNER"
                 source.ranges.side_effect = ranges
-                source.observations.return_value = observed
-                if status == "unavailable":
-                    source.rpki.side_effect = FetchError("network-io-unavailable")
-                else:
-                    source.rpki.return_value = status
-                source.transport.get.return_value = Response(200, CANDIDATE, {}, MANAGED)
-                clock = Clock()
-                self.assertEqual(
-                    run_audit(feed, source, Deadline(clock, clock.now() + 60)), expected
-                )
+                self.assertEqual(run_audit(feed, source, timer.deadline), expected)
                 self.assertEqual(
                     {call.args[0] for call in source.ranges.call_args_list}, set(feed.rows)
                 )
                 self.assertEqual([call.args[0] for call in source.rpki.call_args_list], [route])
-                source.transport.get.assert_called_once()
+                self.assertEqual(transport.get.call_count, 3)
+                self.assertIn("/rpki-validation/", transport.get.call_args_list[1].args[0])

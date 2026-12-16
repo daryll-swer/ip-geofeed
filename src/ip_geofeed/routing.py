@@ -4,6 +4,7 @@ import ipaddress
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from itertools import pairwise
 from typing import Literal
 from urllib.parse import urlencode
 
@@ -38,14 +39,16 @@ _RIPE_STATUS: dict[RpkiState, tuple[str, ...]] = {
 
 @dataclass(frozen=True)
 class Observation:
-    """Observed origins and the scope of the RIS snapshot."""
+    """Distinct observed origins in canonical order and the scope of the RIS snapshot."""
 
     prefixes: tuple[Network, ...]
     evidence: ObservationEvidence
 
     def __post_init__(self) -> None:
-        if len(set(self.prefixes)) != self.evidence.prefixes:
+        if len(self.prefixes) != self.evidence.prefixes:
             raise ValueError("observation prefix count mismatch")
+        if any(left >= right for left, right in pairwise(map(net_key, self.prefixes))):
+            raise ValueError("observation prefixes out of order or duplicated")
 
 
 @dataclass(frozen=True)
@@ -163,7 +166,7 @@ def _snapshot(data: dict[str, object]) -> tuple[datetime, list[object]]:
 
 
 def fetch_observations(asn: int, transport: Transport, deadline: Deadline) -> Observation:
-    """Validate the entire fresh RIS snapshot and keep routes ending in this ASN."""
+    """Validate fresh RIS evidence and return sorted distinct prefixes ending in this ASN."""
     data = _ripe("bgp-state", asn, transport, deadline)
     try:
         when, routes = _snapshot(data)

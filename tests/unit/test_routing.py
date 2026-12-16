@@ -1,7 +1,7 @@
 """Offline checks for corroborated RIPEstat routing decisions."""
 
 import unittest
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import Mock
 
 from ip_geofeed.audit import audit
@@ -10,11 +10,12 @@ from ip_geofeed.authority.authorisation import supporting_route
 from ip_geofeed.authority.evidence import Evidence
 from ip_geofeed.authority.registration import Registration
 from ip_geofeed.domain.networks import Network, Span, network
+from ip_geofeed.domain.observations import ObservationEvidence
 from ip_geofeed.feed.parser import Feed
 from ip_geofeed.networking.deadlines import FetchError
 from ip_geofeed.networking.transport import Response
 from ip_geofeed.results import Check, Finding, Result, decode, encode
-from ip_geofeed.routing import fetch_irr_routes
+from ip_geofeed.routing import Observation, fetch_irr_routes, fetch_observations
 from tests.support.fixtures import OBSERVATION_TIME, Timer, response
 
 ASN = 149794
@@ -130,6 +131,30 @@ class RoutingCorroborationTests(unittest.TestCase):
         self.timer = Timer()
         self.transport = Mock()
         self.evidence = Evidence(self.transport, ASN)
+
+    def test_observation_rejects_count_duplicates_and_noncanonical_order(self) -> None:
+        counts = ObservationEvidence(OBSERVATION_TIME, OBSERVATION_TIME, 3, 2, 3, 2)
+        for prefixes, error in (
+            ((V4,), "observation prefix count mismatch"),
+            ((V4, V6, V6), "observation prefix count mismatch"),
+            ((V4, V4), "observation prefixes out of order or duplicated"),
+            ((V6, V4), "observation prefixes out of order or duplicated"),
+            ((network("8.8.8.0/25"), V4), "observation prefixes out of order or duplicated"),
+        ):
+            with self.subTest(prefixes=prefixes), self.assertRaisesRegex(ValueError, error):
+                Observation(prefixes, counts)
+
+    def test_snapshot_requires_present_and_fresh_time(self) -> None:
+        stale = OBSERVATION_TIME - timedelta(hours=12, seconds=1)
+        for fields, error in (
+            ({}, "malformed-bgp-observation"),
+            ({"timestamp": stale.isoformat()}, "stale-bgp-observation"),
+        ):
+            with self.subTest(fields=fields), self.assertRaisesRegex(FetchError, error):
+                self.transport.get.return_value = ripe(
+                    "bgp-state", {"nr_routes": 0, "bgp_state": [], **fields}
+                )
+                fetch_observations(ASN, self.transport, self.timer.deadline)
 
     def test_ris_snapshot_limit_bounds_the_produced_rpki_scope(self) -> None:
         body = b"8.8.8.0/24,,,,\r\n"

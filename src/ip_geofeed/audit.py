@@ -3,7 +3,7 @@
 from ip_geofeed.authority.discovery import discover
 from ip_geofeed.authority.evidence import Evidence
 from ip_geofeed.domain.common import InputError
-from ip_geofeed.domain.networks import Network, net_key
+from ip_geofeed.domain.networks import Network
 from ip_geofeed.feed.parser import Feed, parse_feed
 from ip_geofeed.networking.deadlines import Deadline, FetchError
 from ip_geofeed.networking.transport import Transport
@@ -24,8 +24,7 @@ def _origins(
 ) -> tuple[Network, ...] | None:
     try:
         deadline.remaining()
-        snapshot = evidence.observations(deadline)
-        origins = tuple(sorted(set(snapshot.prefixes), key=net_key))
+        origins = evidence.observations(deadline).prefixes
         deadline.remaining()
     except FetchError, OSError:
         findings.append(Finding("bgp-unavailable"))

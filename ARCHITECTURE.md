@@ -32,8 +32,9 @@ The [GitHub layer](src/ip_geofeed/github/) consumes results, not registry
 objects or downloaded bodies. See [the workflows](.github/workflows/).
 
 The [parser](src/ip_geofeed/feed/parser.py) returns checked rows and
-line-numbered warnings. Both offline validation modes reject the first
-row warning after parsing and admission. This is a publication rule,
+line-numbered warnings. Every `validate` path applies the same publication
+checks after parsing and admission: reject the first row warning and
+require a final CRLF. This is a publication rule,
 not a change to CSV interoperability. Comparison stays advisory about
 warnings and the historical base. Live jobs retain their own warning
 and recovery semantics.
@@ -56,11 +57,12 @@ local checkout with a single writer; it does not lock out an editor saving
 between the last check and the rename.
 
 [Required validation](.github/workflows/validate.yml) uses
-`validate --check` so that CI inspects the submitted bytes. It must
-also reject a missing final terminator. Keep that rule local to
-validation, not the shared parser: history and downloaded files are
-evidence, never repair targets. Test changes through the launcher in
-a disposable checkout, including failure and no-op cases.
+`validate --check` so that CI inspects the submitted bytes. A file path,
+policy override, different working directory or either CI variable (even
+empty) also selects read-only behaviour. Only the bare local repair path
+adds a missing terminator before validation. History and downloaded files
+are never repair targets. Test through the launcher in a disposable checkout,
+including failure and no-op cases.
 
 ## What counts as checked?
 
@@ -71,9 +73,13 @@ a disposable checkout, including failure and no-op cases.
    difference remains a failure even if the other file is unreadable.
 2. **Routing (audit).** Validate a complete RIPEstat `bgp-state` snapshot
    including row count, timestamp and AS paths. Select terminal AS149794
-   origins, not a terminal AS set. Deduplicate prefixes across peers and
-   check RPKI at each observed length. Invalid or NotFound is conclusive;
-   unavailable is not. Zero matches warns. No usable snapshot means
+   origins, not a terminal AS set. [Routing](src/ip_geofeed/routing.py)
+   counts rows, collectors and matching paths separately, then returns
+   distinct prefixes ordered by family, numeric address and prefix length.
+   `Observation` checks the count and strict ordering. The audit consumes
+   that tuple directly for RPKI at each observed length. Invalid and
+   NotFound are conclusive; unavailable is not. Zero matches warns.
+   No usable snapshot means
    unknown scope, not zero. Continue independent registration work.
 3. **Authority (both jobs).** For each candidate, corroborate APNIC
    registration ranges, split at overlapping boundaries and check all
@@ -116,15 +122,19 @@ invalid candidates exit 1; an unavailable comparison base alone warns.
 
 1. Reproduce offline with the [documented commands](AGENTS.md#make-and-verify-a-change).
    Verify the event SHA, actual diff, policy and comparison base.
-2. Inspect both jobs in the same attempt. Compare evaluated and expected
-   counts. An absent result or mismatched exit needs investigation of
-   checkout, runtime or adapter before drawing network conclusions.
+2. In **Live geofeed checks**, open the accepted revision step of `audit`
+   and `publication` for the same run and attempt. Check the revision,
+   `"outcome":"pass"` and `"complete":true` in each JSON result, then
+   compare evaluated and expected counts. A warning can exit zero. For
+   missing output or a mismatched exit, check checkout, runtime and the
+   adapter before drawing network conclusions.
 3. Separate local bounds from unavailable APNIC data. Check covering
    objects, more specific registrations, lease evidence and references.
    Separately check snapshot freshness, observed origins and ROAs.
 4. For a mismatch, check the accepted bytes, redirect chain, cache
    timing, rediscovery and final main revision. Never combine sweeps.
-5. If notification failed, inspect the latest main run and issue identity
+5. Read the action in `publish-issue` and confirm the state of issue #14.
+   If notification failed, inspect the latest main run and issue identity
    separately. For recovery use a newly authorised [full trusted run](README.md#troubleshooting),
    not a writer-only rerun or historical output.
 
