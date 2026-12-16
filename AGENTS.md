@@ -35,7 +35,10 @@ it into a platform or add another report verifier to prove trusted code ran.
   needs a reviewed registration and lease model before adding its space.
   Never hardcode a download URL in validation. Check leases separately.
   Use RIPEstat `bgp-state`, never `announced-prefixes`. Check the actual
-  distinct AS149794 origins, not a list derived from the CSV.
+  distinct AS149794 origins, not a list derived from the CSV. Keep
+  deduplication and canonical ordering in [routing](src/ip_geofeed/routing.py).
+  Test repeated peer observations at the RIS input, not by handing an
+  impossible duplicate snapshot to the audit.
 - Preserve HTTPS port 443 at every hop, APNIC WHOIS on port 43,
   bounded credential-free external checks, DNS and TLS controls,
   fresh publication bodies and confirmation of the accepted revision.
@@ -74,10 +77,12 @@ Use `--check` for CI, reviews and engineering changes. Neither validation
 mode verifies real-world city names, postal codes or geographic intent.
 
 The [offline validator](src/ip_geofeed/feed/comparison.py) must reject
-every row warning in both validation modes before any repair is written.
-Keep the shared parser interoperable. When changing a warning, exercise
-the real CLI with canonical and repairable bytes, verify rejection leaves
-the file intact, and check comparison and live results separately.
+every row warning and require a final CRLF in every `validate` invocation
+before any repair is written. Explicit file or policy arguments, a different
+working directory or the presence of `CI` or `GITHUB_ACTIONS` disable repair.
+Keep this policy out of the shared parser. Test the real CLI with canonical
+and repairable bytes, verify rejection leaves the file intact, and check
+comparison and live results separately.
 The real-feed acceptance test checks policy; it does not define it.
 
 For focused runs use `./geofeed test unit properties acceptance` or select
@@ -91,6 +96,9 @@ When changing a limit or diagnostic, check its source, public encoding,
 decoder, renderer and actual issue decision together. Test the boundary
 and an interrupted case. Do not infer completion from the presence or
 absence of findings. Keep documentation and examples in step with the CLI.
+Write the README in a neutral operator voice. Explain what can go wrong
+and why each external source matters to AS149794. Keep implementation
+details and log fields in the architecture guide.
 
 ## Release and stop conditions
 

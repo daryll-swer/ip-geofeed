@@ -1,48 +1,59 @@
 # AS149794 maintenance checkpoint
 
-## Publication policy and operator guidance
+## Operator consistency: candidate ready for review
 
-Based on PR #47. Both offline validation modes now reject row warnings
-before any local write. The shared parser, advisory comparison and live
-results are unchanged. Removed unused observation and run helpers and
-the unused HTTPS port override. The [operator guide](README.md) covers
-the APNIC scope, update procedure and live checks.
+Routing now returns ordered, distinct origins directly to the audit.
+All `validate` paths require the final CRLF. Only bare local validation
+can repair it. Comparison and live parsing are unchanged. The
+[operator guide](README.md) explains the separate roles of APNIC,
+RIPEstat and the public download.
 
-Before the change, all five warning classes returned success in both
-modes and allowed formatting repairs. The 15 corresponding CLI cases
-now fail without a write. Valid repairs remain idempotent. The offline
-suite passed 289 tests (245 unit, 17 property, 27 acceptance), Ruff,
-strict mypy, actionlint and the limited secret scan.
+On PR #48's code, seven read-only cases accepted an unterminated file.
+The new checks reject it without writing. Two peers reporting one prefix
+triggered one RPKI request in the offline fixture. Local validation and
+comparison passed. The strict offline worker passed 293 tests (247 unit,
+17 property, 29 acceptance); Ruff, formatting, strict mypy, actionlint
+and the limited secret scan passed. The CSV matches the accepted blob.
 
-## Last verified production checkpoint: 2026-12-16
+## Current production: 2026-12-16, verified
 
-[PR #47](https://github.com/daryll-swer/ip-geofeed/pull/47) merged as
-`c40f95db6856f2ab0a73d2fd0e5dc64ec86c3986` through the protected
-GitHub CLI flow. The [PR check](https://github.com/daryll-swer/ip-geofeed/actions/runs/49772706487)
-and accepted revision matched reviewed tree
-`7622f100837ce83e5f5d9cd3c356df0171e17fd9`. The required `validate`
-check and main protection settings were unchanged.
-
-[Production validation](https://github.com/daryll-swer/ip-geofeed/actions/runs/49773068995)
-passed 285 tests with read-only validation. Both reports from
-[live checks](https://github.com/daryll-swer/ip-geofeed/actions/runs/49773068718)
-matched the accepted SHA and attempt 1: complete passes, nine APNIC
-prefix checks, one managed feed and seven valid observed origins. The writer
-reported `issue-unchanged`; the verified bot-owned #14 remained closed.
-These are observations, not future count requirements.
-
-The operator URL returned 301 to the expected raw URL. Both downloads
-matched the accepted blob: 425 bytes, 11 CRLF lines, nine rows, SHA-256
+[PR #48](https://github.com/daryll-swer/ip-geofeed/pull/48) was squash
+merged through the protected GitHub CLI flow as
+`84484028764eb8d401c31c12107dd9551bb5625e`. Protected independent
+review found no material defects. The [PR check](https://github.com/daryll-swer/ip-geofeed/actions/runs/49779491956)
+and [main validation](https://github.com/daryll-swer/ip-geofeed/actions/runs/49779930987)
+passed all 289 tests on reviewed tree
+`e902a3592a80dbb4198156958a362e4294a0f4a3`. Branch protections were
+unchanged. The operator URL returned a 301 to the expected raw
+URL. Both downloads matched the accepted blob: 425 bytes, 11 CRLF lines,
+nine rows, SHA-256
 `2b3a14644b09722d2d2674f3319cc5dd889bb633e86227c47ae63a55b446ab16`.
-Keep these bytes unchanged during engineering work.
+These are observations, not permanent requirements for future data edits.
+
+[Live checks](https://github.com/daryll-swer/ip-geofeed/actions/runs/49779931818)
+attempt 1: both reports matched the accepted SHA and attempt. Audit
+passed (9/9 APNIC, 1/1 feed, 7/7 RPKI). Publication stopped before
+discovery with `publication-currency-unavailable` (exit 2). The runner
+rejected a resolved endpoint for api.github.com (`non-public-address`,
+`main-ref`, no HTTP status). The address and underlying cause are
+unknown. The writer confirmed `issue-reopened` on the bot-owned
+[#14](https://github.com/daryll-swer/ip-geofeed/issues/14).
+
+The full [GitHub CLI rerun, attempt 2](https://github.com/daryll-swer/ip-geofeed/actions/runs/49779931818/attempts/2)
+passed all four jobs on the same main SHA. Both reports were complete
+passes for this run and attempt: 9/9 APNIC checks and 1/1 managed feed
+in each, plus 7/7 valid observed origins in the audit. All three main
+reference checks returned HTTP 200. The [writer](https://github.com/daryll-swer/ip-geofeed/actions/runs/49779931818/job/153363406700)
+reported `issue-closed`. GitHub confirmed that `github-actions[bot]`
+closed #14 as completed at 11:00:11 UTC during reconciliation.
 
 ## Next action
 
-At submission, require [protected review and release checks](AGENTS.md#release-and-stop-conditions).
-Inspect the PR and its check runs for the current state. Do not merge
-without explicit release authority. After an authorised merge, verify
-the accepted tree, both live reports, issue #14, public bytes and
-branch protections. Use a protected revert PR if needed.
+Require protected independent review, then verify the PR's required
+`validate` check on the reviewed tree. Merge requires separate authority.
+After an authorised merge, [verify production](README.md#5-verify-the-merged-change).
+If the address rejection recurs, investigate the runner's resolution evidence
+without relaxing public address checks.
 
 Continue [weekly monitoring](README.md#understanding-live-checks).
 Unsigned data, partial route visibility and non-atomic issue updates
