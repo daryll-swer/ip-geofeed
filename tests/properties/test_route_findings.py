@@ -871,7 +871,11 @@ class RouteFindingTests(unittest.TestCase):
                 report.record_route_result(sibling, Disposition.FAILURE, ("rpki-not-found",))
                 if batch:
                     report.record_route_result(target, None, (code,))
-                elif code in diagnostic_spec.RETENTION | {"rpki-evidence-missing", _CONTRADICTION}:
+                elif code in diagnostic_spec.RETENTION | {
+                    "main-revision-superseded",
+                    "rpki-evidence-missing",
+                    _CONTRADICTION,
+                }:
                     with self.assertRaisesRegex(ValueError, "invalid diagnostic code"):
                         report.add("rpki", "incomplete", code, target)
                 else:

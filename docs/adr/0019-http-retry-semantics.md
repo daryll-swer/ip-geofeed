@@ -38,6 +38,15 @@ across workflow runs.
 Reject invalid response framing without dropping an already parsed
 delay on a public transient or redirect response. Retain that delay
 for the selected URL and responding hop, not an uncontacted target.
+A repeated singleton header still invalidates the response. Finish
+reading the bounded header block to distinguish a unique Retry-After
+from a repeated one, irrespective of field order. Do not trust a
+partial header block or accept the body on this error path. Truncation
+after a known duplicate cannot make the invalid response retryable.
+Expiry or connection teardown after a complete redirect head does
+not cancel the delay, even if no redirect can be followed. If socket
+cleanup also fails, preserve the original protocol error and retry
+decision. A cleanup failure alone remains an I/O error.
 
 For overlapping delays keep the latest expiry, even if an earlier
 request ran out of time. A decimal too large to schedule is still

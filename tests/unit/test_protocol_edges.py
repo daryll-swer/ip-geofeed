@@ -6,7 +6,8 @@ from unittest.mock import Mock, patch
 from ip_geofeed.github.client import ApiError, GitHubAPI, Operation
 from ip_geofeed.networking.addresses import url_target
 from ip_geofeed.networking.deadlines import Clock, Deadline, FetchError
-from ip_geofeed.networking.transport import Transport
+from ip_geofeed.networking.http import body_framing
+from ip_geofeed.networking.transport import GitHubWireError, Transport
 from tests.support.fixtures import Timer
 from tests.support.http import A_FEED, B_FEED, FEED, feed_wire, http_wire, redirect_wire
 
@@ -16,6 +17,115 @@ _BUSY = b"HTTP/1.1 429 Busy\r\n"
 
 
 class ProtocolEdgeTests(unittest.TestCase):
+    def test_ambiguous_framing_respects_only_a_unique_complete_retry_instruction(self) -> None:
+        length = b"Content-Length: 0\r\n"
+        delay = b"Retry-After: 180\r\n"
+        for status in (302, 503):
+            for fields, blocked in (
+                (delay + length * 2, True),
+                (length * 2 + delay, True),
+                (delay + length * 2 + delay, False),
+            ):
+                timer = Timer(300)
+                transport = Transport()
+                bad = http_wire(f"HTTP/1.1 {status} Response\r\n".encode() + fields + b"\r\n")
+                with patch(_DIAL, side_effect=[redirect_wire(B_FEED), bad, feed_wire()]) as dial:
+                    with self.assertRaisesRegex(FetchError, "ambiguous-http-header"):
+                        transport.get(A_FEED, timer.deadline)
+                    timer.sleep(1)
+                    if blocked:
+                        for url in (A_FEED, B_FEED):
+                            with self.assertRaisesRegex(
+                                FetchError, "http-retry-after-budget-exceeded"
+                            ):
+                                transport.get(url, Deadline(timer.clock, 6))
+                        self.assertEqual(dial.call_count, 2)
+                        timer.sleep(179)
+                    self.assertEqual(transport.get(B_FEED, timer.deadline).body, FEED)
+                    self.assertEqual(dial.call_count, 3)
+
+    def test_truncation_cannot_turn_a_known_duplicate_into_a_transient_retry(self) -> None:
+        for length_fields in (1, 2):
+            partial = b"HTTP/1.1 503 Busy\r\nRetry-After: 180\r\n"
+            wire = http_wire(partial + b"Content-Length: 0\r\n" * length_fields)
+            wire.recv.side_effect = [wire.recv.return_value, b""]
+            timer = Timer(300)
+            with patch(_DIAL, side_effect=[wire, feed_wire()]) as dial:
+                transport = Transport()
+                if length_fields == 1:
+                    self.assertEqual(transport.get(A_FEED, timer.deadline).body, FEED)
+                    self.assertEqual((dial.call_count, timer.tick), (2, 1))
+                else:
+                    with self.assertRaisesRegex(FetchError, "ambiguous-http-header"):
+                        transport.get(A_FEED, timer.deadline)
+                    self.assertEqual((dial.call_count, timer.tick), (1, 0))
+                    self.assertEqual(transport.get(A_FEED, timer.deadline).body, FEED)
+                    self.assertEqual(timer.tick, 0)
+
+    def test_expiry_after_redirect_head_does_not_erase_the_responders_delay(self) -> None:
+        destination = "https://third.example/feed"
+        for status in (301, 302, 303, 307, 308):
+            timer = Timer(300)
+            transport = Transport()
+
+            def expire(fields: dict[str, str], timer: Timer = timer) -> tuple[bool, int | None]:
+                if "retry-after" in fields:
+                    timer.sleep(5)
+                return body_framing(fields)
+
+            replies = [
+                redirect_wire(B_FEED),
+                redirect_wire(destination, status, ("180",)),
+                feed_wire(),
+                feed_wire(),
+            ]
+            with (
+                patch(_DIAL, side_effect=replies) as dial,
+                patch("ip_geofeed.networking.transport.body_framing", side_effect=expire),
+            ):
+                with self.assertRaisesRegex(FetchError, "deadline-exceeded"):
+                    transport.get(A_FEED, Deadline(timer.clock, 5))
+                for url in (A_FEED, B_FEED):
+                    with self.assertRaisesRegex(FetchError, "http-retry-after-budget-exceeded"):
+                        transport.get(url, Deadline(timer.clock, 10))
+                self.assertEqual(dial.call_count, 2)
+                self.assertEqual(transport.get(destination, timer.deadline).body, FEED)
+                timer.sleep(180)
+                self.assertEqual(transport.get(A_FEED, timer.deadline).body, FEED)
+                self.assertEqual(dial.call_count, 4)
+
+    def test_teardown_preserves_protocol_failure_and_only_complete_delays(self) -> None:
+        head = _BUSY + b"Retry-After: 180\r\n" + b"Content-Length: 0\r\n" * 2
+        for complete in (True, False):
+            timer = Timer(300)
+            transport = Transport()
+            wire = http_wire(head + (b"\r\n" if complete else b""))
+            wire.recv.side_effect = [wire.recv.return_value, b""]
+            wire.__exit__.side_effect = OSError("synthetic")
+            with patch(_DIAL, side_effect=[redirect_wire(B_FEED), wire, feed_wire()]) as dial:
+                with self.assertRaisesRegex(FetchError, "ambiguous-http-header"):
+                    transport.get(A_FEED, timer.deadline)
+                if complete:
+                    for url in (A_FEED, B_FEED):
+                        with self.assertRaisesRegex(FetchError, "http-retry-after-budget-exceeded"):
+                            transport.get(url, Deadline(timer.clock, 10))
+                    timer.sleep(180)
+                self.assertEqual(dial.call_count, 2)
+                self.assertEqual(transport.get(B_FEED, timer.deadline).body, FEED)
+        for response, code, status in (
+            (http_wire(head + b"\r\n"), "ambiguous-http-header", 429),
+            (feed_wire(), "network-io-unavailable", 200),
+        ):
+            response.__exit__.side_effect = OSError("synthetic")
+            with patch(_DIAL, return_value=response) as dial:
+                with self.assertRaises(GitHubWireError) as failure:
+                    Transport().github_exchange(_API, Timer().deadline, "synthetic", method="POST")
+                error = failure.exception
+                self.assertEqual(
+                    (error.code, error.status, error.transient), (code, status, status == 200)
+                )
+                dial.assert_called_once()
+
     def test_malformed_throttled_heads_still_block_both_selected_url_and_hop(self) -> None:
         for status in (302, 429, 503):
             for redirect in (False, True):

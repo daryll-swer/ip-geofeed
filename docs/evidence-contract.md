@@ -264,6 +264,17 @@ for interruption, blocked dependencies and stale revisions.
 | Currency, publication | Current accepted revision at the required [checkpoints](adr/0011-publication-currency.md); public counts describe the latest guard | A different confirmed head supersedes. No answer is incomplete. |
 | Publication | Every distinct managed URL from the final discovery; a pass requires full matching bodies in one sweep and final currency | Blocked authority, supersession or a warning for a proven empty managed set |
 
+Resetting input discards all dependent work, even when the next input
+uses the same identifier. Resetting currency invalidates discovery and
+publication. The live scheduler instead starts a replacement guard in
+one operation: it may keep downloads in progress, never committed
+comparisons. Only a conclusive currency transition can record
+supersession. Check the single `head` identity and reject contradictory
+guard results, prior skips or an inconsistent URL plan before changing
+either stage. A valid stop can retain historical work counts, not a
+current publication verdict. A superseded collector cannot resume with new input or
+a fresh guard.
+
 A BGP interruption requires a real diagnosis and one attempted,
 unevaluated lookup. Receipt loss and report limits do not diagnose
 an outage. Only the finaliser can issue the receipt-loss marker.
@@ -750,7 +761,10 @@ provable bounds such as the number of conclusive evaluations.
 The producer records proven divergence before reporting problems
 with diagnostic parsing. Without a mismatch or a publication detail
 loss marker, capacity for another failed response is not evidence
-of that prerequisite. A marker never establishes a byte mismatch.
+of that prerequisite. The mismatch itself must have an eligible failed
+response. Distinguish an impossible owner from a joint conflict over
+an eligible response: the latter does not erase an independently
+supported warning. A marker never establishes a byte mismatch.
 
 The [assignment oracle](../tests/reference/terminal_findings.py) tries
 every assignment in small examples. The

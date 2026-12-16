@@ -4,13 +4,33 @@ Read [AGENTS.md](AGENTS.md), [architecture](ARCHITECTURE.md) and the applicable 
 
 ## Semantic consistency
 
-**Release candidate:** [detached evidence ownership](#detached-evidence-ownership).
-Check the corresponding PR for hosted results and the accepted tree.
+**Verified baseline:** [#40](https://github.com/daryll-swer/ip-geofeed/pull/40#issuecomment-7755368577)
+at `a6c6528`, tree `d9eb5f3`. PR and production validation passed
+836 tests each. Nine authority queries, seven valid observed routes,
+one matching publication and no issue mutation.
 
-**Release status:** [#39 verified](https://github.com/daryll-swer/ip-geofeed/pull/39#issuecomment-7752538769)
-at `4ad1b95`. Both hosted validations passed 775 tests. Nine registration
-queries, seven valid observed routes and a matching managed feed.
-No issue change. Both final audits remain outstanding.
+### Lifecycle follow-up
+
+Candidate: [fix/verified-obligation-lifecycle](https://github.com/daryll-swer/ip-geofeed/pulls?q=is%3Apr+head%3Afix%2Fverified-obligation-lifecycle).
+Base `a6c6528d673f7bea08b9999fd8798b4e70b88b1d`. SHA-256 of
+`git diff --no-ext-diff --no-textconv --full-index a6c6528 HEAD -- src tools tests`
+on the candidate commit (use the working tree instead of HEAD before
+commit): `17f966685407c76146b510f31167fc050b321466ced7266471409d3c08e0c35e`.
+Run `./geofeed check` to include these tests in the full gate.
+
+Twelve focused regressions pass on CPython 3.15.3:
+[readmission and supersession](tests/unit/test_reports.py),
+[currency replacement](tests/properties/test_receipt_consistency.py),
+[mismatch attribution](tests/properties/test_terminal_findings.py),
+[response cooldowns](tests/unit/test_protocol_edges.py) and
+[scan errors](tests/unit/test_runtime.py). No changes to feed data,
+workflows, dependencies or network policy.
+
+Require strict checks and protected review before merge. Check the
+linked branch's PR for the exact tested tree, hosted results and
+deployment evidence. Verify production before another release. Repeat
+both independent audits on the same accepted revision; earlier
+results cannot certify a changed tree.
 
 ### Publisher context
 
@@ -114,7 +134,7 @@ registration cells are lost. If a required authority query or revision
 check is missing, report incomplete and withhold dependent results.
 Neither case permits issue closure.
 
-Next: confirm the final tree and checks on the release PR.
+Deployment verified on [#40](https://github.com/daryll-swer/ip-geofeed/pull/40#issuecomment-7755368577).
 Require hosted validation, read-only audit and skipped PR writer.
 Verify both production workflows, actual reports, publication and
 reconciliation before two independent audits on one accepted SHA.

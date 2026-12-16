@@ -625,6 +625,47 @@ class ReceiptConsistencyTests(unittest.TestCase):
         received = decode_report(final.text, "audit", wire.REVISION)
         self.assertEqual(received.stages["feeds"].state, StageState.INCOMPLETE)
 
+    def test_replacing_a_guard_preserves_only_uncommitted_sweeps(self) -> None:
+        for progress, replace_guard in product(range(4), (False, True)):
+            report, (url,) = _shared_url_report("publication", 1)
+            if progress:
+                report.start("publication", (url,))
+            if progress >= 2:
+                report.attempt("publication", url)
+            if progress == 3:
+                report.evaluate("publication", url)
+            if replace_guard:
+                report.begin_currency_check()
+            else:
+                report.reset("currency")
+            final = finalise_report(report.snapshot())
+            received = decode_report(final.text, "publication", wire.REVISION)
+            self.assertEqual(final.outcome, "incomplete")
+            self.assertEqual(received.discovery is not None, replace_guard and progress < 3)
+            self.assertEqual(
+                received.stages["publication"].work.attempted,
+                int(replace_guard and progress == 2),
+            )
+
+    def test_currency_reset_invalidates_committed_comparisons_before_snapshot(self) -> None:
+        for finished in (False, True):
+            report, (url,) = _shared_url_report("publication", 1)
+            report.start("publication", (url,))
+            report.attempt("publication", url)
+            report.add("publication", "failure", "publication-byte-mismatch", work_id=url)
+            report.evaluate("publication", url, Disposition.FAILURE)
+            if finished:
+                report.finish("publication")
+            report.reset("currency")
+            for checked in (False, True):
+                if checked:
+                    complete_work(report, "currency", "head")
+                final = finalise_report(report.snapshot())
+                self.assertEqual(final.outcome, "incomplete")
+                self.assertFalse(any(f.stage == "publication" for f in final.findings))
+                received = decode_report(final.text, "publication", wire.REVISION)
+                self.assertEqual(received.stages["publication"].work.evaluated, 0)
+
     def test_resets_invalidate_even_zero_work_skips(self) -> None:
         report = _report("audit", with_authority=False)
         report.reset("bgp")

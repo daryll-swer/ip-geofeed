@@ -1,11 +1,12 @@
 """Deterministic clocks, responses and reports shared by offline suites."""
 
 import json
+from collections.abc import Hashable
 from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
 from ip_geofeed.domain.execution import Disposition
-from ip_geofeed.domain.networks import Network, Span, network
+from ip_geofeed.domain.networks import Span, network
 from ip_geofeed.domain.obligations import CellWitness, InputObligations, cover
 from ip_geofeed.domain.observations import EvaluationWindow, ObservationEvidence
 from ip_geofeed.domain.reports import (
@@ -60,8 +61,8 @@ def response(value: object, *, status: int = 200, url: str = "https://data.examp
     return Response(status, json.dumps(value).encode("utf-8"), {}, url)
 
 
-def complete_work(report: Report, stage: ReportStage, *ids: str | Network) -> None:
-    work = ids or ("one",)
+def complete_work(report: Report, stage: ReportStage, *ids: Hashable) -> None:
+    work = ids or (("head",) if stage == "currency" else ("one",))
     report.start(stage, work)
     for item in work:
         report.attempt(stage, item)
@@ -74,10 +75,10 @@ def complete_discovery(report: Report, selected: int = 1, managed: int = 1) -> N
     report.record_discovery(selected, managed)
 
 
-def projectable_report(mode: ReportMode, revision: str) -> Report:
+def projectable_report(mode: ReportMode, revision: str, *, input_id: Hashable = "one") -> Report:
     """Build complete private work with actual origins, registration and URL identities."""
     report = Report(mode, revision)
-    complete_work(report, "input")
+    complete_work(report, "input", input_id)
     if mode == "audit":
         route = network("11.0.0.0/24")
         report.record_observation(

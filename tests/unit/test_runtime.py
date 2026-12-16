@@ -419,6 +419,22 @@ class VerificationTests(unittest.TestCase):
         self.assertEqual(guard.network, ["socket.getaddrinfo"])
         self.assertEqual(guard.unhandled, ["unraisable exception"])
 
+    def test_scan_distinguishes_missing_inaccessible_and_dangling_candidates(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        path = Path("test.txt")
+        with (
+            patch.object(verification, "ROOT", root),
+            patch("sys.stderr", new_callable=io.StringIO),
+        ):
+            self.assertTrue(verification._scan_file(path))
+            (root / path).symlink_to("missing")
+            self.assertFalse(verification._scan_file(path))
+            with (
+                patch.object(Path, "stat", side_effect=PermissionError),
+                patch.object(Path, "lstat", side_effect=PermissionError),
+            ):
+                self.assertFalse(verification._scan_file(Path("inaccessible.txt")))
+
     def test_secret_scan_does_not_echo_match(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         candidate = Path("candidate.txt")
