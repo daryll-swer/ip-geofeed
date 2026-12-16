@@ -278,7 +278,7 @@ Publication requires both local CSV and policy bytes to match the same accepted 
 
 For structured reports, exit codes are 0 for pass/warning, 1 for failure, 2 for incomplete and 3 for superseded. Inspect stages and findings too. `audit` and `verify-publication` each produce one JSON line on stdout; diagnostics belong on stderr. Argument and runtime errors can occur before a report exists. Never reuse a previous report or redirect output over input files. Migrate or roll back producer, workflow adapter and publisher together.
 
-Unavailable accepted Git data and unreadable policy are incomplete. A proven byte mismatch or malformed policy is a failure finding. Missing mandatory evidence still makes the overall report incomplete (exit 2); retain the failure. Neither condition changes advisory comparison behaviour. See [ADR 0008](docs/adr/0008-live-reports.md) for evidence and issue-closure rules.
+For publication, parse both working files first when readable. If one is unreadable, still compare the other against its accepted Git blob. Proven drift or a malformed policy concludes input failure (exit 1); an unavailable sibling does not reverse that decision. Missing data alone is incomplete (exit 2). Outside this input decision, missing mandatory evidence still makes the overall report incomplete; retain supported failures. Neither condition changes advisory comparison behaviour. See [ADR 0008](docs/adr/0008-live-reports.md) for evidence and issue-closure rules.
 
 ## Engineering checks
 

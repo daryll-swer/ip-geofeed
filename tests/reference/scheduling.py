@@ -72,6 +72,8 @@ def _guard_error(
             return "rediscovery guard outside reserve"
     if step.kind == "read guard":
         return _read_guard_error(step, bounds, generation, sweep, seen)
+    if step.kind == "idle guard" and (not sweep or step.generation != generation):
+        return "idle guard before polling"
     if step.kind == "idle guard" and step.time >= (
         bounds.early_retry if generation == 1 else bounds.late_retry
     ):
@@ -79,13 +81,28 @@ def _guard_error(
     return ""
 
 
-def _work_error(step: Step, last: Step, bounds: _Bounds, generation: int, sweep: int) -> str:
+def _work_error(
+    step: Step, last: Step, bounds: _Bounds, generation: int, sweep: int, seen: set[tuple[int, int]]
+) -> str:
     if step.kind == "discover" and (last.kind, last.result, last.generation) != (
         "discover guard",
         "current",
         step.generation,
     ):
         return "missing discovery guard"
+    if (
+        step.kind in {"final", "incomplete"}
+        and generation == 2
+        and not sweep
+        and last.result not in _LOST
+    ):
+        # The script always supplies the requested body. A real executor
+        # can separately report an unavailable sweep, outside this fixture.
+        # A late dispatch or a slow guard can exhaust the download window.
+        # The executor then assesses the missing body as incomplete.
+        cutoff = bounds.final_body if (generation, 1) in seen else bounds.initial_guard
+        if step.time < cutoff:
+            return "finished without a read"
     if step.kind == "read":
         if (last.kind, last.result, last.generation, last.sweep) != (
             "read guard",
@@ -118,6 +135,18 @@ def _closure_error(step: Step, last: Step, generation: int, sweep: int, matched:
     return ""
 
 
+def _action_error(step: Step) -> str:
+    if step.kind in _GUARDS:
+        results = {"current", *_LOST}
+    elif step.kind == "read":
+        results = {"match", "mismatch"}
+    elif step.kind in _TERMINALS | {"discover", "wait"}:
+        results = {""}
+    else:
+        return "unknown action"
+    return "invalid result for action" if step.result not in results else ""
+
+
 def trace_error(trace: tuple[Step, ...], window: int) -> str:
     """Reject illegal order, timing or closure in one-URL observation traces."""
     bounds = _WINDOWS[window]
@@ -132,15 +161,22 @@ def trace_error(trace: tuple[Step, ...], window: int) -> str:
             return "work after terminal"
         if not last.time <= step.time <= window:
             return "clock outside window"
-        if step.kind not in _GUARDS | _TERMINALS | {"discover", "read", "wait"}:
-            return "unknown action"
         error = (
-            _closure_error(step, last, generation, sweep, matched)
+            _action_error(step)
+            or _closure_error(step, last, generation, sweep, matched)
             or _guard_error(step, window, bounds, generation, sweep, seen)
-            or _work_error(step, last, bounds, generation, sweep)
+            or _work_error(step, last, bounds, generation, sweep, seen)
         )
         if error:
             return error
+        # This script has no failed discovery, unavailable sweep or stalled
+        # wait. Only a lost guard or exhausted initial window can stop it.
+        if (
+            step.kind == "incomplete"
+            and last.result not in _LOST
+            and (matched or generation != 1 or step.time < bounds.initial_guard)
+        ):
+            return "unexplained stop"
         if step.kind == "discover":
             generation, sweep, matched = step.generation, 0, False
         elif step.kind == "read":

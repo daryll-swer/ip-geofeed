@@ -114,12 +114,41 @@ def _discover_publication(
     return discover(feed, policy, evidence, budget, status, origins, required=required)
 
 
+def _publication_bytes(args: _Arguments) -> tuple[bytes, bytes]:
+    # A missing file must not mask a provable change to its sibling.
+    policy: bytes | InputError
+    feed: bytes | InputError
+    try:
+        policy = read_policy(args.policy)
+    except InputError as exc:
+        policy = exc
+    try:
+        feed = read_bounded(args.geofeed)
+    except InputError as exc:
+        feed = exc
+    except OSError:
+        feed = InputError("local-file-unavailable", severity="incomplete")
+    if isinstance(policy, InputError) and isinstance(feed, InputError):
+        raise policy
+    if isinstance(policy, InputError) or isinstance(feed, InputError):
+        if isinstance(policy, bytes):
+            # Policy parsing precedes a CSV read error on the command path.
+            parse_policy(policy)
+        require_accepted_inputs(args.revision or "", feed, policy)
+        raise AssertionError("accepted unreadable input")
+    return policy, feed
+
+
 def _read_inputs(
     mode: ReportMode, args: _Arguments, deadline: Deadline
 ) -> tuple[Policy, bytes, Feed]:
-    policy_raw = read_policy(args.policy) if mode == "publication" else None
-    policy = load_policy(args.policy) if policy_raw is None else parse_policy(policy_raw)
-    raw = read_bounded(args.geofeed)
+    policy_raw: bytes | None = None
+    if mode == "publication":
+        policy_raw, raw = _publication_bytes(args)
+        policy = parse_policy(policy_raw)
+    else:
+        policy = load_policy(args.policy)
+        raw = read_bounded(args.geofeed)
     feed = parse_feed(raw, own=True, check_budget=deadline.remaining)
     if policy_raw is not None:
         require_accepted_inputs(args.revision or "", raw, policy_raw)

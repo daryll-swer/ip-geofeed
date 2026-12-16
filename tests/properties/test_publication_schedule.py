@@ -305,6 +305,43 @@ class SchedulingOracleTests(unittest.TestCase):
         trace = _script_trace(_Scenario())
         self.assertEqual(trace_error(trace, 120), "")
         self.assertEqual(trace[-2].kind, "final")
+        no_refresh_read = tuple(
+            replace(step, sweep=0) if step.generation == 2 else step
+            for step in trace
+            if not (step.generation == 2 and step.kind in {"read guard", "read"})
+        )
+        self.assertEqual(trace_error(no_refresh_read, 120), "finished without a read")
+        guarded = (
+            *no_refresh_read[:-2],
+            Step("read guard", 92, 2, 1, "current"),
+            Step("wait", 93),
+            *(replace(step, time=100) for step in no_refresh_read[-2:]),
+        )
+        self.assertEqual(trace_error(guarded, 120), "finished without a read")
+        # A guard can exhaust the body window. Finish still requests
+        # assessment after final confirmation; it is not a successful read.
+        exhausted = _script_trace(_Scenario(late_dispatch=92, refresh_guard_lag=18))
+        self.assertEqual(
+            exhausted[-3:],
+            (
+                Step("read guard", 92, 2, 1, "current"),
+                Step("final", 110, 2, 0, "current"),
+                Step("finish", 110, 2, 0),
+            ),
+        )
+        self.assertEqual(trace_error(exhausted, 120), "")
+        premature = (*exhausted[:-2], Step("incomplete", 110))
+        self.assertEqual(trace_error(premature, 120), "unexplained stop")
+        early = (*guarded[:-3], Step("incomplete", 93))
+        self.assertEqual(trace_error(early, 120), "finished without a read")
+        unavailable = (*early[:-2], replace(early[-2], result="unavailable"), early[-1])
+        self.assertEqual(trace_error(unavailable, 120), "")
+        false_stop = (trace[0], Step("wait", 1, result="obsolete"), Step("superseded", 1))
+        self.assertEqual(trace_error(false_stop, 120), "invalid result for action")
+        matched = _script_trace(_Scenario(initial_match=True))
+        self.assertEqual(
+            trace_error((*matched[:-2], Step("incomplete", 4)), 120), "unexplained stop"
+        )
         for mutated, reason in (
             ((*trace[:-2], trace[-1]), "missing final confirmation"),
             ((*trace[:-1], replace(trace[-1], generation=1)), "finished with stale sweep"),
@@ -314,6 +351,15 @@ class SchedulingOracleTests(unittest.TestCase):
                 self.assertEqual(trace_error(mutated, 120), reason)
         retries = _script_trace(_Scenario(window=7200, discovery_ready=6449))
         self.assertEqual(trace_error(retries, 7200), "")
+        fresh = next(
+            i for i, item in enumerate(retries) if item.generation == 2 and item.kind == "discover"
+        )
+        idle = (
+            *retries[: fresh + 1],
+            Step("idle guard", 6601, 2, 0, "unavailable"),
+            Step("incomplete", 6601),
+        )
+        self.assertEqual(trace_error(idle, 7200), "idle guard before polling")
         duplicate = tuple(
             replace(step, sweep=1)
             if (step.kind, step.generation, step.sweep) == ("read guard", 1, 2)

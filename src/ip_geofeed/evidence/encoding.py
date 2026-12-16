@@ -367,6 +367,56 @@ def _attributed_feed_rows(snapshot: ReportDraft, pairs: frozenset[_Binding]) -> 
     return frozenset(retained)
 
 
+def _publication_labels(
+    snapshot: ReportDraft, rows: list[Finding], contributors: frozenset[_Binding]
+) -> list[Finding]:
+    """Keep the comparison, but never infer its label from another registration."""
+    if snapshot.mode != "publication" or not any(
+        row.stage == "publication" and row.prefix is not None for row in rows
+    ):
+        return rows
+    witnessed = {
+        (url, str(witness.prefix))
+        for witness, _, _ in _completed_witnesses(snapshot._baseline.source)
+        & _completed_witnesses(snapshot.source)
+        for _, independent, url in witness.references
+        if not independent
+    }
+    # Multiple labels for one observation cannot become multiple failures.
+    counts = Counter(
+        (url, row.severity, row.code) for url, row in contributors if row.stage == "publication"
+    )
+    supported = {
+        row
+        for url, row in contributors
+        if (url, row.prefix) in witnessed and counts[url, row.severity, row.code] == 1
+    }
+    return [
+        replace(row, prefix=None)
+        if row.stage == "publication" and row.prefix is not None and row not in supported
+        else row
+        for row in rows
+    ]
+
+
+def _requires_owner(row: Finding, snapshot: ReportDraft) -> bool:
+    if row.stage not in {"authority", "feeds", "publication"} or row.severity not in {
+        "warning",
+        "failure",
+    }:
+        return False
+    # Collision is corroborated across queries, and an empty publication
+    # warning describes a justified skip rather than one URL.
+    identity = row.stage, row.severity, row.code, row.prefix
+    if identity == ("authority", "failure", REFERENCE_COLLISION, None):
+        return False
+    return not (
+        identity == ("publication", "warning", NO_MANAGED, None)
+        and snapshot.mode == "publication"
+        and dict(snapshot.stages)["publication"].reason == StageReason.NO_MANAGED_URLS
+    )
+
+
 def _qualify_work(
     snapshot: ReportDraft, supplied_stages: tuple[tuple[ReportStage, Execution], ...]
 ) -> tuple[list[Finding], bool]:
@@ -384,6 +434,12 @@ def _qualify_work(
         surviving = _attributed_feed_rows(snapshot, surviving)
     accepted = {row for _, row in surviving} | (current.guards & before.guards)
     rejected = set(before.scrutinised | current.scrutinised) - accepted
+    if original.source.scope is not None:
+        rejected.update(
+            row
+            for row in snapshot.findings
+            if row not in accepted and _requires_owner(row, snapshot)
+        )
     valid = current.valid and before.valid and not rejected
     representatives: dict[tuple[ReportStage, str], Finding] = {}
     for pair in before.representatives:
@@ -405,7 +461,7 @@ def _qualify_work(
         for key, finding in representatives.items()
         if key[0] in compacted and key not in found and finding not in original.findings
     )
-    return rows, valid
+    return _publication_labels(snapshot, rows, surviving), valid
 
 
 def _project_receipts(snapshot: ReportDraft, findings: Iterable[Finding]) -> Receipts:
@@ -712,6 +768,63 @@ def _common_progress(
     return Execution(StageState.INCOMPLETE, StageReason.WORK_INCOMPLETE, work)
 
 
+def _corroborate_urls(snapshot: ReportDraft) -> tuple[ReportDraft, bool]:
+    """Bound counts and contributors before receipt loss can hide an invalid plan."""
+    original = snapshot._baseline
+    source = original.source
+    baseline = source.downstream
+    if source.scope is None or baseline.plan is None:
+        return snapshot, True
+
+    # Reconstruct the original permission to fetch, not the current set of
+    # cells. Losing a witness later does not erase an independent comparison.
+    publication = snapshot.mode == "publication"
+    stage: ReportStage = "publication" if publication else "feeds"
+    stages = dict(snapshot.stages)
+    authority = stages["authority"]
+    allowed: set[Hashable] = {
+        url
+        for witness, _, _ in _completed_witnesses(source)
+        for _, delegated, url in witness.references
+        if not publication or not delegated
+    }
+    if original.bound_urls is None:
+        # A later scope cannot adopt unscoped diagnoses, even those without
+        # contributor IDs. No comparison from that plan was authorised.
+        allowed.clear()
+        snapshot = replace(
+            snapshot, findings=tuple(row for row in snapshot.findings if row.stage != stage)
+        )
+    elif original.source_intact:
+        allowed.intersection_update(original.bound_urls)
+    else:
+        # A damaged witness label can be lost on detachment. The collector's
+        # role binding survives for diagnostics only, never for receipts.
+        allowed = set(original.bound_urls)
+    if publication and (
+        (authority.state != StageState.COMPLETE and authority.reason != StageReason.WORK_UNFINISHED)
+        or any(result == Disposition.FAILURE for _, result in source.authority.results)
+        or any(row.stage == "authority" and row.severity == "failure" for row in original.findings)
+    ):
+        allowed.clear()
+    if baseline.plan.ids == allowed:
+        return snapshot, True
+
+    work = snapshot.source.downstream
+    bounded = replace(
+        work,
+        attempted=work.attempted.intersection(allowed),
+        results=tuple(pair for pair in work.results if pair[0] in allowed),
+    )
+    progress = _common_progress(stages[stage], baseline, bounded, True)
+    if progress.state == StageState.COMPLETE:
+        progress = Execution(StageState.INCOMPLETE, StageReason.WORK_UNFINISHED, progress.work)
+    stages[stage] = progress
+    return replace(
+        snapshot, stages=tuple(stages.items()), source=replace(snapshot.source, downstream=bounded)
+    ), False
+
+
 def _reconcile_discovery(snapshot: ReportDraft) -> ReportDraft:
     """A detached edit cannot invent scope or carry work across a reset."""
     original = snapshot._baseline
@@ -941,6 +1054,13 @@ def _check_structure(snapshot: ReportDraft) -> None:
         expected
     ):
         raise ValueError("invalid report stages")
+    if _parent_stop(snapshot):
+        # The parent confirms currency before explicitly skipping authority.
+        # Never serialise the intermediate state or restore a withdrawn skip.
+        stale = Execution(StageState.SKIPPED, StageReason.STALE_REVISION, Work(None, 0, 0))
+        stages = dict(snapshot.stages)
+        if stages["authority"] != stale or stages["publication"] != stale:
+            raise ValueError("invalid pre-input supersession")
     if not _routing_replaced(snapshot):
         _check_observations(replace(snapshot, stages=snapshot._baseline.stages))
 
@@ -974,11 +1094,15 @@ def finalise_report(snapshot: ReportDraft) -> FinalReport:
     intact = source_intact and findings_intact and original.matches(snapshot)
     if not intact:
         snapshot = _reconcile_draft(snapshot)
+    snapshot, admitted = _corroborate_urls(snapshot)
+    intact &= admitted
     snapshot, routes_match = _route_execution(snapshot)
     rows, supported = _qualify_work(snapshot, supplied_stages)
     rows, compatible = _terminal_rows(snapshot, rows)
     supported &= compatible
-    if not intact:
+    # Recheck withdrawn prerequisites. Unsupported metadata alone does
+    # not undo an independently recorded denial of publication.
+    if not intact or (not supported and set(snapshot.findings).difference(rows)):
         snapshot = _check_skip_support(snapshot, rows)
     # Multiple contributors can support the same public finding. Validate
     # ownership first, then count and serialise each finding only once.

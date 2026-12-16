@@ -164,11 +164,16 @@ def read_revision(revision: str) -> bytes:
     return _revision_blob(revision, FEED_NAME, BODY_LIMIT, allow_empty=False)
 
 
-def require_accepted_inputs(revision: str, feed: bytes, policy: bytes) -> None:
-    """Require both inputs at one exact commit; a proven mismatch outranks missing evidence."""
+def require_accepted_inputs(
+    revision: str, feed: bytes | InputError, policy: bytes | InputError
+) -> None:
+    """Check every available pair. A byte mismatch outranks either missing sibling."""
+    unreadable = next((item for item in (policy, feed) if isinstance(item, InputError)), None)
     try:
         _require_commit(revision)
     except InputError:
+        if unreadable is not None:
+            raise unreadable from None
         raise InputError("accepted-feed-unavailable", severity="incomplete") from None
 
     unavailable = None
@@ -188,6 +193,8 @@ def require_accepted_inputs(revision: str, feed: bytes, policy: bytes) -> None:
             "policy-not-accepted-revision",
         ),
     ):
+        if isinstance(working, InputError):
+            continue
         try:
             accepted = _revision_blob(revision, name, limit)
         except InputError:
@@ -195,6 +202,8 @@ def require_accepted_inputs(revision: str, feed: bytes, policy: bytes) -> None:
         else:
             if working != accepted:
                 raise InputError(different)
+    if unreadable is not None:
+        raise unreadable
     if unavailable is not None:
         raise InputError(unavailable, severity="incomplete")
 

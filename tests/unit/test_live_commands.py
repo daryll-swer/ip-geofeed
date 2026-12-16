@@ -39,6 +39,53 @@ class AuthorityCommandTests(unittest.TestCase):
     raw = b"8.8.8.0/24,US,,,\r\n"
     policy_raw = b'{"version":1,"delegations":[],"https_ports":[]}'
 
+    def test_missing_csv_does_not_hide_malformed_working_policy(self) -> None:
+        with (
+            patch(f"{self.command}.read_policy", return_value=b"{}"),
+            patch(f"{self.command}.read_bounded", side_effect=FileNotFoundError()),
+            patch("ip_geofeed.geofeed.files._require_commit"),
+            patch("ip_geofeed.geofeed.files._revision_blob", return_value=b"{}"),
+            patch(f"{self.command}.Transport") as transport,
+            patch("builtins.print") as output,
+        ):
+            self.assertEqual(main("publication", ["--revision", self.revision]), 1)
+            document = json.loads(output.call_args.args[0])
+            self.assertEqual(document["findings"][0]["code"], "invalid-policy")
+            self.assertEqual(document["stages"]["authority"]["reason"], "invalid-input")
+            transport.assert_not_called()
+
+    def test_unreadable_working_sibling_cannot_hide_a_proven_revision_mismatch(self) -> None:
+        for missing_feed, drift in ((True, True), (False, True), (True, False), (False, False)):
+            with (
+                self.subTest(missing_feed=missing_feed, drift=drift),
+                patch(f"{self.command}.read_policy", return_value=self.policy_raw) as policy,
+                patch(f"{self.command}.read_bounded", return_value=self.raw) as feed,
+                patch("ip_geofeed.geofeed.files._require_commit"),
+                patch("ip_geofeed.geofeed.files._revision_blob") as blob,
+                patch(f"{self.command}.Transport") as transport,
+                patch("builtins.print") as output,
+            ):
+                if missing_feed:
+                    feed.side_effect = FileNotFoundError()
+                    accepted = self.policy_raw
+                    mismatch = "policy-not-accepted-revision"
+                else:
+                    policy.side_effect = InputError("policy-unavailable", severity="incomplete")
+                    accepted = self.raw
+                    mismatch = "candidate-not-accepted-revision"
+                blob.return_value = accepted + b" " if drift else accepted
+                self.assertEqual(
+                    main("publication", ["--revision", self.revision]), 1 if drift else 2
+                )
+                document = json.loads(output.call_args.args[0])
+                if drift:
+                    self.assertEqual(document["findings"][0]["code"], mismatch)
+                self.assertEqual(
+                    document["stages"]["authority"]["reason"],
+                    "invalid-input" if drift else "unreadable-input",
+                )
+                transport.assert_not_called()
+
     def test_live_commands_emit_one_final_line_with_actual_private_receipts(self) -> None:
         cases: tuple[tuple[ReportMode, int, bool], ...] = (
             ("audit", 200, False),
