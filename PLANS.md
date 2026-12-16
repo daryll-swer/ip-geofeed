@@ -1,3 +1,30 @@
+# Balanced geofeed migration: foundations
+
+Active plan: two protected changes from PR #43, a97c5e0. Historical
+instructions below to repeat audits or preserve test identities are retired.
+Do not publish the separate unfinished positive-input patch.
+
+1. Establish common offline scenarios; correct socket fallback, tooling
+   download bounds and offline diagnostics. Preserve the live interface.
+2. Replace report reconstruction with two direct checks, offline PRs and
+   a fixed #14 writer. Preserve feed bytes, authority and network controls.
+
+Release requires explicit authority and protected CI. Verify the deployed
+tree, both checks, APNIC, RPKI, endpoint bytes and issue state after each
+authorised merge. Use a protected revert for rollback. Bound review to
+design and final verification, one targeted recheck per review. Stop on
+material gaps. No production changes authorised by this record.
+
+Local evidence: 901 tests passed, 94.1% statement coverage, Ruff, strict
+mypy, actionlint, limited pattern scan, validation and comparison passed.
+The protected design review identified stale writes, execution scope and
+credential boundaries to verify at cutover. Foundations submission only:
+verify hosted CI and the tested tree against this candidate. Merge and
+production checks remain pending separate authority.
+The original checkout with six uncommitted files is separate.
+
+## Archived status before simplification
+
 # Geofeed maintenance state
 
 Read [AGENTS.md](AGENTS.md), [architecture](ARCHITECTURE.md) and the applicable ADR before editing. Recheck the actual checkout, protection and current workflow results; recorded observations are not live health.

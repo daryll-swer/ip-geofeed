@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import ipaddress
 import queue
 import socket
@@ -191,7 +192,14 @@ def resolve(host: str, port: int, deadline: Deadline) -> list[Address]:
 def dial(host: str, port: int, deadline: Deadline, context: ssl.SSLContext | None) -> socket.socket:
     """Connect to a pinned address and verify TLS against the original host."""
     for family, address in resolve(host, port, deadline):
-        sock = socket.socket(family, socket.SOCK_STREAM, socket.IPPROTO_TCP)
+        try:
+            sock = socket.socket(family, socket.SOCK_STREAM, socket.IPPROTO_TCP)
+        except OSError as exc:
+            if exc.errno != errno.EAFNOSUPPORT:
+                raise
+            # Do not open another socket after the original deadline expires.
+            deadline.remaining()
+            continue
         try:
             sock.settimeout(min(12, deadline.remaining()))
             sock.connect(address)

@@ -292,8 +292,8 @@ class ExecutionTests(unittest.TestCase):
         quality.assert_called_once_with()
         scan.assert_called_once_with()
         if hook in {"setUp", "tearDown", "caseCleanup"}:
-            self.assertIn("FAILED (errors=1)", output.getvalue())
-            self.assertIn("SystemExit: 0", output.getvalue())
+            self.assertIn("Failed: verification_exit_fixture.", output.getvalue())
+            self.assertNotIn("SystemExit: 0", output.getvalue())
         else:
             self.assertIn(
                 "offline tests: cannot discover or run offline tests: unexpected SystemExit",

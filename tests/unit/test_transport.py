@@ -1,3 +1,4 @@
+import errno
 import gzip
 import json
 import os
@@ -6,7 +7,7 @@ import ssl
 import threading
 import unittest
 from collections.abc import Callable
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 from ip_geofeed.authority.discovery import Discovery, Selection
 from ip_geofeed.domain.networks import Span, network
@@ -38,6 +39,105 @@ def _selected_feeds() -> Discovery:
     prefix = network("8.8.8.0/24")
     span = Span.of(prefix)
     return Discovery(tuple(Selection(prefix, span, span, url, False) for url in (A_FEED, B_FEED)))
+
+
+class DialFallbackTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.resolver = self.enterContext(
+            patch.object(
+                socket,
+                "getaddrinfo",
+                return_value=[
+                    (socket.AF_INET6, 1, 6, "", ("2606:4700::1111", 443, 0, 0)),
+                    (socket.AF_INET, 1, 6, "", ("8.8.8.8", 443)),
+                ],
+            )
+        )
+        self.constructor = self.enterContext(patch.object(socket, "socket"))
+
+    def test_whois_uses_the_pinned_ipv4_address_when_ipv6_socket_is_unsupported(self) -> None:
+        wire = http_wire(b"")
+        wire.recv.side_effect = [b"% APNIC\n", b""]
+        self.constructor.side_effect = [OSError(errno.EAFNOSUPPORT, "unsupported family"), wire]
+
+        self.assertEqual(Transport().whois("8.8.8.0/24", Timer().deadline), "% APNIC\n")
+
+        self.resolver.assert_called_once_with(
+            "whois.apnic.net.", 43, socket.AF_UNSPEC, socket.SOCK_STREAM, socket.IPPROTO_TCP
+        )
+        self.assertEqual(
+            self.constructor.call_args_list,
+            [
+                call(socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP),
+                call(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP),
+            ],
+        )
+        wire.connect.assert_called_once_with(("8.8.8.8", 43))
+        wire.sendall.assert_called_once_with(b"8.8.8.0/24\r\n")
+
+    def test_https_fallback_keeps_the_original_deadline_and_tls_hostname(self) -> None:
+        timer = Timer(5)
+        client = Transport()
+        raw, tls = Mock(), feed_wire()
+
+        def create(family: int, *_: object) -> Mock:
+            if family == socket.AF_INET6:
+                timer.sleep(2)
+                raise OSError(errno.EAFNOSUPPORT, "unsupported family")
+            return raw
+
+        self.constructor.side_effect = create
+        with patch.object(client, "context") as context:
+            context.wrap_socket.return_value = tls
+            self.assertEqual(client.get(A_FEED, timer.deadline).body, FEED)
+
+        self.resolver.assert_called_once()
+        raw.connect.assert_called_once_with(("8.8.8.8", 443))
+        self.assertEqual(raw.settimeout.call_args_list, [call(3), call(3)])
+        context.wrap_socket.assert_called_once_with(
+            raw, server_hostname="first.example", suppress_ragged_eofs=False
+        )
+        raw.sendall.assert_not_called()
+        tls.sendall.assert_called_once()
+
+    def test_other_constructor_errors_propagate_without_fallback(self) -> None:
+        for number in (errno.EMFILE, errno.EPROTONOSUPPORT):
+            with self.subTest(number=number):
+                self.constructor.reset_mock()
+                fault = OSError(number, "socket creation failed")
+                self.constructor.side_effect = fault
+                with self.assertRaises(OSError) as caught:
+                    dial("example.org", 443, Timer().deadline, None)
+                self.assertIs(caught.exception, fault)
+                self.constructor.assert_called_once_with(
+                    socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP
+                )
+
+    def test_unsupported_socket_exhaustion_is_transient_connect_unavailable(self) -> None:
+        self.constructor.side_effect = OSError(errno.EAFNOSUPPORT, "unsupported family")
+
+        with self.assertRaises(FetchError) as caught:
+            dial("example.org", 443, Timer().deadline, None)
+
+        self.assertEqual(caught.exception.code, "connect-unavailable")
+        self.assertTrue(caught.exception.transient)
+        self.assertEqual(self.constructor.call_count, 2)
+        self.resolver.assert_called_once()
+
+    def test_expiry_after_unsupported_socket_prevents_the_next_socket_creation(self) -> None:
+        timer = Timer(5)
+
+        def create(*_: object) -> Mock:
+            timer.sleep(5)
+            raise OSError(errno.EAFNOSUPPORT, "unsupported family")
+
+        self.constructor.side_effect = create
+        with self.assertRaises(FetchError) as caught:
+            dial("example.org", 443, timer.deadline, None)
+
+        self.assertEqual(caught.exception.code, "deadline-exceeded")
+        self.assertTrue(caught.exception.transient)
+        self.constructor.assert_called_once()
 
 
 class TransportTests(unittest.TestCase):

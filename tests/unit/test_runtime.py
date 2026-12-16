@@ -306,6 +306,28 @@ class ReleaseTests(unittest.TestCase):
 
 
 class VerificationTests(unittest.TestCase):
+    def test_leaked_raw_thread_cannot_outlive_network_guard(self) -> None:
+        guard = verification._Offline()
+        with (
+            patch("sys.addaudithook"),
+            patch("sys._current_frames", side_effect=[{}, {4: None}]),
+            guard.watch(),
+        ):
+            pass
+        with self.assertRaises(RuntimeError):
+            guard._audit("socket.getaddrinfo", ())
+        self.assertIn("live test thread", guard.unhandled)
+
+    def test_system_exit_does_not_publish_payload(self) -> None:
+        def exit_test() -> None:
+            raise SystemExit("do-not-print-this")
+
+        with patch("sys.stderr", new_callable=io.StringIO) as output:
+            self.assertFalse(
+                verification._run_suite({"unit": [unittest.FunctionTestCase(exit_test)]})
+            )
+        self.assertNotIn("do-not-print-this", output.getvalue())
+
     def test_actionlint_inputs_require_regular_in_tree_files(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch).resolve() / "checkout"
