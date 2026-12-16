@@ -75,11 +75,15 @@ def read_status(reader: Reader, budget: HeaderBudget | None = None) -> int:
 
 
 class AmbiguousHeader(FetchError):
-    """Expose only the retry instruction from an otherwise unusable head."""
+    """Retain only cooldown fields from a complete but otherwise unusable head."""
 
-    def __init__(self, retry_after: str | None) -> None:
+    def __init__(self, fields: dict[str, str]) -> None:
         super().__init__("ambiguous-http-header")
-        self.retry_after = retry_after
+        self.cooldown: dict[str, str] = {
+            key: fields[key]
+            for key in ("retry-after", "x-ratelimit-remaining", "x-ratelimit-reset")
+            if key in fields
+        }
 
 
 def headers(reader: Reader, budget: HeaderBudget | None = None) -> dict[str, str]:
@@ -98,7 +102,7 @@ def headers(reader: Reader, budget: HeaderBudget | None = None) -> dict[str, str
             raise
         if not line:
             if ambiguous:
-                raise AmbiguousHeader(result.get("retry-after"))
+                raise AmbiguousHeader(result)
             return result
         key, sep, value = line.partition(b":")
         if (

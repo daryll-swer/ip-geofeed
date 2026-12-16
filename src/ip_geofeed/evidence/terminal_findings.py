@@ -476,6 +476,7 @@ def _mixed_feed_disputes(
     early: tuple[_Demand, ...],
     choices: tuple[_OwnerChoices, ...],
     shared: tuple[_Demand, ...],
+    lf_capacity: int | None,
     budget: Iterator[bool],
     probes: Iterator[bool],
 ) -> TerminalDisputes:
@@ -489,10 +490,17 @@ def _mixed_feed_disputes(
             for options in choices
             if (demand := next((d for d in options if positions[d] in included), None)) is not None
         )
+        bodies = tuple(d for d in shared if positions[d] in included)
+        # A receiptless LF owner can use any parsed slot, but distinct
+        # owners still require distinct delegated-only bodies in this subset.
+        if lf_capacity is not None:
+            names = {label for d in bodies if (label := _lf_owner(d)) is not None}
+            if len(names) > lf_capacity:
+                return False
         return _feed_fits(
             tuple(d for d in early if positions[d] in included),
             owners,
-            tuple(d for d in shared if positions[d] in included),
+            bodies,
             probes,
         )
 
@@ -540,6 +548,7 @@ def _feed_disputes(
     owners: tuple[_OwnerChoices, ...],
     shared: tuple[_Demand, ...],
     known: frozenset[Finding],
+    lf_capacity: int | None,
 ) -> TerminalDisputes:
     early = tuple(sorted(early, key=_demand_key))
     owners = tuple(sorted(owners, key=_owner_choices_key))
@@ -574,6 +583,7 @@ def _feed_disputes(
                 attempts,
                 choices,
                 bodies,
+                lf_capacity,
                 _component_budget(_MIXED_SUBSETS, weight, total),
                 _component_budget(_MIXED_PROBES, weight, total),
             )
@@ -586,20 +596,6 @@ def _feed_disputes(
         incompatible.update(result.incompatible)
         unverified.update(result.unverified)
     return TerminalDisputes(frozenset(incompatible), frozenset(unverified - incompatible))
-
-
-def _parse_class_count_disputes(
-    failures: tuple[Finding, ...], warnings: tuple[Finding, ...], counts: DiscoveryCounts
-) -> frozenset[Finding]:
-    # Counts bound distinct claims but cannot identify specific virtual slots.
-    crlf = frozenset(f for f in failures if f.code == FETCHED_CRLF)
-    lf = frozenset(f for f in warnings if f.code == LF_WARNING)
-    capacity = counts.selected_urls - counts.managed_urls
-    named_lf = frozenset(f for f in lf if f.prefix is not None)
-    bad = crlf if len(crlf) > counts.managed_urls else frozenset()
-    if max(len(named_lf), int(bool(lf))) > capacity:
-        bad |= named_lf if capacity else lf
-    return bad
 
 
 def disputed_group_findings(
@@ -651,8 +647,14 @@ def disputed_group_findings(
     attached = {index: frozenset(groups) for index, groups in by_prefix.items()}
     managed_failed = failed & managed_groups if receipts is not None else failed
     lf_warned = warned - managed_groups if receipts is not None else warned
+    lf_capacity = None
     if receipts is None and discovery is not None:
-        disproved_guards |= _parse_class_count_disputes(failures, warnings, discovery)
+        # The virtual slots are interchangeable. Constrain managed capacity
+        # inside the matching so CRLF and HTTP failures compete for the same work.
+        managed_failed = frozenset(range(min(len(failed), discovery.managed_urls)))
+        lf_capacity = discovery.selected_urls - discovery.managed_urls
+        if not lf_capacity:
+            disproved_guards |= frozenset(f for f in warnings if f.code == LF_WARNING)
         failures = tuple(f for f in failures if f not in disproved_guards)
         warnings = tuple(f for f in warnings if f not in disproved_guards)
     terminal = tuple(
@@ -691,7 +693,11 @@ def disputed_group_findings(
         opaque = frozenset(f for f in ordinary if f.prefix is None)
         shared = (*delegated_demands, *lf_demands)
         return _feed_disputes(
-            early, owners, (*shared, (warned, opaque)) if opaque else shared, disputed_interruptions
+            early,
+            owners,
+            (*shared, (warned, opaque)) if opaque else shared,
+            disputed_interruptions,
+            lf_capacity,
         )
     publication = _publication_disputes(
         failures,

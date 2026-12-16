@@ -179,22 +179,34 @@ class GitHubAPI:
     ) -> tuple[str, float]:
         wall = self.deadline.clock.wall()
         after = fields.get("retry-after")
-        if fields.get("x-ratelimit-remaining") == "0":
-            reset = fields.get("x-ratelimit-reset")
-            delay = _reset_delay(reset, wall) if reset is not None else (60 if after is None else 0)
-            kind = "primary"
-        elif status == 429 or (status == 403 and (after is not None or secondary_limit(body))):
-            kind, delay = "secondary", (60 * 2 ** (attempt - 1) if after is None else 0)
-        elif after is not None and status in TRANSIENT:
-            kind, delay = "retry-after", 0
-        else:
+        remaining = fields.get("x-ratelimit-remaining")
+        # Repeated fields are joined by the HTTP parser. An ambiguous
+        # balance must not turn an exhausted quota into a normal retry.
+        if remaining is not None and not re.fullmatch(r"[0-9]+", remaining):
+            return "primary", float("inf")
+        primary = remaining is not None and not remaining.strip("0")
+        secondary = status == 429 or (
+            status == 403 and (after is not None or secondary_limit(body))
+        )
+        if not (primary or secondary or (after is not None and status in TRANSIENT)):
             return "none", 0
+
+        # A diagnostic label is not a scheduling decision. An exhausted
+        # primary quota must not mask a separate secondary backoff.
+        kind = "primary" if primary else "secondary" if secondary else "retry-after"
+        primary_delay = 0.0
+        if primary:
+            reset = fields.get("x-ratelimit-reset")
+            primary_delay = (
+                _reset_delay(reset, wall) if reset is not None else (60 if after is None else 0)
+            )
+        secondary_delay = 60 * 2.0 ** (attempt - 1) if secondary and after is None else 0
         parsed = parse_retry_after(after, wall)
         # Unlike public HTTPS, GitHub treats a malformed throttle as unpayable.
         server_delay = (
             float("inf") if parsed == "malformed" else 0 if parsed == "absent" else parsed
         )
-        return kind, max(delay, server_delay)
+        return kind, max(primary_delay, secondary_delay, server_delay)
 
     def get(
         self,
@@ -239,6 +251,7 @@ class GitHubAPI:
         fields: dict[str, str] = {}
         reason = "github-http-status"
         transient = False
+        incomplete_head = False
         try:
             budget = deadline.child(CALL_SECONDS)
         except FetchError:
@@ -253,6 +266,7 @@ class GitHubAPI:
         except FetchError as exc:
             if isinstance(exc, GitHubWireError):
                 status, fields = exc.status, exc.headers
+                incomplete_head = exc.incomplete_head
             response, reason, transient = None, exc.code, exc.transient
         except OSError:
             # An I/O failure during a write may have occurred after transmission.
@@ -260,6 +274,12 @@ class GitHubAPI:
         throttle, delay = self._throttle(
             status, fields, response.body if response else b"", attempt
         )
+        # A primary reset alone cannot account for a lost secondary signal.
+        if incomplete_head or (status == 403 and response is None and "retry-after" not in fields):
+            # A partial head can hide a longer delay. Even with complete
+            # headers, losing a 403 body can hide a secondary limit. Keep the
+            # status for write reconciliation, but block further sends.
+            delay = float("inf")
         receipt = Receipt(operation, status, attempt, throttle)
         if delay > 0:
             self._blocked_until = self.deadline.clock.now() + delay
@@ -294,5 +314,5 @@ class GitHubAPI:
             if not exchange.retryable(expected) or attempt == attempts:
                 raise exchange.receipt.error(exchange.reason)
             if delay == 0:
-                self._pause(2 ** (attempt - 1), exchange.receipt, budget)
+                self._pause(2.0 ** (attempt - 1), exchange.receipt, budget)
         raise AssertionError("unreachable")

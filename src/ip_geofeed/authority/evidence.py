@@ -25,10 +25,15 @@ class Evidence:
 
     def __init__(self, transport: Transport, asn: int) -> None:
         """Start with empty caches for this transport and origin ASN."""
-        self.transport, self.asn = transport, asn
+        self.transport, self._asn = transport, asn
         self.rdap_cache: dict[Network, Registration] = {}
         self.child_cache: dict[Span, list[Registration]] = {}
         self.rpki_cache: dict[Network, Rpki] = {}
+
+    @property
+    def asn(self) -> int:
+        """Bind the route-only RPKI cache to its original origin."""
+        return self._asn
 
     def rdap(self, query: Network, deadline: Deadline) -> Registration:
         """Read or reuse a successful RDAP result for this query."""

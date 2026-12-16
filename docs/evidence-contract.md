@@ -90,6 +90,13 @@ attribution, not independent evidence of completed queries or a byte
 mismatch. Shared URL work does not transfer a prefix's delegated role.
 Reject a foreign collector, mode or revision even if all counts and
 epochs match. The collector identity stays private to the draft.
+Reject an authority plan larger than the 1,024-prefix union limit before
+the first attempt. A publication attempt can span a currency refresh;
+committing its result requires a conclusive positive head check since
+the latest refresh. Supersession cannot legitimise historical publication
+work after an authority failure, including a reference collision. A
+confirmed stop without publication work remains valid.
+
 Publication needs full authority. A confirmed post-input supersession
 preserves the historical input and currency counts. Those counts
 cannot restore a withdrawn input diagnosis or permit recovery.
@@ -556,6 +563,19 @@ count without accepted scope. Require one assignment satisfying
 eligibility, attempts and remaining addresses together. A failed
 query cannot lend addresses to an interrupted one. If the bounded
 search cannot decide, mark unresolved claims unverified.
+
+Without shared receipts, if every named query and every possible
+additional hidden contributor can have separate attempts, resolve
+local address conflicts separately within the same search budget.
+Hidden claims must still fit eligible slots. For receiptless URL work,
+apply managed capacity to CRLF failures **within** the assignment of
+all failed fetches. Two competing CRLF claims and an HTTP failure
+dispute all three on one managed fetch. With a second evaluated,
+unmanaged fetch the HTTP failure can stand. Apply the same rule
+to LF warnings: each distinct named owner in a proposed subset needs
+a delegated-only body. An opaque LF warning can share one. Do not
+pre-remove a collectively impossible set before checking smaller
+conflicts with early failures.
 IRR support needs a managed address. It may share a leased miss
 or a managed selection, but not an owned miss or delegated selection.
 On a complete or warning query there was no interruption or leased

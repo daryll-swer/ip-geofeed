@@ -83,7 +83,12 @@ def _report(
     )
     report.finish("authority")
     report.record_discovery(1, 1)
-    complete_work(report, "feeds" if mode == "audit" else "publication", _URL)
+    if stage == "currency" and disposition != Disposition.COMPLETE:
+        # Deliberately bypass admission to test the finaliser's independent defence.
+        with patch.object(report, "_confirmed_currency", return_value=True):
+            complete_work(report, "publication", _URL)
+    else:
+        complete_work(report, "feeds" if mode == "audit" else "publication", _URL)
     return report
 
 
@@ -161,6 +166,58 @@ def _row(stage: str, severity: str, code: str, prefix: str | None = None) -> wir
 
 
 class ReceiptConsistencyTests(unittest.TestCase):
+    def test_publication_requires_positive_guard_and_unblocked_stop_history(self) -> None:
+        for result in (Disposition.WARNING, Disposition.FAILURE):
+            report, (url,) = _shared_url_report("publication", 1)
+            report.start("publication", (url,))
+            report.attempt("publication", url)
+            report.begin_currency_check()
+            report.attempt("currency", "head")
+            report.evaluate("currency", "head", result)
+            report.finish("currency")
+            before = report.snapshot()
+            with self.assertRaisesRegex(ValueError, "currency"):
+                report.evaluate("publication", url)
+            self.assertEqual(report.snapshot(), before)
+
+        report, (url,) = _shared_url_report("publication", 1)
+        report.start("publication", (url,))
+        report.attempt("publication", url)
+        report.add("authority", "failure", "managed-and-delegated-reference-collision")
+        before = report.snapshot()
+        with self.assertRaisesRegex(ValueError, "publication"):
+            report.supersede()
+        self.assertEqual(report.snapshot(), before)
+
+        stopped, _ = _shared_url_report("publication", 1)
+        stopped.add("authority", "failure", "managed-and-delegated-reference-collision")
+        stopped.supersede()
+        self.assertEqual(stopped.execution("publication").reason, StageReason.STALE_REVISION)
+        raw, _ = final_pair(stopped.snapshot())
+        self.assertEqual(decode_report(raw, "publication", wire.REVISION).outcome, "superseded")
+
+    def test_publication_commit_requires_the_replacement_guard(self) -> None:
+        for attempted, result in product(
+            (False, True), (Disposition.COMPLETE, Disposition.FAILURE)
+        ):
+            report, (url,) = _shared_url_report("publication", 1)
+            report.start("publication", (url,))
+            report.attempt("publication", url)
+            report.begin_currency_check()
+            if attempted:
+                report.attempt("currency", "head")
+            before = report.snapshot()
+            with self.assertRaisesRegex(ValueError, "currency"):
+                report.evaluate("publication", url, result)
+            self.assertEqual(report.snapshot(), before)
+            if not attempted:
+                report.attempt("currency", "head")
+            report.evaluate("currency", "head")
+            report.finish("currency")
+            report.evaluate("publication", url, result)
+            report.finish("publication")
+            self.assertEqual(report.execution("publication").work, Work(1, 1, 1))
+
     def test_failed_authority_blocks_fetch_even_if_its_diagnosis_is_rejected(self) -> None:
         variants = (
             (True, False, True, True),

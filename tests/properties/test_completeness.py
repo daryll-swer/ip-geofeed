@@ -114,7 +114,10 @@ def produce(
         report.start(stage, identities)
         for position, identity in enumerate(identities):
             report.attempt(stage, identity)
-            if stage == interrupted and position == stop:
+            # A lost guard can leave an attempted download, never a committed result.
+            if (stage == "publication" and interrupted == "currency") or (
+                stage == interrupted and position == stop
+            ):
                 break
             report.evaluate(stage, identity)
         if stage == unfinished:

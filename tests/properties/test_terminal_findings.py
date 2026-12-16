@@ -209,6 +209,74 @@ class TerminalFindingsTests(unittest.TestCase):
         client.write.assert_called_once()
         self.assertEqual(client.write.call_args.args[1]["state"], "open")
 
+    def test_supersession_cannot_restore_publication_after_authority_denial(self) -> None:
+        stale = _finding("currency", "main-revision-superseded", severity="superseded")
+        collision = _finding("authority", "managed-and-delegated-reference-collision")
+        for blocked in (False, True):
+            doc = _parser_class_frame(
+                "publication",
+                ((0, 1), (2,)) if blocked else ((0,), (1,), (2,)),
+                (2, 2) if blocked else (2, 5, 2),
+                (collision, stale) if blocked else (stale,),
+            )
+            stages = object_fields(doc["stages"])
+            stages["currency"] = wire.execution("superseded", "stale-revision", 1, 1, 1)
+            stages["publication"] = wire.execution("superseded", "stale-revision", 2, 2, 2)
+            doc["outcome"] = "superseded"
+            if blocked:
+                with self.assertRaises(ValueError):
+                    decode_report(wire.encode(doc), "publication", wire.REVISION)
+            else:
+                decoded = decode_report(wire.encode(doc), "publication", wire.REVISION)
+                self.assertEqual(decoded.outcome, "superseded")
+
+    def test_line_ending_claims_compete_with_http_for_receiptless_work(self) -> None:
+        for code, severity in (
+            ("fetched-publication-requires-crlf", "failure"),
+            ("lf-line-ending", "warning"),
+        ):
+            self.check_line_ending_capacity(code, severity)
+
+    def check_line_ending_capacity(self, code: str, severity: str) -> None:
+        http = "feed-http-status"
+        claims = (
+            _finding("feeds", code, "8.8.8.0/24", severity=severity),
+            _finding("feeds", code, "9.9.9.0/24", severity=severity),
+            _finding("feeds", http, "11.0.0.0/24"),
+        )
+        for count, capacity in ((1, 1), (2, 1), (1, 0)):
+            managed = capacity if severity == "failure" else count - capacity
+            for rows in (*permutations(claims), *((row,) for row in claims)):
+                doc = _frame("audit", (2, 2, 2), ((0, 1, 2),) * count, (3,) * count, rows)
+                object_fields(doc["discovery"])["managed_urls"] = managed
+                report = decode_report(wire.unprojectable(doc), "audit", wire.REVISION)
+                kept = {f.code for f in assess_report(report, None).findings if f.stage == "feeds"}
+                expected = {http} if count > 1 or not capacity else set()
+                if len(rows) == 1:
+                    expected = {rows[0]["code"]} if capacity or rows[0]["code"] == http else set()
+                self.assertEqual(kept, expected)
+
+    def test_local_cell_disputes_do_not_exhaust_independent_hidden_work(self) -> None:
+        for size in (1, 8, 20):
+            rows = [
+                _finding("authority", code, f"8.8.8.{i}/32", severity=severity)
+                for i in range(size)
+                for code, severity in (
+                    ("owned-reference-undiscoverable", "warning"),
+                    ("leased-reference-missing", "failure"),
+                )
+            ]
+            rows.append(_finding("authority", "delegated-reference-missing"))
+            for order in (rows, rows[::-1]):
+                doc = _frame("audit", (2,) * (size + 1), (), (), tuple(order))
+                object_fields(doc["stages"])["feeds"] = wire.execution(
+                    "skipped", "no-selected-urls", 0, 0, 0
+                )
+                report = decode_report(wire.unprojectable(doc), "audit", wire.REVISION)
+                assessment = assess_report(report, None)
+                self.assertEqual(len(assessment.terminal_disputes.incompatible), size * 2)
+                self.assertIn("delegated-reference-missing", {f.code for f in assessment.findings})
+
     def test_parser_findings_have_exact_stage_and_severity(self) -> None:
         fatal = (
             "bare-cr",

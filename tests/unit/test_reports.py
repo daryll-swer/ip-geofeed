@@ -67,6 +67,23 @@ def selection(url: str) -> Discovery:
 
 
 class ReportTests(unittest.TestCase):
+    def test_authority_limit_precedes_admission_through_both_interfaces(self) -> None:
+        prefixes = tuple(network(f"11.0.{i // 256}.{i % 256}/32") for i in range(1024))
+        oversized = (*prefixes, network("11.0.4.0/24"))
+        for direct in (False, True):
+            report = Report("audit", REVISION)
+            complete_work(report, "input")
+            before = report.snapshot()
+            if direct:
+                with self.assertRaisesRegex(ValueError, "authority"):
+                    report.start("authority", oversized)
+            else:
+                self.assertFalse(report.plan_authority(frozenset(oversized), oversized))
+            self.assertEqual(report.snapshot(), before)
+            self.assertTrue(report.plan_authority(frozenset(prefixes), prefixes))
+            report.attempt("authority", prefixes[0])
+            self.assertEqual(report.execution("authority").work, Work(1024, 1, 0))
+
     def test_readmitting_input_does_not_reuse_dependent_evidence(self) -> None:
         for mode in ("audit", "publication"):
             report = projectable_report(mode, REVISION)

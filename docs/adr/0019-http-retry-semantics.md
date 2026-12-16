@@ -48,6 +48,23 @@ not cancel the delay, even if no redirect can be followed. If socket
 cleanup also fails, preserve the original protocol error and retry
 decision. A cleanup failure alone remains an I/O error.
 
+For GitHub, retain only the cooldown fields from a complete final
+header block rejected for repeated singleton fields. Apply the
+authenticated retry policy to those fields; a malformed or repeated
+Retry-After cannot justify a shorter wait. A present GitHub remaining
+balance must be a single ASCII decimal. All-zero balances trigger
+primary handling; ambiguous balances block further sends by that
+client, including writes. With a final status but an
+unfinished or unparseable header block, retain the status for mutation
+classification and block further sends by that client. Apply the same
+block if a failed exchange loses a 403 body without an explicit
+Retry-After. This is local policy: even a future primary reset alone
+cannot rule out a longer secondary wait. This may block an ordinary
+refusal for the remaining client budget. With an explicit delay,
+including zero, still apply any longer applicable primary reset.
+A complete ordinary 403 remains a refusal, not a throttle. Do not borrow
+interim headers, accept the invalid body or replay a mutation.
+
 For overlapping delays keep the latest expiry, even if an earlier
 request ran out of time. A decimal too large to schedule is still
 a valid instruction: retain the block, do not fall back to a retry.
@@ -76,9 +93,14 @@ reuse a pending Location, so a persistent over-limit redirect can
 remain unverifiable even across a long publication window.
 These choices are local policy, not additional HTTP requirements.
 
-GitHub retains its fixed origin, reset timestamps, throttle policy
-and read budget. Malformed server instructions cannot shorten its
-wait. A write gets one attempt; use [read-back](0003-issue-reconciliation.md)
+GitHub retains its fixed origin, reset timestamps and read budget.
+Combine primary and secondary constraints independently. When both
+apply, keep the primary label but use the longest wait. Without an
+explicit Retry-After, a 429 or an explicit secondary-limit 403 body
+still imposes exponential backoff starting at 60 seconds, even with
+an expired primary reset. This conservative choice extends the
+[GitHub guidance](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api#exceeding-the-rate-limit).
+Malformed server instructions cannot shorten the wait. A write gets one attempt; use [read-back](0003-issue-reconciliation.md)
 if its outcome is uncertain. Only protocol parsing is shared.
 
 ## Verification

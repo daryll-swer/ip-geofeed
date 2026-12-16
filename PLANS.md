@@ -4,12 +4,50 @@ Read [AGENTS.md](AGENTS.md), [architecture](ARCHITECTURE.md) and the applicable 
 
 ## Semantic consistency
 
-**Verified baseline:** [#40](https://github.com/daryll-swer/ip-geofeed/pull/40#issuecomment-7755368577)
+**Earlier baseline:** [#40](https://github.com/daryll-swer/ip-geofeed/pull/40#issuecomment-7755368577)
 at `a6c6528`, tree `d9eb5f3`. PR and production validation passed
 836 tests each. Nine authority queries, seven valid observed routes,
 one matching publication and no issue mutation.
 
-### Lifecycle follow-up
+### Work boundary follow-up
+
+[PR 41 production evidence](https://github.com/daryll-swer/ip-geofeed/pull/41#issuecomment-7757933928):
+`50b11fc`, tree `5aaed85`, 848 tests. The workflow-run read failed its
+address check on attempt 1. The complete second attempt passed with
+fresh reports and no issue change. The original resolver cause is unknown.
+
+Candidate: [fix/corroborate-work-boundaries](https://github.com/daryll-swer/ip-geofeed/pulls?q=is%3Apr+head%3Afix%2Fcorroborate-work-boundaries).
+Base `50b11fc49c6ddd2e1e318f2e9f436d2cdedda6c9`. SHA-256 of
+`git diff --no-ext-diff --no-textconv --full-index 50b11fc HEAD -- src tools tests`
+(omit HEAD before commit): `990c027000d17ea1ba24438c9cbcda6c25786295328885f75ac1d69e579e7f2a`.
+
+This digest excludes Markdown. Use the branch search above to locate
+the PR once opened. Its description must record the exact head, tree and separate
+full diff digest (same command without `-- src tools tests`). These
+identifiers cannot be embedded in the commit that defines them.
+
+Seventeen new regressions pass on CPython 3.15.3. Identify them with
+`git diff -U0 50b11fc HEAD -- tests` (added `def test_` lines; omit
+`HEAD` before commit) and run
+them with the full suite below. All 21 in-memory guard changes were
+detected by these tests in an isolated local check. Guard authority
+admission, publication commitment and historical work at supersession.
+Allocate diagnostic conflicts jointly only where claims compete.
+Preserve authenticated retry constraints, reject orphan WHOIS
+continuations and bind each RPKI cache to one ASN. Check regular
+workflow inputs and count executable statements sharing docstring
+lines. GitHub cooldown handling changes; address and routing policy,
+data, workflows and dependencies do not.
+
+Run `./geofeed check` and require independent protected review of the
+exact candidate before merge. Use the linked PR for hosted results,
+tested tree and deployment evidence. Verify both Validate geofeed and
+Live geofeed checks before another release. Repeat the independent
+requirements and adversarial audits on the same accepted SHA; the
+previous audits identified the cases above.
+Avoid rerunning stale revisions: main live jobs share a cancellation group.
+
+### Lifecycle follow-up (historical)
 
 Candidate: [fix/verified-obligation-lifecycle](https://github.com/daryll-swer/ip-geofeed/pulls?q=is%3Apr+head%3Afix%2Fverified-obligation-lifecycle).
 Base `a6c6528d673f7bea08b9999fd8798b4e70b88b1d`. SHA-256 of
@@ -26,11 +64,7 @@ Twelve focused regressions pass on CPython 3.15.3:
 [scan errors](tests/unit/test_runtime.py). No changes to feed data,
 workflows, dependencies or network policy.
 
-Require strict checks and protected review before merge. Check the
-linked branch's PR for the exact tested tree, hosted results and
-deployment evidence. Verify production before another release. Repeat
-both independent audits on the same accepted revision; earlier
-results cannot certify a changed tree.
+This candidate was released in PR 41. See the production evidence above.
 
 ### Publisher context
 

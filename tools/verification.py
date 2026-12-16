@@ -302,7 +302,12 @@ def _scan_secrets() -> bool:
 def _quality_commands() -> dict[str, list[str]]:
     targets = ["src", "tools", "tests"]
     directory = ROOT / ".github" / "workflows"
-    workflows = sorted(str(path) for ext in ("*.yml", "*.yaml") for path in directory.glob(ext))
+    if directory.resolve() != directory:
+        raise ValueError("workflow directory must be inside the checkout")
+    paths = sorted(path for ext in ("*.yml", "*.yaml") for path in directory.glob(ext))
+    if any(path.is_symlink() or not path.is_file() for path in paths):
+        raise ValueError("workflow inputs must be regular files")
+    workflows = [str(path) for path in paths]
     if not workflows:
         raise ValueError("no workflow files for actionlint")
     return {

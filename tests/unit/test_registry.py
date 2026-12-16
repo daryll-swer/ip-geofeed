@@ -35,6 +35,42 @@ from tests.support.fixtures import (
 
 
 class RegistryTests(unittest.TestCase):
+    def test_rpki_cache_belongs_to_one_origin(self) -> None:
+        route = network("11.0.0.0/24")
+        deadline = Timer().deadline
+        first = Evidence(Mock(), 64512)
+        second = Evidence(Mock(), 64513)
+        records = (Rpki("valid", (Vrp(route, 64512, 24),)), Rpki("invalid-asn", ()))
+        with patch("ip_geofeed.authority.evidence.fetch_rpki", side_effect=records) as fetch:
+            self.assertEqual(first.rpki(route, deadline), "valid")
+            with self.assertRaises(AttributeError):
+                object.__setattr__(first, "asn", 64513)
+            self.assertEqual(first.rpki(route, deadline), "valid")
+            self.assertEqual(second.rpki(route, deadline), "invalid-asn")
+            self.assertEqual([call.args[1] for call in fetch.call_args_list], [64512, 64513])
+
+    def test_orphan_whois_continuations_cannot_cache_an_empty_child_query(self) -> None:
+        prefix = network("8.8.8.0/24")
+        parent = reg(str(prefix))
+        transport = Mock()
+        evidence = Evidence(transport, 64512)
+        empty = "% APNIC\n% ERROR:101: no entries found\n"
+        child = "inetnum: 8.8.8.0 - 8.8.8.63\n"
+        with (
+            patch.object(evidence, "rdap", return_value=parent),
+            patch("ip_geofeed.authority.evidence.covering_ranges", return_value=[parent]),
+        ):
+            for marker in ("+", "\t", " "):
+                transport.whois.return_value = empty + marker + child
+                with self.assertRaisesRegex(FetchError, "malformed-whois-response"):
+                    evidence.ranges(prefix, Timer().deadline)
+                self.assertFalse(evidence.child_cache)
+            transport.whois.return_value = (
+                "% APNIC\n" + child + "x-note: one\n+two\nsource: APNIC\n"
+            )
+            found, _ = evidence.ranges(prefix, Timer().deadline)
+            self.assertEqual(len(found), 2)
+
     def test_typed_child_queries_never_treat_untyped_apnic_objects_as_empty(self) -> None:
         for parent, record in (
             ("8.8.8.0/24", "inetnum: 8.8.8.0 - 8.8.8.63"),
