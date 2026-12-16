@@ -59,12 +59,17 @@ From the root, after [setup](README.md#1-start-from-the-current-publication)
 and confirming that `origin/main` is the actual base:
 
 ```sh
-./geofeed validate
+./geofeed validate --check
 ./geofeed compare --base-revision="$(git rev-parse origin/main)"
 ./geofeed check
 git diff --check
 git diff --cached --check
 ```
+
+Plain `./geofeed validate` can rewrite the local CSV. Use it only for an
+authorised data edit, before staging. Inspect the byte diff afterwards.
+Use `--check` for CI, reviews and engineering changes. Neither validation
+mode verifies real-world city names, postal codes or geographic intent.
 
 For focused runs use `./geofeed test unit properties acceptance` or select
 a subset. A focused run does not replace `check`. Inspect the public diff

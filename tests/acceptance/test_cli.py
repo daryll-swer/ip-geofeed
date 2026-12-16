@@ -3,6 +3,7 @@
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -23,6 +24,7 @@ POLICY = b'{"version":1,"delegations":[],"https_ports":[]}'
 class CliTests(unittest.TestCase):
     def setUp(self) -> None:
         self.work = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="geofeed cli ")))
+        self.launcher = CLI
         self.candidate = self.work / "geofeed.csv"
         self.candidate.write_bytes(CANDIDATE)
         self.base = self.work / "historical feed.csv"
@@ -31,16 +33,126 @@ class CliTests(unittest.TestCase):
     def cli(
         self, *argv: str | Path, env: dict[str, str] | None = None
     ) -> subprocess.CompletedProcess[str]:
+        # A hosted runner must still be able to exercise the local editor's workflow.
+        local = os.environ.copy()
+        local.pop("CI", None)
+        local.pop("GITHUB_ACTIONS", None)
         # Run the actual checkout launcher by absolute path, from the input directory.
         return subprocess.run(  # noqa: S603
-            [str(CLI), *map(str, argv)],
+            [str(self.launcher), *map(str, argv)],
             cwd=self.work,
-            env=env,
+            env=local | (env or {}),
             capture_output=True,
             encoding="utf-8",
             check=False,
             timeout=35,
         )
+
+    def managed_checkout(self) -> None:
+        # Give the real launcher its own root so a repair cannot touch the published CSV.
+        self.launcher = self.work / "geofeed"
+        shutil.copy(CLI, self.launcher)
+        shutil.copytree(CLI.parent / "src", self.work / "src", symlinks=True)
+        shutil.copy(CLI.parent / ".python-version", self.work)
+        (self.work / ".tooling").symlink_to(CLI.parent / ".tooling", target_is_directory=True)
+        (self.work / "geofeed-policy.json").write_bytes(POLICY)
+
+    def test_local_repair_preserves_records_and_leaves_clean_file_untouched(self) -> None:
+        self.managed_checkout()
+        comment = b"# keep this spacing  "
+        row = b'192.0.2.0/24, in , IN-KA ,"Bengaluru",0007'
+        other = "2001:db8::/48,FR,,Nîmes,".encode()
+        raw = b"\xef\xbb\xbf" + comment + b"\n\r\n" + row + b"\n" + other
+        expected = b"\r\n".join([comment, b"", row, other, b""])
+        self.candidate.write_bytes(raw)
+        self.candidate.chmod(0o640)
+        self.assertEqual(self.cli("validate", "--check").returncode, 1)
+        self.assertEqual(self.candidate.read_bytes(), raw)
+        repaired = self.cli("validate")
+        self.assertEqual(repaired.returncode, 0, repaired.stderr)
+        self.assertIn("FIXED:", repaired.stdout)
+        self.assertEqual(self.candidate.read_bytes(), expected)
+        before = self.candidate.stat()
+        self.assertEqual(before.st_mode & 0o777, 0o640)
+        for args in (("validate",), ("validate", "--check")):
+            result = self.cli(*args)
+            self.assertEqual(result.returncode, 0)
+            self.assertNotIn("FIXED:", result.stdout)
+            self.assertEqual(self.candidate.read_bytes(), expected)
+            after = self.candidate.stat()
+            self.assertEqual(after.st_ino, before.st_ino)
+            self.assertEqual(after.st_mtime_ns, before.st_mtime_ns)
+
+    def test_repair_belongs_only_to_plain_local_validation(self) -> None:
+        self.candidate.write_bytes(CANDIDATE[:-2])
+        self.assertEqual(self.cli("validate").returncode, 0)  # External input, as before.
+        self.assertEqual(self.cli("validate", "--check").returncode, 1)
+        self.assertEqual(self.candidate.read_bytes(), CANDIDATE[:-2])
+        raw = CANDIDATE.replace(b"\r\n", b"\n")
+        self.candidate.write_bytes(raw)
+        self.assertEqual(self.cli("validate").returncode, 1)  # Outside the checkout.
+        self.managed_checkout()
+        for args, env in (
+            (("validate", "geofeed.csv"), {}),
+            (("validate", "--policy", "geofeed-policy.json"), {}),
+            (("compare", "--base", "geofeed.csv"), {}),
+            (("validate",), {"CI": "true"}),
+            (("validate",), {"GITHUB_ACTIONS": "true"}),
+            (("validate",), {"CI": ""}),
+            (("validate",), {"GITHUB_ACTIONS": ""}),
+        ):
+            with self.subTest(args=args, env=env):
+                result = self.cli(*args, env=env)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(self.candidate.read_bytes(), raw)
+
+    def test_check_rejects_each_unrepaired_format_and_local_validation_keeps_warnings(self) -> None:
+        self.managed_checkout()
+        canonical = b"192.0.2.0/24,IN\r\n"
+        for raw in (b"\xef\xbb\xbf" + canonical, canonical[:-2] + b"\n", canonical[:-2]):
+            with self.subTest(raw=raw):
+                self.candidate.write_bytes(raw)
+                self.assertEqual(self.cli("validate", "--check").returncode, 1)
+                self.assertEqual(self.candidate.read_bytes(), raw)
+                repaired = self.cli("validate")
+                self.assertEqual(repaired.returncode, 0, repaired.stderr)
+                self.assertIn("omitted-fields", repaired.stdout)
+                self.assertEqual(self.candidate.read_bytes(), canonical)
+
+    def test_invalid_data_or_policy_never_causes_a_partial_rewrite(self) -> None:
+        self.managed_checkout()
+        invalid_inputs = (
+            b"\xef\xbb\xbf\xef\xbb\xbf" + CANDIDATE,
+            b"# private\xff\n" + CANDIDATE,
+            b"192.0.2.0/24,,,,\r\r\n",
+            b'192.0.2.0/24,IN,,bad"quote,\n',
+            b"192.0.2.0/24,IN,US-CA,,\n",
+            b"192.0.2.0/24,,,,\n" * 2,
+            "".join(f"2001:db8::{i:x}/128,,,,\n" for i in range(1025)).encode("ascii"),
+        )
+        for case, raw in enumerate(invalid_inputs):
+            with self.subTest(case=case):
+                self.candidate.write_bytes(raw)
+                self.assertEqual(self.cli("validate").returncode, 1)
+                self.assertEqual(self.candidate.read_bytes(), raw)
+        (self.work / "geofeed-policy.json").write_bytes(b"{}")
+        self.candidate.write_bytes(CANDIDATE[:-2])
+        self.assertEqual(self.cli("validate").returncode, 1)
+        self.assertEqual(self.candidate.read_bytes(), CANDIDATE[:-2])
+
+    def test_bare_validation_does_not_replace_linked_files(self) -> None:
+        self.managed_checkout()
+        raw = CANDIDATE[:-2]
+        self.base.write_bytes(raw)
+        self.candidate.unlink()
+        self.candidate.symlink_to(self.base)
+        self.assertEqual(self.cli("validate").returncode, 1)
+        self.assertTrue(self.candidate.is_symlink())
+        self.candidate.unlink()
+        self.candidate.hardlink_to(self.base)
+        self.assertEqual(self.cli("validate").returncode, 1)
+        self.assertTrue(self.candidate.samefile(self.base))
+        self.assertEqual(self.base.read_bytes(), raw)
 
     def fake_git(
         self,

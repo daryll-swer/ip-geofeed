@@ -6,6 +6,7 @@ import re
 import stat
 import subprocess
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 from ip_geofeed.domain.common import BODY_LIMIT, InputError, load_json, object_fields
 from ip_geofeed.results import SHA
@@ -18,6 +19,10 @@ POLICY_LIMIT = 65536
 
 def read_bounded(path: Path, limit: int = BODY_LIMIT) -> bytes:
     """Read a complete regular file; do not follow a symlink at the input name."""
+    return _read_bounded(path, limit)[0]
+
+
+def _read_bounded(path: Path, limit: int) -> tuple[bytes, os.stat_result]:
     # A FIFO must not block open before the descriptor's type can be checked.
     fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_NOCTTY)
     try:
@@ -33,7 +38,65 @@ def read_bounded(path: Path, limit: int = BODY_LIMIT) -> bytes:
     # The descriptor's reported size is not authoritative for a growing file.
     if len(raw) > limit:
         raise InputError("input-size-limit", severity="incomplete")
-    return raw
+    return raw, info
+
+
+def _source_version(info: os.stat_result) -> tuple[int, ...]:
+    # Exclude access time: reading the feed can change it.
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_mode,
+        info.st_uid,
+        info.st_gid,
+        info.st_nlink,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
+
+
+def read_repair_source(path: Path) -> tuple[bytes, os.stat_result]:
+    """Snapshot a single-link regular feed, with metadata from its read descriptor."""
+    raw, info = _read_bounded(path, BODY_LIMIT)
+    if info.st_nlink != 1:
+        raise InputError("format-repair-requires-single-link")
+    if _source_version(path.lstat()) != _source_version(info):
+        raise InputError("format-repair-source-changed")
+    return raw, info
+
+
+def replace_repair_source(
+    path: Path, original: bytes, info: os.stat_result, repaired: bytes
+) -> None:
+    """Atomically install validated bytes if the source still matches its snapshot."""
+    mode = stat.S_IMODE(info.st_mode)
+    if mode & ~0o777:
+        raise InputError("format-repair-requires-ordinary-permissions")
+    if not mode & stat.S_IWUSR:
+        raise InputError("format-repair-source-read-only")
+    temporary: Path | None = None
+    try:
+        with NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as handle:
+            temporary = Path(handle.name)
+            fd = handle.fileno()
+            created = os.fstat(fd)
+            if (created.st_uid, created.st_gid) != (info.st_uid, info.st_gid):
+                raise InputError("format-repair-ownership-mismatch")
+            handle.write(repaired)
+            handle.flush()
+            os.fchmod(fd, mode)
+            os.fsync(fd)
+
+        # Check the source after staging the new bytes, just before the rename.
+        current, current_info = read_repair_source(path)
+        if _source_version(current_info) != _source_version(info) or current != original:
+            raise InputError("format-repair-source-changed")
+        os.replace(temporary, path)
+        temporary = None
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def load_policy(path: Path) -> None:

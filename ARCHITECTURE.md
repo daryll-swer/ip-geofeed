@@ -17,7 +17,7 @@ run without site packages. The CSV reader needs pinned ISO data.
 | Entry point | Owner and data flow |
 | --- | --- |
 | `bootstrap`, `test`, `check` | [Bootstrap](tools/bootstrap.py) installs pinned tools locally. [Verification](tools/verification.py) runs standard unittest discovery with offline guards, strict quality checks and a limited secret scan. |
-| `validate`, `compare` | [Feed](src/ip_geofeed/feed/) reads bounded files, validates policy and CSV, and optionally compares canonical rows with a historical file or Git blob. |
+| `validate`, `compare` | [Feed](src/ip_geofeed/feed/) validates bounded inputs. Only plain local `validate` can repair the working CSV. Comparison with a historical file or Git blob is read-only. |
 | `audit`, `verify-publication` | [Live entry](src/ip_geofeed/live.py) checks accepted inputs before creating transport. [Audit](src/ip_geofeed/audit.py) and [publication](src/ip_geofeed/publication.py) own the loops that count actual work. |
 | `ci-live` | [Workflow adapter](tools/live_checks.py) constrains a child process, verifies its output and binds the GitHub run and attempt. |
 | `reconcile-issue` | [Issue writer](src/ip_geofeed/github/issues.py) checks current evidence and reconciles the one bot-owned issue. Never run it as a local experiment. |
@@ -30,6 +30,29 @@ report severity. [Domain primitives](src/ip_geofeed/domain/) have no
 workflow dependency. [Results](src/ip_geofeed/results.py) perform no I/O.
 The [GitHub layer](src/ip_geofeed/github/) consumes results, not registry
 objects or downloaded bodies. See [the workflows](.github/workflows/).
+
+## Local file repairs
+
+The [offline CLI](src/ip_geofeed/feed/comparison.py) owns the only
+repair path: bare `validate` at the checkout root outside CI. A leading
+UTF-8 BOM, LF separators and a missing final CRLF are byte-level changes.
+Do not serialise parsed rows back to CSV: that would lose comments,
+spacing and original field text. Check policy, syntax and admission
+before replacing the file. Never edit Git's index.
+
+The [file helpers](src/ip_geofeed/feed/files.py) stage bytes beside the
+original and recheck file identity, content and metadata before an atomic
+rename. Preserve ordinary permissions. Refuse links, a read-only source
+that needs repair or an observed conflicting edit. This assumes a trusted
+local checkout with a single writer; it does not lock out an editor saving
+between the last check and the rename.
+
+[Required validation](.github/workflows/validate.yml) uses
+`validate --check` so that CI inspects the submitted bytes. It must
+also reject a missing final terminator. Keep that rule local to
+validation, not the shared parser: history and downloaded files are
+evidence, never repair targets. Test changes through the launcher in
+a disposable checkout, including failure and no-op cases.
 
 ## What counts as checked?
 
