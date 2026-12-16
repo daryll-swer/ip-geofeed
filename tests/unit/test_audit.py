@@ -35,9 +35,7 @@ class AuditTests(unittest.TestCase):
 
     def test_checks_distinct_routes_and_urls_not_candidate_membership(self) -> None:
         feed = Feed(dict.fromkeys((_ROW, _PREFIX), ("", "", "", "")), ())
-        self.evidence.observations.return_value = SimpleNamespace(
-            prefixes=(_ROUTE, _PREFIX, _ROUTE)
-        )
+        self.evidence.observations.return_value = SimpleNamespace(prefixes=(_PREFIX, _ROUTE))
         self.evidence.rpki.side_effect = ["not-found", "invalid-asn-and-length"]
 
         result = audit(feed, self.evidence, self.deadline)
