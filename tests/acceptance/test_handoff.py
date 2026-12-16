@@ -80,7 +80,6 @@ class HandoffTests(PublisherFixture):
             ):
                 source = evidence.return_value
                 source.transport = transport.return_value
-                source.transport.ports = frozenset()
                 source.transport.get.return_value = Response(200, body, {}, url)
                 source.ranges.side_effect = ranges
                 source.as_registrant.return_value = "OWNER"

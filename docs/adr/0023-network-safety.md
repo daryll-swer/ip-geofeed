@@ -8,6 +8,10 @@ isolation and total deadlines.
 
 ## Registration and leases
 
+- APNIC is the supported registry for this operator, not a geographic
+  constraint or an RFC requirement. Other registries need separate
+  review of discovery, identity and lease evidence. Do not infer the
+  registry from where an address is used or from the route collector.
 - Select APNIC registration with RDAP and WHOIS for each overlapping
   range. Prefer the most specific applicable reference. Missing RDAP
   links can permit WHOIS fallback; contradictory or malformed evidence
@@ -26,6 +30,11 @@ isolation and total deadlines.
 
 ## Transport and publication
 
+- Accept only HTTPS with port 443, implicit or explicit. Reject other
+  ports before connecting, including on redirects. An unsafe child URL
+  is not a missing reference: do not substitute a parent. There is no
+  port override in the transport. The policy retains `https_ports: []`
+  and rejects non-empty settings. APNIC WHOIS uses TCP port 43.
 - Validate HTTPS hosts and addresses on every hop. Reject non-public
   answers before connection; dial a validated numeric address with the
   original TLS hostname and certificate verification. If socket creation

@@ -24,7 +24,6 @@ class AuditTests(unittest.TestCase):
     def setUp(self) -> None:
         self.evidence = Mock(spec=Evidence)
         self.evidence.transport = Mock(spec=Transport)
-        self.evidence.transport.ports = frozenset()
         self.evidence.as_registrant.return_value = "OWNER"
         self.evidence.observations.return_value = SimpleNamespace(prefixes=())
         owned = Registration(Span.of(_PREFIX), "OWNER", (_URL,))

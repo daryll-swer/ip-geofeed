@@ -103,7 +103,6 @@ class RegistryRouteEdgeTests(unittest.TestCase):
 
 def audit_route(timer: Timer, route: Network, validation_reply: Response) -> Result:
     transport = Mock()
-    transport.ports = frozenset()
     transport.get.side_effect = [
         ripe(
             "bgp-state",
@@ -133,7 +132,6 @@ class RoutingCorroborationTests(unittest.TestCase):
         self.evidence = Evidence(self.transport, ASN)
 
     def test_ris_snapshot_limit_bounds_the_produced_rpki_scope(self) -> None:
-        self.transport.ports = frozenset()
         body = b"8.8.8.0/24,,,,\r\n"
         registration = Registration(Span.of(V4), "OWNER", (URL,))
         source = Mock(wraps=self.evidence)

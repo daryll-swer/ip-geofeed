@@ -166,9 +166,8 @@ def _pause_retry_after(delay: float, budget: Deadline) -> None:
 class Transport:
     """Use one verified TLS context and explicit budgets for network exchanges."""
 
-    def __init__(self, ports: frozenset[tuple[str, int]] = frozenset()) -> None:
-        """Load trust roots and record the reviewed HTTPS port exceptions."""
-        self.ports = ports
+    def __init__(self) -> None:
+        """Load trust roots for HTTPS exchanges."""
         self._public_not_before: dict[str, float] = {}
         # Unlike create_default_context, this never uses SSLKEYLOGFILE.
         self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -314,7 +313,7 @@ class Transport:
     ) -> Response:
         """Fetch HTTPS with bounded retries, per-hop validation and no conditional reuse."""
         request_headers = {"Cache-Control": "no-cache"} if fresh else {}
-        selected = url_target(url, self.ports)
+        selected = url_target(url)
 
         def operation(attempt: Deadline, attempts: _Attempts) -> Response:
             target = selected
@@ -334,7 +333,7 @@ class Transport:
                     # the responder's delay. Never constrain the destination.
                     self._remember_public_wait(target.url, not_before)
                     self._remember_public_wait(selected.url, not_before)
-                following = url_target(_redirect_url(target, result, hop, fixed=fixed), self.ports)
+                following = url_target(_redirect_url(target, result, hop, fixed=fixed))
                 if following.url in seen:
                     raise FetchError("redirect-cycle")
                 attempt = self._wait_redirect(not_before, attempt, attempts)

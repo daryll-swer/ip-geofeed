@@ -106,9 +106,9 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 1)
                 self.assertEqual(self.candidate.read_bytes(), raw)
 
-    def test_check_rejects_each_unrepaired_format_and_local_validation_keeps_warnings(self) -> None:
+    def test_check_rejects_each_format_that_local_validation_repairs(self) -> None:
         self.managed_checkout()
-        canonical = b"192.0.2.0/24,IN\r\n"
+        canonical = b"192.0.2.0/24,IN,,,\r\n"
         for raw in (b"\xef\xbb\xbf" + canonical, canonical[:-2] + b"\n", canonical[:-2]):
             with self.subTest(raw=raw):
                 self.candidate.write_bytes(raw)
@@ -116,8 +116,43 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(self.candidate.read_bytes(), raw)
                 repaired = self.cli("validate")
                 self.assertEqual(repaired.returncode, 0, repaired.stderr)
-                self.assertIn("omitted-fields", repaired.stdout)
+                self.assertIn("FIXED:", repaired.stdout)
                 self.assertEqual(self.candidate.read_bytes(), canonical)
+
+    def test_publication_rejects_row_warnings_before_any_repair(self) -> None:
+        self.managed_checkout()
+        cases = (
+            ("omitted-fields", b"192.0.2.0/24,IN"),
+            ("extra-fields-ignored", b"192.0.2.0/24,IN,,,,extra"),
+            ("legacy-blank-country", b"192.0.2.0/24,ZZ,,,"),
+            ("noncanonical-ipv6", b"2001:0db8::/32,,,,"),
+            ("comma-in-locality", b'192.0.2.0/24,IN,,"A,B",'),
+        )
+        for code, row in cases:
+            canonical = b"# comment\r\n" + CANDIDATE + row + b"\r\n"
+            needs_repair = b"\xef\xbb\xbf" + canonical.replace(b"\r\n", b"\n").rstrip(b"\n")
+            for args, raw in (((), canonical), (("--check",), canonical), ((), needs_repair)):
+                with self.subTest(code=code, args=args, repair=raw == needs_repair):
+                    self.candidate.write_bytes(raw)
+                    before = self.candidate.stat()
+                    result = self.cli("validate", *args)
+                    self.assertEqual((result.returncode, result.stdout), (1, ""))
+                    self.assertIn(f"ERROR: line 3: {code}\n", result.stderr)
+                    self.assertGreaterEqual(len(result.stderr.splitlines()), 3)
+                    self.assertIn("No changes written.", result.stderr)
+                    self.assertNotIn(row.decode(), result.stderr)
+                    self.assertEqual(self.candidate.read_bytes(), raw)
+                    self.assertEqual(self.candidate.stat().st_ino, before.st_ino)
+
+    def test_comparison_remains_advisory_for_omitted_fields(self) -> None:
+        raw = b"192.0.2.0/24,IN\r\n"
+        self.candidate.write_bytes(raw)
+        self.base.write_bytes(b"192.0.2.0/24,IN,,,0007,extension\n")
+        result = self.cli("compare", "--base", self.base)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertIn("WARNING: omitted-fields (line 1)", result.stdout)
+        self.assertEqual(json.loads(result.stdout.splitlines()[0])["before"][-1], "0007")
+        self.assertEqual(self.candidate.read_bytes(), raw)
 
     def test_invalid_data_or_policy_never_causes_a_partial_rewrite(self) -> None:
         self.managed_checkout()

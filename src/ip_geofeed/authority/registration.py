@@ -181,14 +181,14 @@ def child_ranges(envelope: Span, transport: Transport, deadline: Deadline) -> li
     return children
 
 
-def _reference(reg: Registration, transport: Transport) -> str | None:
-    urls = {url_target(value, transport.ports).url for value in reg.urls}
+def _reference(reg: Registration) -> str | None:
+    urls = {url_target(value).url for value in reg.urls}
     if len(urls) > 1:
         raise FetchError("ambiguous-registry-reference")
     return next(iter(urls), None)
 
 
-def _whois_reference(local: list[Registration], transport: Transport) -> str | None:
+def _whois_reference(local: list[Registration]) -> str | None:
     if not local:
         return None
     dates = [row.updated for row in local if row.updated is not None]
@@ -196,21 +196,19 @@ def _whois_reference(local: list[Registration], transport: Transport) -> str | N
     # When order is unknown, absence must agree just like any other reference.
     newest = max(dates) if len(dates) == len(local) else None
     applicable = [row for row in local if newest is None or row.updated == newest]
-    choices = {_reference(row, transport) for row in applicable}
+    choices = {_reference(row) for row in applicable}
     if len(choices) > 1:
         raise FetchError("ambiguous-registry-reference")
     return next(iter(choices))
 
 
-def merge_reference(
-    remote: Registration, local: list[Registration], transport: Transport
-) -> str | None:
+def merge_reference(remote: Registration, local: list[Registration]) -> str | None:
     """Select a reference only if equal-range RDAP and WHOIS evidence agrees."""
     identities = {row.registrant for row in local if row.registrant is not None}
     if len(identities) > 1 or (identities and remote.registrant not in identities):
         raise FetchError("rdap-whois-registrant-conflict")
-    remote_ref = _reference(remote, transport)
-    local_ref = _whois_reference(local, transport)
+    remote_ref = _reference(remote)
+    local_ref = _whois_reference(local)
     if remote_ref and local_ref and remote_ref != local_ref:
         raise FetchError("rdap-whois-reference-conflict")
     if local_ref and not remote_ref and not remote.registrant:

@@ -206,11 +206,10 @@ class TransportTests(unittest.TestCase):
                 connect.assert_called_once()
                 sock.sendall.assert_called_once()
 
-    def test_rejects_credentials_special_ranges_and_ports_before_dial(self) -> None:
+    def test_url_target_rejects_insecure_urls_credentials_and_special_ranges(self) -> None:
         for url in (
             "http://example.org/feed",
             "https://user:secret@example.org/feed",
-            "https://example.org:8443/",
             "https://127.0.0.1/",
             "https://169.254.169.254/",
             "https://100.64.0.1/",
@@ -227,9 +226,35 @@ class TransportTests(unittest.TestCase):
             with self.subTest(url=url), self.assertRaises(FetchError):
                 url_target(url)
         self.assertEqual(url_target("https://[2606:4700::1111]/").host, "2606:4700::1111")
+
+    def test_direct_https_rejects_non_default_ports_before_dial(self) -> None:
+        client = Transport()
+        with patch("ip_geofeed.networking.transport.dial") as connect:
+            for port in (0, 80, 8443, 65535):
+                with self.subTest(port=port):
+                    with self.assertRaises(FetchError) as caught:
+                        client.get(f"https://first.example:{port}/feed", Timer().deadline)
+                    self.assertEqual(caught.exception.code, "unapproved-https-port")
+                    self.assertFalse(caught.exception.transient)
+            connect.assert_not_called()
+
+    def test_explicit_https_443_is_canonical_on_direct_requests_and_redirects(self) -> None:
+        direct = "https://first.example:443/feed"
+        redirect = "https://second.example:443/feed"
+        first, second = redirect_wire(redirect), feed_wire()
+        client = Transport()
+
+        self.assertEqual(url_target(direct), url_target(A_FEED))
+        with patch("ip_geofeed.networking.transport.dial", side_effect=[first, second]) as connect:
+            result = client.get(direct, Timer().deadline)
+
+        self.assertEqual((result.url, result.body), (B_FEED, FEED))
         self.assertEqual(
-            url_target("https://example.org:8443/", frozenset({("example.org", 8443)})).port, 8443
+            [entry.args[:2] for entry in connect.call_args_list],
+            [("first.example", 443), ("second.example", 443)],
         )
+        self.assertIn(b"\r\nHost: first.example\r\n", first.sendall.call_args.args[0])
+        self.assertIn(b"\r\nHost: second.example\r\n", second.sendall.call_args.args[0])
 
     def test_rejects_mixed_dns_answers_before_any_connection(self) -> None:
         answers = [
