@@ -1,6 +1,5 @@
 """Forward bounded geofeed reports from the unprivileged GitHub Actions job."""
 
-import json
 import os
 import selectors
 import signal
@@ -11,63 +10,39 @@ import time
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import FrameType
 from typing import Literal
 
-from ip_geofeed.domain.obligations import InputObligations
-from ip_geofeed.domain.observations import EvaluationWindow
-from ip_geofeed.domain.reports import (
-    MAX_REPORT_CHARS,
-    PUBLICATION_WINDOW,
-    REPORT_EXIT,
-    SHA,
-    Report,
-    RunBinding,
-    StageReason,
-    StageState,
-)
-from ip_geofeed.evidence.corroboration import ScopeProblem
-from ip_geofeed.evidence.decoding import DecodedReport, decode_report
-from ip_geofeed.evidence.encoding import finalise_report
-from ip_geofeed.evidence.validation import ReportAssessment, assess_report
-from ip_geofeed.geofeed.scope import matches_working_inputs, revision_obligations
-from ip_geofeed.github.client import ApiError, Operation, Receipt
+from ip_geofeed.github.client import ApiError
 from ip_geofeed.github.currency import (
     PUBLICATION_REPOSITORY,
     TRUSTED_EVENTS,
     MainRefReader,
-    repository_name,
     workflow_binding,
 )
 from ip_geofeed.github.ref_channel import (
-    BEFORE_SWEEP,
     CHECK,
     CURRENT,
-    DISCOVER,
     END_ENV,
     FD_ENV,
     FINAL,
-    POLL,
-    START_SWEEP,
     SUPERSEDED,
     UNAVAILABLE,
 )
-from ip_geofeed.github.reporting import render_issue_lines, render_report_details
 from ip_geofeed.networking.deadlines import Clock, Deadline, FetchError
 from ip_geofeed.networking.transport import Transport, validate_github_token
+from ip_geofeed.results import MAX_BYTES, PUBLICATION_WINDOW, SHA, Result, decode, encode
 from ip_geofeed.runtime import ROOT
 
 type Mode = Literal["audit", "publication"]
 
 COMMANDS: dict[Mode, str] = {"audit": "audit", "publication": "verify-publication"}
-# Leave time for startup and cleanup within the 140-minute live job.
+# Leave time for startup and cleanup within each job's timeout.
 CHECK_SECONDS: dict[Mode, float] = {"audit": 16 * 60, "publication": 121 * 60}
 REAP_SECONDS = 2
-AUDIT_CLOCK_SKEW = timedelta(seconds=2)
+
 _REF_ENV = "GH_REF_TOKEN"
-_IDLE_RECEIPT = Receipt(Operation.MAIN_REF, None, 0)
 _REF_CODES = {
     "github-http-status",
     "github-backoff-budget-exceeded",
@@ -90,16 +65,6 @@ _REF_CODES = {
 
 class _Cancelled(Exception):
     """The parent must abort and reap any running child."""
-
-
-class _ScopeError(ValueError):
-    def __init__(
-        self, code: ScopeProblem, assessment: ReportAssessment, obligations: InputObligations | None
-    ) -> None:
-        super().__init__(code)
-        self.code = code
-        self.assessment = assessment
-        self.obligations = obligations
 
 
 @dataclass
@@ -128,72 +93,6 @@ def _cancellation() -> Iterator[_Cancellation]:
         yield cancel
 
 
-@dataclass(frozen=True, slots=True)
-class _Handoff:
-    line: str
-    log_problem: str | None = None
-
-
-def _validated_report(
-    raw: bytes,
-    mode: Mode,
-    revision: str,
-    status: int,
-    *,
-    obligations: InputObligations | None,
-    audit_window: EvaluationWindow | None = None,
-    session: _ReferenceSession | None = None,
-    run: RunBinding | None = None,
-) -> _Handoff:
-    if not 1 < len(raw) <= MAX_REPORT_CHARS + 1 or not raw.endswith(b"\n"):
-        raise ValueError
-    line = raw[:-1].decode("ascii")
-    # The producer emits compact JSON with no spaces in its field values.
-    if not line.isprintable() or " " in line:
-        raise ValueError
-    report = decode_report(line, mode, revision)
-    if REPORT_EXIT[report.outcome] != status:
-        raise ValueError
-    if report.observations is not None and (
-        audit_window is None
-        or not audit_window.includes(report.observations.evaluated_at, skew=AUDIT_CLOCK_SKEW)
-    ):
-        raise ValueError
-    if session is not None:
-        session.verify(status, report)
-    assessment = assess_report(report, obligations)
-    if assessment.scope_problem is not None and status == 0 and assessment.terminal_problem is None:
-        raise _ScopeError(assessment.scope_problem, assessment, obligations)
-    log_problem = (
-        assessment.route_problem
-        or assessment.terminal_problem
-        or assessment.scope_problem
-        or assessment.publication_notice
-    )
-    if log_problem is not None:
-        # Forward structurally valid negative evidence for independent
-        # qualification by the publisher; never forward a disputed success.
-        for finding in render_issue_lines(assessment, mode):
-            _stderr(finding)
-        if status == 0:
-            raise ValueError
-    return _Handoff(_stamp(line, run), log_problem)
-
-
-def _stamp(line: str, run: RunBinding | None) -> str:
-    if run is None:
-        return line
-    stamp = json.dumps({"id": run.id, "attempt": run.attempt}, separators=(",", ":"))
-    bound = f'{line[:-1]},"run":{stamp}}}'
-    if len(bound) > MAX_REPORT_CHARS:
-        raise ValueError
-    return bound
-
-
-def _wall_utc() -> datetime:
-    return datetime.now(UTC)
-
-
 def _remaining(deadline: float) -> float:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
@@ -212,108 +111,41 @@ class _ReferenceSession:
     final_accepted: bool = False
     terminal: bytes | None = None
     rejected: bool = False
-    discoveries: int = 0
-    sweep_polls: int = 0
-    waiting_to_start: bool = False
 
     def serve(self, channel: socket.socket) -> bool:
-        """Serve one selected request; close the channel on EOF or terminal results."""
-        try:
-            request = channel.recv(2)
-            if not request:
-                return False
-            if not self._allows(request):
-                self.rejected = True
-                _stderr(_IDLE_RECEIPT.message("main-reference-ipc-invalid"))
-                return False
-            if request == START_SWEEP:
-                channel.sendall(CURRENT)
-                self.waiting_to_start = False
-                self.sweep_polls = 1
-                return True
-            try:
-                answer = CURRENT if self.reader.current() else SUPERSEDED
-            except ApiError as exc:
-                code = (
-                    exc.reason if exc.reason in _REF_CODES else "main-reference-request-unavailable"
-                )
-                _stderr(exc.receipt.message(code))
-                answer = UNAVAILABLE
-            if answer != CURRENT:
-                self.terminal = answer
-            channel.sendall(answer)
-        except OSError:
+        """Accept only bounded, fixed-destination currency checks from the child."""
+        request = channel.recv(2)
+        if not request:
+            return False
+        if (
+            request not in (CHECK, FINAL)
+            or self.final_accepted
+            or self.terminal
+            or (request == FINAL and not self.current_answers)
+            # The one final confirmation has its own reserved request.
+            or (request == CHECK and self.current_answers >= 256)
+        ):
             self.rejected = True
             return False
+        try:
+            answer = CURRENT if self.reader.current() else SUPERSEDED
+        except ApiError as exc:
+            code = exc.reason if exc.reason in _REF_CODES else "main-reference-request-unavailable"
+            _stderr(exc.receipt.message(code))
+            answer = UNAVAILABLE
+        channel.sendall(answer)
         if answer != CURRENT:
+            self.terminal = answer
             return False
-        if request == FINAL:
-            self.final_accepted = True
-        else:
-            self.current_answers += 1
-            self._record(request)
+        self.current_answers += 1
+        self.final_accepted = request == FINAL
         return True
-
-    def _allows(self, request: bytes) -> bool:
-        if self.final_accepted or self.terminal is not None:
-            return False
-        return (
-            request == CHECK
-            or (request == DISCOVER and self.discoveries < 2)
-            or (request in {BEFORE_SWEEP, FINAL} and self.discoveries > 0)
-            or (request == START_SWEEP and self.waiting_to_start)
-            or (request == POLL and not self.waiting_to_start and self.sweep_polls > 0)
-        )
-
-    def _record(self, request: bytes) -> None:
-        if request == DISCOVER:
-            self.discoveries += 1
-            self.sweep_polls = 0
-            self.waiting_to_start = False
-        elif request == BEFORE_SWEEP:
-            self.waiting_to_start = True
-        elif request == POLL:
-            self.sweep_polls += 1
-
-    def verify(self, status: int, report: DecodedReport) -> None:
-        """Corroborate conclusive child verdicts with this invocation's replies."""
-        if status == 2:
-            return
-        if status == 3:
-            if self.terminal != SUPERSEDED or self.rejected:
-                raise ValueError
-            return
-        stages = report.stages
-        if status == 1 and stages["currency"].state != StageState.COMPLETE:
-            return  # Invalid local input can fail before any guard.
-        if report.receipts is None or self.discoveries != report.receipts.generation:
-            raise ValueError
-        required = self.discoveries
-        if status == 1 and stages["publication"].state == StageState.SKIPPED:
-            final = False  # Authority failed after the initial guard, before any poll.
-        else:
-            final = True
-            if stages["publication"].state == StageState.COMPLETE:
-                if (
-                    report.discovery is None
-                    or self.sweep_polls < report.discovery.managed_urls
-                    or (status == 0 and self.waiting_to_start)
-                ):
-                    raise ValueError
-                required += report.discovery.managed_urls
-        if (
-            self.rejected
-            or self.terminal is not None
-            or self.current_answers < required
-            or (final and not self.final_accepted)
-        ):
-            raise ValueError
 
 
 def _read_stdout(
     fd: int, deadline: float, reference: tuple[socket.socket, _ReferenceSession] | None
 ) -> bytes:
-    limit = MAX_REPORT_CHARS + 1  # Include the required LF.
+    limit = MAX_BYTES + 1  # Include the required LF.
     data = bytearray()
     with selectors.DefaultSelector() as ready:
         ready.register(fd, selectors.EVENT_READ)
@@ -344,7 +176,7 @@ def _capture(
     timeout: float,
     cancel: _Cancellation,
     session: _ReferenceSession | None,
-) -> tuple[bytes, int, EvaluationWindow]:
+) -> tuple[bytes, int]:
     deadline = time.monotonic() + timeout
     env = {"PATH": os.defpath}
     reference = None
@@ -359,12 +191,12 @@ def _capture(
             reference = (parent, session)
         cancel.check()
         # During spawn and reap a signal records cancellation without interrupting ownership.
-        started = _wall_utc()
         child = subprocess.Popen(  # noqa: S603 - fixed launcher, validated arguments, no shell.
             command,
             cwd=ROOT,
             stdout=subprocess.PIPE,
             stdin=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
             env=env,
             pass_fds=() if inherited is None else (inherited.fileno(),),
             start_new_session=True,
@@ -380,7 +212,7 @@ def _capture(
             if reference is not None:
                 reference[0].close()
             status = child.wait(timeout=_remaining(deadline))
-            return raw, status, EvaluationWindow(started, _wall_utc())
+            return raw, status
         finally:
             cancel.active = False
             if child.stdout is not None:
@@ -394,167 +226,71 @@ def _capture(
                 child.wait(timeout=REAP_SECONDS)
 
 
-def _obsolete_report(revision: str, run: RunBinding) -> str:
-    """Retain the trusted parent ref decision without asserting child work."""
-    report = Report("publication", revision)
-    report.start("currency", ("head",))
-    report.attempt("currency", "head")
-    report.evaluate("currency", "head")
-    report.supersede()
-    report.skip("authority", StageReason.STALE_REVISION)
-    return _stamp(finalise_report(report.snapshot()).text, run)
-
-
-def _capture_report(
-    command: list[str],
-    mode: Mode,
-    revision: str,
-    cancel: _Cancellation,
-    session: _ReferenceSession | None,
-    run: RunBinding,
-) -> tuple[_Handoff, int]:
-    obligations = revision_obligations(revision)
-    matched_before = obligations is not None and matches_working_inputs(obligations, ROOT)
-    cancel.check()
-    try:
-        raw, status, window = _capture(command, CHECK_SECONDS[mode], cancel, session)
-        cancel.check()
-        if session is not None and session.terminal == SUPERSEDED and status != 3:
-            return _Handoff(_obsolete_report(revision, run)), 3
-        if status == 0 and not (
-            matched_before and obligations is not None and matches_working_inputs(obligations, ROOT)
-        ):
-            obligations = None
-        return _validated_report(
-            raw,
-            mode,
-            revision,
-            status,
-            obligations=obligations,
-            audit_window=window,
-            session=session,
-            run=run,
-        ), status
-    except OSError, ValueError, RecursionError, subprocess.TimeoutExpired:
-        if session is not None and session.terminal == SUPERSEDED:
-            return _Handoff(_obsolete_report(revision, run)), 3
-        raise
-
-
-def _check(
-    mode: Mode,
-    revision: str,
-    output: Path,
-    cancel: _Cancellation,
-    reader: MainRefReader | None = None,
-    *,
-    run: RunBinding,
-) -> int:
-    command = [str(ROOT / "geofeed"), COMMANDS[mode], "--asn", "149794", "--revision", revision]
+def _verified(
+    raw: bytes, status: int, mode: Mode, revision: str, session: _ReferenceSession | None
+) -> Result:
+    if not raw.endswith(b"\n"):
+        raise ValueError
+    result = decode(raw[:-1].decode("ascii"), mode, revision)
+    if status != result.exit_status:
+        raise ValueError
     if mode == "publication":
-        command.extend(("--repository", PUBLICATION_REPOSITORY))
-    session = _ReferenceSession(reader) if reader is not None else None
-    try:
-        report, status = _capture_report(command, mode, revision, cancel, session, run)
-        cancel.check()
-    except TimeoutError, subprocess.TimeoutExpired:
-        cancel.check()
-        print(f"ERROR: {mode} timed out", file=sys.stderr)
-        return 2
-    except _ScopeError as exc:
-        cancel.check()
-        print(f"ERROR: {mode} {exc.code}", file=sys.stderr)
-        obligations = revision_obligations(revision)
-        assessment = exc.assessment
-        if obligations != exc.obligations:
-            assessment = assess_report(assessment.report, obligations)
-        for finding in render_report_details(assessment):
-            _stderr(finding)
-        return 2
-    except OSError, ValueError, RecursionError:
-        cancel.check()
-        print(f"ERROR: {mode} returned no valid report", file=sys.stderr)
-        return 2
-    if report.log_problem is None:
-        print(report.line, flush=True)
-    else:
-        print(f"{mode}: {report.log_problem}; raw findings withheld from the log", flush=True)
-    cancel.check()
-    try:
-        with output.open("a", encoding="ascii", newline="\n") as handle:
-            handle.write(f"{mode}={report.line}\n")
-    except OSError:
-        cancel.check()
-        print(f"ERROR: {mode} report handoff unavailable", file=sys.stderr)
-        return 2
-    cancel.check()
-    return status
-
-
-def _checks(event: str, revision: str, output: Path, token: str | None, run: RunBinding) -> int:
-    with _cancellation() as cancel:
-        try:
-            audit = _check("audit", revision, output, cancel, run=run)
-            cancel.check()
-            if event == "pull_request":
-                return audit
-            cancel.check()
-            try:
-                validate_github_token(token or "")
-                clock = Clock()
-                reader = MainRefReader(
-                    Transport(),
-                    token or "",
-                    revision,
-                    Deadline(clock, clock.now() + PUBLICATION_WINDOW),
-                    _stderr,
-                )
-            except FetchError as exc:
-                _stderr(_IDLE_RECEIPT.message(exc.code))
-                return max(audit, 2)
-            except OSError:
-                _stderr(_IDLE_RECEIPT.message("main-reference-transport-unavailable"))
-                return max(audit, 2)
-            publication = _check("publication", revision, output, cancel, reader, run=run)
-            cancel.check()
-            return max(audit, publication)
-        except _Cancelled:
-            _stderr("ERROR: live checks cancelled")
-            return 2
+        if (
+            session is None
+            or session.rejected
+            or result.superseded != (session.terminal == SUPERSEDED)
+        ):
+            raise ValueError
+        if result.checks and result.outcome in {"pass", "warning", "failure"}:
+            session.reader.deadline.remaining()
+            if not session.final_accepted:
+                raise ValueError
+    return result
 
 
 def main(argv: list[str]) -> int:
-    """Run the event's checks independently, retaining the highest exit status."""
-    if argv == ["--help"] or argv == ["-h"]:
-        print("usage: geofeed ci-live (GitHub Actions checkout root only)")
-        return 0
-    if argv:
-        print("ERROR: ci-live does not accept arguments", file=sys.stderr)
+    """Launch one credential-free child; attach the run identity only on success."""
+    if argv not in (["audit"], ["publication"]):
+        _stderr("ci-live requires audit or publication")
         return 2
-    event = os.environ.get("GITHUB_EVENT_NAME", "")
+    mode: Mode = "audit" if argv[0] == "audit" else "publication"
     revision = os.environ.get("GITHUB_SHA", "")
-    output = os.environ.get("GITHUB_OUTPUT", "")
-    token = os.environ.pop(_REF_ENV, None)
+    token = os.environ.pop(_REF_ENV, "")
     try:
-        repository = repository_name(os.environ.get("GITHUB_REPOSITORY", ""))
+        output = os.environ["GITHUB_OUTPUT"]
         run = workflow_binding(os.environ)
         if (
             os.environ.get("GITHUB_ACTIONS") != "true"
             or Path.cwd() != ROOT
-            or event not in TRUSTED_EVENTS | {"pull_request"}
+            or os.environ.get("GITHUB_EVENT_NAME") not in TRUSTED_EVENTS
+            or os.environ.get("GITHUB_REPOSITORY") != PUBLICATION_REPOSITORY
+            or os.environ.get("GITHUB_REF") != "refs/heads/main"
+            or os.environ.get("GITHUB_JOB") != mode
             or not SHA.fullmatch(revision)
             or not output
-            or (event == "pull_request" and token is not None)
-            or (
-                event in TRUSTED_EVENTS
-                and (
-                    repository != PUBLICATION_REPOSITORY
-                    or os.environ.get("GITHUB_REF") != "refs/heads/main"
-                )
-            )
         ):
             raise ValueError
-    except OSError, ValueError:
-        print("ERROR: invalid live check environment", file=sys.stderr)
+        session = None
+        if mode == "publication":
+            validate_github_token(token)
+            clock = Clock()
+            deadline = Deadline(clock, clock.now() + PUBLICATION_WINDOW)
+            session = _ReferenceSession(
+                MainRefReader(Transport(), token, revision, deadline, _stderr)
+            )
+        elif token:
+            raise ValueError
+        command = [str(ROOT / "geofeed"), COMMANDS[mode], "--revision", revision]
+        with _cancellation() as cancel:
+            raw, status = _capture(command, CHECK_SECONDS[mode], cancel, session)
+            cancel.check()
+            result = _verified(raw, status, mode, revision, session)
+            line = encode(result, mode, revision, run)
+            cancel.check()
+            with Path(output).open("a", encoding="ascii") as stream:
+                stream.write(f"result={line}\n")
+            print(line)
+            return 0 if result.superseded else status
+    except KeyError, OSError, ValueError, FetchError, subprocess.SubprocessError, _Cancelled:
+        _stderr(f"{mode}: incomplete workflow handoff")
         return 2
-    return _checks(event, revision, Path(output), token, run)

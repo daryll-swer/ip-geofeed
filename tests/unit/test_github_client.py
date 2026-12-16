@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from ip_geofeed.github.client import ApiError, GitHubAPI, Operation
 from ip_geofeed.github.currency import (
@@ -10,11 +10,12 @@ from ip_geofeed.github.issues import (
     TITLE,
 )
 from ip_geofeed.networking.deadlines import Deadline
-from ip_geofeed.networking.transport import Response
+from ip_geofeed.networking.transport import Response, Transport
 from tests.support.fixtures import (
     Timer,
     response,
 )
+from tests.support.http import http_wire
 from tests.support.issue_api import ISSUE, MAIN, PATH, REPOSITORY, REVISION, PublisherFixture, http
 
 
@@ -122,6 +123,17 @@ class MainRefTests(unittest.TestCase):
 
 
 class PublisherTests(PublisherFixture):
+    def test_fixed_tracking_issue_write_is_patch_on_the_http_wire(self) -> None:
+        wire = http_wire(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+        client = GitHubAPI(Transport(), "synthetic-credential", self.timer.deadline, self.log)
+        with patch("ip_geofeed.networking.transport.dial", return_value=wire) as dial:
+            client.write(Operation.PATCH, PATH, {"state": "closed", "state_reason": "completed"})
+        request = wire.sendall.call_args.args[0]
+        self.assertTrue(request.startswith(f"PATCH {PATH} HTTP/1.1\r\n".encode("ascii")))
+        self.assertIn(b"\r\nAuthorization: Bearer synthetic-credential\r\n", request)
+        self.assertEqual(dial.call_args.args[:2], ("api.github.com", 443))
+        wire.sendall.assert_called_once()
+
     def test_read_retry_uses_the_rolling_http_year_not_the_email_pivot(self) -> None:
         for value, allowed in (
             ("Thursday, 01-Jan-71 00:00:00 GMT", False),
@@ -136,13 +148,13 @@ class PublisherTests(PublisherFixture):
                 ]
                 api = GitHubAPI(wire, "synthetic-credential", timer.deadline, Mock())
                 if allowed:
-                    reply = api.get(Operation.ISSUES, PATH)
+                    reply = api.get(Operation.ISSUE, PATH)
                     self.assertEqual((reply.receipt.attempt, timer.tick), (2, 1))
                 else:
                     with self.assertRaisesRegex(
                         ApiError, "backoff-budget-exceeded.*status=429 attempt=1 throttle=secondary"
                     ):
-                        api.get(Operation.ISSUES, PATH)
+                        api.get(Operation.ISSUE, PATH)
                     self.assertEqual(timer.tick, 0)
                     wire.github_exchange.assert_called_once()
 
@@ -158,11 +170,11 @@ class PublisherTests(PublisherFixture):
             ),
             response([]),
         ]
-        reply = self.api.get(Operation.ISSUES, PATH)
+        reply = self.api.get(Operation.ISSUE, PATH)
         self.assertEqual(reply.receipt.attempt, 2)
         self.assertEqual(self.timer.tick, 7)
         self.log.assert_called_once_with(
-            "github-backoff operation=issue-list status=403 attempt=1 throttle=primary"
+            "github-backoff operation=issue-read status=403 attempt=1 throttle=primary"
         )
 
     def test_read_stops_at_third_attempt_and_does_not_retry_plain_forbidden_or_redirect(
@@ -185,7 +197,7 @@ class PublisherTests(PublisherFixture):
                 with self.assertRaisesRegex(
                     ApiError, f"status={status} attempt=1 throttle=none"
                 ) as caught:
-                    self.api.get(Operation.ISSUES, PATH)
+                    self.api.get(Operation.ISSUE, PATH)
                 self.assertNotIn("secret", caught.exception.code)
                 self.assertNotIn("synthetic-credential", caught.exception.code)
                 self.exchange.assert_called_once()
@@ -198,7 +210,7 @@ class PublisherTests(PublisherFixture):
         with self.assertRaisesRegex(
             ApiError, "backoff-budget-exceeded.*status=429 attempt=2 throttle=secondary"
         ):
-            self.api.get(Operation.ISSUES, PATH)
+            self.api.get(Operation.ISSUE, PATH)
         self.assertEqual((self.exchange.call_count, self.timer.tick), (2, 60))
         self.exchange.reset_mock(side_effect=True)
         with self.assertRaises(ApiError):
@@ -224,7 +236,7 @@ class PublisherTests(PublisherFixture):
         self.exchange.side_effect = slow
         for _ in range(2):
             with self.assertRaises(ApiError):
-                self.api.get(Operation.ISSUES, PATH)
+                self.api.get(Operation.ISSUE, PATH)
         self.assertEqual(windows, [30, 30, 30, 27])
         self.assertEqual(self.timer.tick, 120)
 
@@ -234,21 +246,13 @@ class PublisherTests(PublisherFixture):
             with self.subTest(status=status):
                 self.exchange.reset_mock()
                 self.log.reset_mock()
-                self.exchange.side_effect = [http(status), response([dict(ISSUE, **payload)])]
-                if status >= 500 or status in {408, 409, 425}:
-                    self.issues.write(None, payload)
-                    self.log.assert_called_once_with(
-                        f"github-http-status operation=issue-create status={status} attempt=1 throttle=none"
-                    )
-                    expected = ["POST", "GET"]
-                else:
-                    with self.assertRaises(ApiError) as rejected:
-                        self.issues.write(None, payload)
-                    self.assertFalse(rejected.exception.ambiguous)
-                    expected = ["POST"]
-                self.assertEqual(
-                    [c.kwargs["method"] for c in self.exchange.call_args_list], expected
-                )
+                self.exchange.side_effect = [http(status), response(dict(ISSUE, **payload))]
+                with self.assertRaises(ApiError) as rejected:
+                    self.api.write(Operation.PATCH, PATH, payload)
+                error = rejected.exception
+                self.assertEqual(error.receipt.status, status)
+                self.assertEqual(error.ambiguous, status >= 500 or status in {408, 409, 425})
+                self.assertEqual(self.issue_methods(), ["PATCH"])
 
         for status in (501, 520, 599):
             with self.subTest(read_status=status):
@@ -256,7 +260,7 @@ class PublisherTests(PublisherFixture):
                 self.exchange.side_effect = [http(status)]
                 api = GitHubAPI(self.wire, "synthetic-credential", Timer(120).deadline, self.log)
                 with self.assertRaises(ApiError) as failure:
-                    api.get(Operation.ISSUES, PATH)
+                    api.get(Operation.ISSUE, PATH)
                 self.assertEqual(failure.exception.receipt.status, status)
                 self.exchange.assert_called_once()
 
@@ -269,9 +273,9 @@ class PublisherTests(PublisherFixture):
                 wire.github_exchange.side_effect = [http(503, {"retry-after": "3"}), response([])]
                 if budget <= 3:
                     with self.assertRaisesRegex(ApiError, "backoff-budget-exceeded"):
-                        api.get(Operation.ISSUES, PATH)
+                        api.get(Operation.ISSUE, PATH)
                     self.assertEqual((wire.github_exchange.call_count, timer.tick), (1, 0))
                 else:
-                    reply = api.get(Operation.ISSUES, PATH)
+                    reply = api.get(Operation.ISSUE, PATH)
                     self.assertEqual(reply.receipt.attempt, 2)
                     self.assertEqual((wire.github_exchange.call_count, timer.tick), (2, 3))

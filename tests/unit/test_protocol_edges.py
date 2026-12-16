@@ -60,7 +60,7 @@ class ProtocolEdgeTests(unittest.TestCase):
             replies = [http_wire(head + body), http_wire(head + body), feed_wire()]
             with patch(_DIAL, side_effect=replies) as dial:
                 with self.assertRaisesRegex(ApiError, "backoff-budget-exceeded.*attempt=2"):
-                    api.get(Operation.ISSUES, _API)
+                    api.get(Operation.ISSUE, _API)
                 with self.assertRaisesRegex(ApiError, "write-requires-fresh-currency"):
                     api.write(Operation.PATCH, _API, {"title": "fixture"})
                 self.assertEqual((dial.call_count, timer.tick), (2, 60))
@@ -91,16 +91,16 @@ class ProtocolEdgeTests(unittest.TestCase):
                 )
                 with patch(_DIAL, side_effect=[wire, feed_wire()]) as dial:
                     with self.assertRaises(ApiError) as failure:
-                        api.write(Operation.CREATE, _API, {"title": "fixture"})
+                        api.write(Operation.PATCH, _API, {"title": "fixture"})
                     self.assertFalse(failure.exception.ambiguous)
                     if block:
                         with self.assertRaisesRegex(ApiError, "write-requires-fresh-currency"):
                             api.write(Operation.PATCH, _API, {"title": "fixture"})
                         with self.assertRaisesRegex(ApiError, "backoff-budget-exceeded"):
-                            api.get(Operation.ISSUES, _API)
+                            api.get(Operation.ISSUE, _API)
                         self.assertEqual((dial.call_count, timer.tick), (1, teardown))
                     else:
-                        api.get(Operation.ISSUES, _API)
+                        api.get(Operation.ISSUE, _API)
                         self.assertEqual((dial.call_count, timer.tick), (2, max(reset, 0)))
 
     def test_failed_forbidden_reply_cannot_erase_a_body_only_limit(self) -> None:
@@ -130,20 +130,20 @@ class ProtocolEdgeTests(unittest.TestCase):
                     wire.recv.side_effect = [head + message[:1], b""]
                 with patch(_DIAL, side_effect=[wire, feed_wire()]) as dial:
                     with self.assertRaises(ApiError) as failure:
-                        api.write(Operation.CREATE, _API, {"title": "fixture"})
+                        api.write(Operation.PATCH, _API, {"title": "fixture"})
                     self.assertEqual(failure.exception.receipt.status, 403)
                     self.assertFalse(failure.exception.ambiguous)
                     if fault != "plain":
                         with self.assertRaisesRegex(ApiError, "write-requires-fresh-currency"):
                             api.write(Operation.PATCH, _API, {"title": "fixture"})
                     if fault in {"plain", "explicit"}:
-                        api.get(Operation.ISSUES, _API)
+                        api.get(Operation.ISSUE, _API)
                         self.assertEqual(
                             (dial.call_count, timer.tick), (2, 7 if fault == "explicit" else 0)
                         )
                     else:
                         with self.assertRaisesRegex(ApiError, "backoff-budget-exceeded"):
-                            api.get(Operation.ISSUES, _API)
+                            api.get(Operation.ISSUE, _API)
                         dial.assert_called_once()
 
     def test_github_balance_ambiguity_cannot_hide_a_primary_limit(self) -> None:
@@ -169,12 +169,12 @@ class ProtocolEdgeTests(unittest.TestCase):
                 with patch(_DIAL, side_effect=[wire, feed_wire()]) as dial:
                     if delay is None:
                         with self.assertRaisesRegex(ApiError, "backoff-budget-exceeded.*primary"):
-                            api.get(Operation.ISSUES, _API)
+                            api.get(Operation.ISSUE, _API)
                         with self.assertRaisesRegex(ApiError, "write-requires-fresh-currency"):
-                            api.write(Operation.CREATE, _API, {"title": "test"})
+                            api.write(Operation.PATCH, _API, {"title": "test"})
                         self.assertEqual((dial.call_count, timer.tick), (1, 0))
                     else:
-                        api.get(Operation.ISSUES, _API)
+                        api.get(Operation.ISSUE, _API)
                         self.assertEqual((dial.call_count, timer.tick), (2, delay))
 
     def test_ambiguous_final_framing_preserves_github_cooldown(self) -> None:
@@ -187,12 +187,12 @@ class ProtocolEdgeTests(unittest.TestCase):
                 wire = http_wire(b"HTTP/1.1 503 Busy\r\n" + fields + b"\r\n")
                 with patch(_DIAL, side_effect=[wire, feed_wire()]) as dial:
                     if delay == b"7":
-                        api.get(Operation.ISSUES, _API)
+                        api.get(Operation.ISSUE, _API)
                         self.assertEqual((dial.call_count, timer.tick), (2, 7))
                     else:
                         for _ in range(2):
                             with self.assertRaisesRegex(ApiError, "github-backoff-budget-exceeded"):
-                                api.get(Operation.ISSUES, _API)
+                                api.get(Operation.ISSUE, _API)
                         self.assertEqual((dial.call_count, timer.tick), (1, 0))
 
     def test_incomplete_github_final_head_is_not_a_retry_or_write_permit(self) -> None:
@@ -205,12 +205,12 @@ class ProtocolEdgeTests(unittest.TestCase):
                 with patch(_DIAL, side_effect=[wire, feed_wire()]) as dial:
                     with self.assertRaises(ApiError) as failure:
                         if write:
-                            api.write(Operation.CREATE, _API, {"title": "test"})
+                            api.write(Operation.PATCH, _API, {"title": "test"})
                         else:
-                            api.get(Operation.ISSUES, _API)
+                            api.get(Operation.ISSUE, _API)
                     self.assertNotIn("synthetic", str(failure.exception))
                     with self.assertRaisesRegex(ApiError, "github-backoff-budget-exceeded"):
-                        api.get(Operation.ISSUES, _API)
+                        api.get(Operation.ISSUE, _API)
                     self.assertEqual((dial.call_count, timer.tick), (1, 0))
 
     def test_ambiguous_framing_respects_only_a_unique_complete_retry_instruction(self) -> None:
@@ -384,10 +384,10 @@ class ProtocolEdgeTests(unittest.TestCase):
                 api = GitHubAPI(Transport(), "synthetic", timer.deadline, Mock())
                 with patch(_DIAL, side_effect=[wire, feed_wire()]) as dial:
                     if joined:
-                        api.get(Operation.ISSUES, _API)
+                        api.get(Operation.ISSUE, _API)
                     else:
                         with self.assertRaisesRegex(ApiError, "github-backoff-budget-exceeded"):
-                            api.get(Operation.ISSUES, _API)
+                            api.get(Operation.ISSUE, _API)
                 self.assertEqual((dial.call_count, timer.tick), (2, 1) if joined else (1, 0))
 
         for delays, expected in (
@@ -435,11 +435,11 @@ class ProtocolEdgeTests(unittest.TestCase):
                 with patch(_DIAL, side_effect=[wire, feed_wire()]) as dial:
                     if advances < 7:
                         with self.assertRaisesRegex(ApiError, "github-backoff-budget-exceeded"):
-                            api.get(Operation.ISSUES, _API)
+                            api.get(Operation.ISSUE, _API)
                         dial.assert_called_once()
                         self.assertFalse(api.ready)
                     else:
-                        self.assertEqual(api.get(Operation.ISSUES, _API).response.body, FEED)
+                        self.assertEqual(api.get(Operation.ISSUE, _API).response.body, FEED)
                         self.assertEqual(dial.call_count, 2)
                 self.assertEqual(sleeps, [7])
 

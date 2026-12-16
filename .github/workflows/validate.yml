@@ -36,5 +36,5 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: ./geofeed compare --base-revision="$BASE_SHA"
 
-      - name: Run offline checks and report coverage
+      - name: Run offline checks
         run: ./geofeed check

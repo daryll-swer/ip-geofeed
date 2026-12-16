@@ -1,60 +1,38 @@
-"""Select the most specific corroborated publication in each authority cell."""
+"""Select the most specific corroborated publication in each APNIC range."""
 
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from itertools import pairwise
-from typing import Final
 
 from ip_geofeed.authority.authorisation import supporting_route
 from ip_geofeed.authority.evidence import Evidence
 from ip_geofeed.authority.registration import Registration, merge_reference
-from ip_geofeed.domain.execution import Disposition
 from ip_geofeed.domain.networks import Network, Span, net_key
-from ip_geofeed.domain.obligations import CellWitness, PrefixPartition, cover, partition_scope
-from ip_geofeed.domain.policy import Policy
-from ip_geofeed.domain.reports import MAX_SELECTIONS, Report
-from ip_geofeed.geofeed.parser import Feed
+from ip_geofeed.feed.parser import Feed
+from ip_geofeed.networking.addresses import url_target
 from ip_geofeed.networking.deadlines import Deadline, FetchError
+from ip_geofeed.results import Check, Finding
 
-_STAGE: Final = "authority"
-
-type _Observations = Callable[[], tuple[Network, ...] | None]
-
-
-@dataclass(frozen=True)
-class Selection:
-    """The selected reference for one cell of a candidate prefix."""
-
-    prefix: Network
-    cell: Span
-    registration: Span
-    url: str = field(repr=False)
-    delegated: bool
-
-    def witness(self) -> tuple[Network, CellWitness]:
-        """Retain the exact cell used for downstream delegated checks."""
-        return self.prefix, CellWitness(self.cell, self.delegated, self.url, self.registration)
+_MAX_ROWS = 1024
+_MAX_URLS = 4096
+_LEASE_DENIAL = {
+    "invalid": "lease-invalid",
+    "no-irr": "lease-no-irr",
+    "no-route": "lease-no-route",
+}
 
 
 @dataclass(frozen=True)
 class Discovery:
-    """Corroborated selections, with URLs kept out of reports and logs."""
+    """Authority coverage and selected URLs, with URLs omitted from repr."""
 
-    selected: tuple[Selection, ...]
-
-    @property
-    def urls(self) -> set[str]:
-        """Return distinct selected URL work, including delegated references."""
-        return {choice.url for choice in self.selected}
-
-    @property
-    def managed(self) -> set[str]:
-        """Return the URLs whose publications this repository manages."""
-        return {choice.url for choice in self.selected if not choice.delegated}
+    urls: frozenset[str] = field(repr=False)
+    check: Check
+    findings: tuple[Finding, ...] = ()
 
 
-def partition(area: Span, boundaries: list[Span]) -> list[Span]:
-    """Split an inclusive range without gaps at overlapping registration boundaries."""
+def partition(area: Span, boundaries: Iterable[Span]) -> list[Span]:
+    """Split an inclusive range without gaps at overlapping registry boundaries."""
     edges = {area.first, area.last + 1}
     for bound in boundaries:
         if area.overlaps(bound):
@@ -73,17 +51,15 @@ def _registry_layers(spans: Iterable[Span], cell: Span) -> list[Span]:
 
 
 @dataclass
-class _PrefixDiscovery:
+class _Row:
     prefix: Network
     own_registrant: str
     evidence: Evidence
     deadline: Deadline
-    report: Report
-    observations: _Observations
+    observations: Callable[[], tuple[Network, ...] | None]
+    codes: dict[str, None] = field(default_factory=dict)
     references: dict[Span, tuple[Registration, str | None]] = field(default_factory=dict)
     leases: dict[Span, str] = field(default_factory=dict)
-    cells: list[CellWitness] = field(default_factory=list)
-    disposition: Disposition = Disposition.COMPLETE
 
     def _reference(
         self, span: Span, primary: Registration, records: list[Registration]
@@ -92,190 +68,113 @@ class _PrefixDiscovery:
             reg = (
                 primary if primary.span == span else self.evidence.corroborate(span, self.deadline)
             )
-            self.references[span] = (reg, merge_reference(reg, records, self.evidence.transport))
+            ref = merge_reference(reg, records, self.evidence.transport)
+            # A supplied transport cannot grant a registration a port exception.
+            self.references[span] = (reg, url_target(ref).url if ref is not None else None)
         return self.references[span]
 
-    def _authorised(self, reg: Registration, delegated: Span | None) -> bool:
+    def _authorised(self, reg: Registration) -> bool:
         if not reg.registrant:
             raise FetchError("missing-network-registrant")
-        if delegated or reg.registrant == self.own_registrant:
+        if reg.registrant == self.own_registrant:
             return True
         span = reg.span
+        # A lease must support the whole geographic row, not just this cell.
         if not span.covers(Span.of(self.prefix)):
-            self.report.add(_STAGE, "failure", "lease-does-not-cover-row", self.prefix)
-            self.disposition = Disposition.FAILURE
+            self.codes["lease-does-not-cover-row"] = None
             return False
         if span not in self.leases:
             self.leases[span] = supporting_route(
                 self.prefix, span, self.observations(), self.evidence, self.deadline
             )
         lease = self.leases[span]
-        if lease not in {"valid", "irr"}:
-            self.report.add(_STAGE, "failure", "lease-" + lease, self.prefix)
-            self.disposition = Disposition.FAILURE
-            return False
+        if lease == "valid":
+            return True
         if lease == "irr":
-            self.report.add(_STAGE, "info", "lease-supported-by-apnic-irr", self.prefix)
-        return True
-
-    def _missing_reference(self, delegated: Span | None, *, leased: bool) -> None:
-        if delegated:
-            self.report.add(_STAGE, "failure", "delegated-reference-missing", self.prefix)
-            self.disposition = Disposition.FAILURE
-        elif leased:
-            self.report.add(_STAGE, "failure", "leased-reference-missing", self.prefix)
-            self.disposition = Disposition.FAILURE
-        else:
-            self.report.add(_STAGE, "warning", "owned-reference-undiscoverable", self.prefix)
-            if self.disposition == Disposition.COMPLETE:
-                self.disposition = Disposition.WARNING
-
-    def _selection(
-        self, cell: Span, delegated: Span | None, reg: Registration, ref: str
-    ) -> Selection | None:
-        if delegated and not delegated.covers(reg.span):
-            self.report.add(
-                _STAGE, "failure", "delegation-inherits-external-reference", self.prefix
-            )
-            self.disposition = Disposition.FAILURE
-            return None
-        if reg.missing_media:
-            self.report.add(_STAGE, "warning", "rdap-geofeed-media-type-missing", self.prefix)
-            if self.disposition == Disposition.COMPLETE:
-                self.disposition = Disposition.WARNING
-        if not reg.urls:
-            self.report.add(_STAGE, "info", "plaintext-whois-url-binding", self.prefix)
-        return Selection(self.prefix, cell, reg.span, ref, delegated is not None)
+            self.codes["lease-supported-by-apnic-irr"] = None
+            return True
+        self.codes[_LEASE_DENIAL[lease]] = None
+        return False
 
     def _cell(
-        self,
-        cell: Span,
-        delegated: Span | None,
-        primary: Registration,
-        by_span: dict[Span, list[Registration]],
-    ) -> Selection | None:
+        self, cell: Span, primary: Registration, by_span: dict[Span, list[Registration]]
+    ) -> str | None:
         layers = _registry_layers(by_span, cell)
-        leased = False
-        for index, span in enumerate(layers):
-            reg, ref = self._reference(span, primary, by_span[span])
-            if index == 0:
-                if not self._authorised(reg, delegated):
-                    return None
-                # Inheriting a covering reference does not change this cell's ownership.
-                leased = reg.registrant != self.own_registrant
+        closest = layers[0]
+        reg, ref = self._reference(closest, primary, by_span[closest])
+        if not self._authorised(reg):
+            return None
+        owned = reg.registrant == self.own_registrant
+        for ancestor in layers[1:]:
             if ref is not None:
-                return self._selection(cell, delegated, reg, ref)
-        self._missing_reference(delegated, leased=leased)
-        return None
+                break
+            self.deadline.remaining()
+            reg, ref = self._reference(ancestor, primary, by_span[ancestor])
+        if ref is None:
+            code = "owned-reference-undiscoverable" if owned else "leased-reference-missing"
+            self.codes[code] = None
+        else:
+            if reg.missing_media:
+                self.codes["rdap-geofeed-media-type-missing"] = None
+            if not reg.urls:
+                self.codes["plaintext-whois-url-binding"] = None
+        return ref
 
-    def selections(self, delegated_spans: list[Span], *, explicit_row: bool) -> Iterator[Selection]:
+    def select(self) -> set[str]:
         self.deadline.remaining()
-        area = Span.of(self.prefix)
-        if explicit_row and any(span.covers(area) for span in delegated_spans):
-            self.report.add(
-                _STAGE, "failure", "explicit-row-in-independent-delegation", self.prefix
-            )
-            self.disposition = Disposition.FAILURE
         records, primary = self.evidence.ranges(self.prefix, self.deadline)
         by_span: dict[Span, list[Registration]] = {}
         for record in records:
             by_span.setdefault(record.span, []).append(record)
-        for cell in partition(area, list(by_span) + delegated_spans):
+        urls: set[str] = set()
+        for cell in partition(Span.of(self.prefix), by_span):
             self.deadline.remaining()
-            delegated = next((span for span in delegated_spans if span.covers(cell)), None)
-            selected = self._cell(cell, delegated, primary, by_span)
-            self.cells.append(
-                selected.witness()[1]
-                if selected is not None
-                else CellWitness(cell, delegated is not None, None)
-            )
-            if selected is not None:
-                yield selected
-
-
-def _prefix_selections(
-    row: _PrefixDiscovery, delegated_spans: list[Span], slots: int, *, explicit_row: bool
-) -> set[Selection]:
-    choices: set[Selection] = set()
-    for choice in row.selections(delegated_spans, explicit_row=explicit_row):
-        choices.add(choice)
-        if len(choices) > slots:
-            raise FetchError("registry-selection-limit")
-    return choices
-
-
-def _candidate_prefixes(required: frozenset[Network]) -> tuple[Network, ...]:
-    return tuple(sorted(required, key=net_key))
-
-
-def _commit(
-    row: _PrefixDiscovery,
-    partition: PrefixPartition,
-    choices: set[Selection],
-    selected: set[Selection],
-) -> None:
-    try:
-        witness = cover(partition, row.cells)
-        row.report.record_prefix(witness, row.disposition)
-    except ValueError:
-        row.report.add(_STAGE, "incomplete", "registry-cell-coverage-mismatch", row.prefix)
-    else:
-        selected.update(choices)
+            ref = self._cell(cell, primary, by_span)
+            if ref is not None:
+                urls.add(ref)
+                if len(urls) > _MAX_URLS:
+                    raise FetchError("registry-selection-limit")
+        self.deadline.remaining()
+        return urls
 
 
 def discover(
     feed: Feed,
-    policy: Policy,
     evidence: Evidence,
     deadline: Deadline,
-    report: Report,
-    observations: _Observations,
-    *,
-    required: frozenset[Network] | None,
+    observations: Callable[[], tuple[Network, ...] | None],
 ) -> Discovery:
-    """Select references and report authority, consulting routes only for third-party leases."""
-    report.add(_STAGE, "info", "geofeed-signature-not-verified")
-    if required is None:
-        report.add(_STAGE, "incomplete", "registry-query-count-limit")
-        return Discovery(())
-    prefixes = _candidate_prefixes(required)
-    scope = partition_scope(frozenset(feed.rows), frozenset(policy.delegations))
-    if not report.plan_authority(required, prefixes, scope=scope):
-        report.add(_STAGE, "incomplete", "authority-plan-scope-mismatch")
-        return Discovery(())
+    """Evaluate candidate rows, consulting routes only for third-party leases."""
+    expected = len(feed.rows)
+    if not expected:
+        return Discovery(frozenset(), Check("authority", 0, 0))
     try:
+        if expected > _MAX_ROWS:
+            raise FetchError("registry-query-count-limit")
+        deadline.remaining()
         own_registrant = evidence.as_registrant(deadline)
-    except (FetchError, OSError) as exc:
-        code = exc.code if isinstance(exc, FetchError) else "network-io-unavailable"
-        report.add(_STAGE, "incomplete", code)
-        return Discovery(())
-    selected: set[Selection] = set()
-    partitions = {part.prefix: part for part in scope.partitions}
-    delegated_spans = [Span.of(prefix) for prefix in policy.delegations]
-    for prefix in prefixes:
+        deadline.remaining()
+    except FetchError, OSError:
+        return Discovery(
+            frozenset(), Check("authority", expected, 0), (Finding("authority-unavailable"),)
+        )
+
+    urls: set[str] = set()
+    findings: list[Finding] = []
+    evaluated: set[Network] = set()
+    for prefix in sorted(feed.rows, key=net_key):
         if deadline.clock.now() >= deadline.end:
             break
-        report.attempt(_STAGE, prefix)
-        row = _PrefixDiscovery(prefix, own_registrant, evidence, deadline, report, observations)
+        row = _Row(prefix, own_registrant, evidence, deadline, observations)
         try:
-            choices = _prefix_selections(
-                row,
-                delegated_spans,
-                MAX_SELECTIONS - len(selected),
-                explicit_row=prefix in feed.rows,
-            )
-        except (FetchError, OSError) as exc:
-            code = exc.code if isinstance(exc, FetchError) else "network-io-unavailable"
-            report.add(_STAGE, "incomplete", code, prefix)
-            if code == "registry-selection-limit" or deadline.clock.now() >= deadline.end:
-                break
+            selected = row.select()
+            if len(urls | selected) > _MAX_URLS:
+                raise FetchError("registry-selection-limit")
+        except FetchError, OSError:
+            row.codes["authority-unavailable"] = None
         else:
-            _commit(row, partitions[prefix], choices, selected)
-    result = Discovery(
-        tuple(sorted(selected, key=lambda x: (net_key(x.prefix), x.cell.first, x.url)))
-    )
-    if result.managed & {item.url for item in selected if item.delegated}:
-        report.add(_STAGE, "failure", "managed-and-delegated-reference-collision")
-    report.finish(_STAGE)
-    report.record_discovery(len(result.urls), len(result.managed))
-    return result
+            # Do not commit a partial row's URLs if any cell was inconclusive.
+            urls.update(selected)
+            evaluated.add(prefix)
+        findings.extend(Finding(code, prefix) for code in row.codes)
+    return Discovery(frozenset(urls), Check("authority", expected, len(evaluated)), tuple(findings))

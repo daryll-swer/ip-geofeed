@@ -8,7 +8,6 @@ from urllib.parse import urlencode
 
 from ip_geofeed.domain.common import object_fields
 from ip_geofeed.domain.observations import EvaluationWindow, source_time
-from ip_geofeed.domain.reports import CURRENCY_CHECK_SECONDS, SHA, RunBinding
 from ip_geofeed.github.client import (
     READ_ATTEMPTS,
     GitHubAPI,
@@ -19,6 +18,7 @@ from ip_geofeed.github.client import (
 )
 from ip_geofeed.networking.deadlines import Deadline, FetchError
 from ip_geofeed.networking.transport import GITHUB, Transport, decode_json
+from ip_geofeed.results import CURRENCY_CHECK_SECONDS, SHA, RunBinding
 
 TRUSTED_EVENTS = frozenset({"push", "schedule", "workflow_dispatch"})
 WORKFLOW = "live-audit.yml"

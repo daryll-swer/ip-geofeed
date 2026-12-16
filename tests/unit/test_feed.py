@@ -6,13 +6,13 @@ from unittest.mock import call, patch
 
 from ip_geofeed.domain.common import BODY_LIMIT, InputError
 from ip_geofeed.domain.networks import network
-from ip_geofeed.geofeed.files import (
+from ip_geofeed.feed.files import (
     load_policy,
     read_bounded,
     read_revision,
     require_accepted_inputs,
 )
-from ip_geofeed.geofeed.parser import parse_feed
+from ip_geofeed.feed.parser import parse_feed
 from ip_geofeed.networking.deadlines import FetchError
 from tests.support.fixtures import Timer
 
@@ -74,7 +74,7 @@ class FeedTests(unittest.TestCase):
 
     def test_feed_resource_limits_have_explicit_incomplete_severity(self) -> None:
         with (
-            patch("ip_geofeed.geofeed.records.BODY_LIMIT", 1),
+            patch("ip_geofeed.feed.records.BODY_LIMIT", 1),
             self.assertRaises(InputError) as size_error,
         ):
             parse_feed(b"8.8.8.8,,,,\r\n", own=True)
@@ -122,7 +122,8 @@ class FeedTests(unittest.TestCase):
                 '"https_ports":[{"host":"data.example","port":8443}]}',
                 encoding="utf-8",
             )
-            self.assertEqual(load_policy(path).https_ports, {("data.example", 8443)})
+            with self.assertRaisesRegex(InputError, "invalid-policy"):
+                load_policy(path)
             for doc in (
                 '{"version":1,"version":1,"delegations":[],"https_ports":[]}',
                 '{"version":1,"delegations":["8.8.8.0/24","8.8.8.0/25"],"https_ports":[]}',
@@ -164,7 +165,7 @@ class FeedTests(unittest.TestCase):
 class AcceptedBlobTests(unittest.TestCase):
     def test_historical_revision_rejects_tag_without_peeling_it(self) -> None:
         revision = "b" * 40
-        with patch("ip_geofeed.geofeed.files.git_output", return_value=b"tag\n") as git:
+        with patch("ip_geofeed.feed.files.git_output", return_value=b"tag\n") as git:
             with self.assertRaisesRegex(InputError, "^base-revision-not-commit$"):
                 read_revision(revision)
             git.assert_called_once_with("-t", revision)
@@ -174,7 +175,7 @@ class AcceptedBlobTests(unittest.TestCase):
         spec = f"{revision}:geofeed.csv"
         policy_spec = f"{revision}:geofeed-policy.json"
         with patch(
-            "ip_geofeed.geofeed.files.git_output",
+            "ip_geofeed.feed.files.git_output",
             side_effect=[b"commit\n", b"2\n", b"blob\n", b"\r\n", b"1\n", b"blob\n", b"p"],
         ) as git:
             require_accepted_inputs(revision, b"\r\n", b"p")
@@ -195,7 +196,7 @@ class AcceptedBlobTests(unittest.TestCase):
         revision = "a" * 40
         spec = f"{revision}:geofeed.csv"
         with patch(
-            "ip_geofeed.geofeed.files.git_output",
+            "ip_geofeed.feed.files.git_output",
             side_effect=[b"commit\n", b"0\n", b"blob\n", b""],
         ) as git:
             with self.assertRaisesRegex(InputError, "^candidate-not-accepted-revision$") as error:
@@ -206,14 +207,14 @@ class AcceptedBlobTests(unittest.TestCase):
                 [call("-t", revision), call("-s", spec), call("-t", spec), call("blob", spec)],
             )
         with (
-            patch("ip_geofeed.geofeed.files.git_output", side_effect=[b"commit\n", b"0\n"]) as git,
+            patch("ip_geofeed.feed.files.git_output", side_effect=[b"commit\n", b"0\n"]) as git,
             self.assertRaisesRegex(InputError, "^empty-feed$"),
         ):
             read_revision(revision)
         self.assertEqual(git.call_args_list, [call("-t", revision), call("-s", spec)])
 
     def test_invalid_sha_and_tag_never_read_a_blob(self) -> None:
-        with patch("ip_geofeed.geofeed.files.git_output", return_value=b"tag\n") as git:
+        with patch("ip_geofeed.feed.files.git_output", return_value=b"tag\n") as git:
             with self.assertRaisesRegex(InputError, "^accepted-feed-unavailable$"):
                 require_accepted_inputs("HEAD", b"", b"")
             git.assert_not_called()
@@ -228,7 +229,7 @@ class AcceptedBlobTests(unittest.TestCase):
             with (
                 self.subTest(size=size),
                 patch(
-                    "ip_geofeed.geofeed.files.git_output", side_effect=[b"commit\n", size, b"bad\n"]
+                    "ip_geofeed.feed.files.git_output", side_effect=[b"commit\n", size, b"bad\n"]
                 ) as git,
             ):
                 with self.assertRaisesRegex(InputError, "^accepted-feed-unavailable$") as error:
@@ -246,7 +247,7 @@ class AcceptedBlobTests(unittest.TestCase):
     def test_size_mismatch_is_unavailable(self) -> None:
         with (
             patch(
-                "ip_geofeed.geofeed.files.git_output",
+                "ip_geofeed.feed.files.git_output",
                 side_effect=[b"commit\n", b"2\n", b"blob\n", b"x", b"1\n", b"blob\n", b"p"],
             ),
             self.assertRaisesRegex(InputError, "^accepted-feed-unavailable$") as error,
@@ -257,7 +258,7 @@ class AcceptedBlobTests(unittest.TestCase):
     def test_git_timeout_is_incomplete_without_extracting_a_blob(self) -> None:
         with (
             patch(
-                "ip_geofeed.geofeed.files.subprocess.run", side_effect=TimeoutExpired("git", 10)
+                "ip_geofeed.feed.files.subprocess.run", side_effect=TimeoutExpired("git", 10)
             ) as git,
             self.assertRaisesRegex(InputError, "^accepted-feed-unavailable$") as error,
         ):

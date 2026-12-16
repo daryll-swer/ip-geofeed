@@ -5,9 +5,9 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 from ip_geofeed.authority.evidence import Evidence
-from ip_geofeed.authority.routing import RpkiState, Vrp
 from ip_geofeed.domain.networks import Network, Span, net_key
 from ip_geofeed.networking.deadlines import Deadline, FetchError
+from ip_geofeed.routing import RpkiState, Vrp
 
 
 @dataclass

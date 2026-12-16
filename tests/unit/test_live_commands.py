@@ -1,464 +1,238 @@
+"""Check the live entry point and handoff without contacting providers."""
+
 import io
-import json
 import os
 import socket
+import sys
 import unittest
-from collections.abc import Callable
-from contextlib import redirect_stderr
-from dataclasses import replace
+from contextlib import redirect_stdout
+from pathlib import Path
 from unittest.mock import Mock, patch
 
-from ip_geofeed.authority.evidence import Evidence
-from ip_geofeed.authority.routing import Observation
+from ip_geofeed import live
+from ip_geofeed.authority.discovery import Discovery
 from ip_geofeed.domain.common import InputError
 from ip_geofeed.domain.networks import network
-from ip_geofeed.domain.observations import ObservationEvidence
-from ip_geofeed.domain.policy import Policy
-from ip_geofeed.domain.reports import Report, ReportMode
-from ip_geofeed.evidence import encoding
-from ip_geofeed.evidence.decoding import decode_report
-from ip_geofeed.evidence.receipts import MAX_PARTITIONS, Receipts, encode_receipts
-from ip_geofeed.evidence.validation import validate_report
-from ip_geofeed.geofeed.parser import Feed
-from ip_geofeed.github.ref_channel import END_ENV, FD_ENV, MainRefChecks, inherited_main_ref
-from ip_geofeed.networking.deadlines import Deadline, FetchError
+from ip_geofeed.github.ref_channel import CHECK, CURRENT, FD_ENV, FINAL
+from ip_geofeed.networking.deadlines import Deadline
 from ip_geofeed.networking.transport import Response
-from ip_geofeed.operations.publication import main
-from tests.support.audit import MANAGED, NO_POLICY, fake_evidence, reg
-from tests.support.fixtures import (
-    OBSERVATION_TIME,
-    Timer,
-    complete_work,
-    stale_currency,
-)
+from ip_geofeed.publication import verify_publication
+from ip_geofeed.results import Check, Finding, Result, RunBinding, decode, encode
+from ip_geofeed.runtime import STRICT_FLAGS
+from tests.support.fixtures import Timer
+from tools import live_checks as adapter
+
+SHA = "a" * 40
+BINDING = RunBinding(13, 4)
+URL = "https://site.example/hidden"
+CLEAN = Result((Check("authority", 9, 9), Check("feeds", 1, 1)))
+AUDIT = Result((*CLEAN.checks, Check("rpki", 7, 7)))
 
 
-class AuthorityCommandTests(unittest.TestCase):
-    command = "ip_geofeed.operations.publication"
-    revision = "a" * 40
-    raw = b"8.8.8.0/24,US,,,\r\n"
-    policy_raw = b'{"version":1,"delegations":[],"https_ports":[]}'
-
-    def test_missing_csv_does_not_hide_malformed_working_policy(self) -> None:
+class LiveTests(unittest.TestCase):
+    def test_transport_startup_failure_is_an_incomplete_result(self) -> None:
         with (
-            patch(f"{self.command}.read_policy", return_value=b"{}"),
-            patch(f"{self.command}.read_bounded", side_effect=FileNotFoundError()),
-            patch("ip_geofeed.geofeed.files._require_commit"),
-            patch("ip_geofeed.geofeed.files._revision_blob", return_value=b"{}"),
-            patch(f"{self.command}.Transport") as transport,
-            patch("builtins.print") as output,
+            patch.object(live, "require_accepted_inputs"),
+            patch.object(live, "Transport", side_effect=OSError("private")),
         ):
-            self.assertEqual(main("publication", ["--revision", self.revision]), 1)
-            document = json.loads(output.call_args.args[0])
-            self.assertEqual(document["findings"][0]["code"], "invalid-policy")
-            self.assertEqual(document["stages"]["authority"]["reason"], "invalid-input")
-            transport.assert_not_called()
+            result = live.run("audit", SHA)
+        self.assertEqual(result.outcome, "incomplete")
+        self.assertEqual(result.findings, (Finding("check-interrupted"),))
 
-    def test_unreadable_working_sibling_cannot_hide_a_proven_revision_mismatch(self) -> None:
-        for missing_feed, drift in ((True, True), (False, True), (True, False), (False, False)):
-            with (
-                self.subTest(missing_feed=missing_feed, drift=drift),
-                patch(f"{self.command}.read_policy", return_value=self.policy_raw) as policy,
-                patch(f"{self.command}.read_bounded", return_value=self.raw) as feed,
-                patch("ip_geofeed.geofeed.files._require_commit"),
-                patch("ip_geofeed.geofeed.files._revision_blob") as blob,
-                patch(f"{self.command}.Transport") as transport,
-                patch("builtins.print") as output,
+    def test_only_one_final_confirmation_remains_at_regular_limit(self) -> None:
+        for marker in (CHECK, FINAL):
+            reader = Mock()
+            guard = adapter._ReferenceSession(reader, current_answers=256)
+            left, right = socket.socketpair()
+            with left, right:
+                left.sendall(marker)
+                if marker == FINAL:
+                    self.assertTrue(guard.serve(right))
+                    self.assertEqual(left.recv(1), CURRENT)
+                    left.sendall(FINAL)
+                self.assertFalse(guard.serve(right))
+                self.assertTrue(guard.rejected)
+                self.assertEqual(reader.current.call_count, int(marker == FINAL))
+
+    def test_full_url_sweep_has_independent_final_confirmation(self) -> None:
+        timer = Timer(7200)
+        reader = Mock(deadline=timer.deadline)
+        guard = adapter._ReferenceSession(reader)
+        left, right = socket.socketpair()
+        with left, right:
+
+            def confirm(budget: Deadline, marker: bytes = CHECK) -> bool:
+                budget.remaining()
+                left.sendall(marker)
+                if not guard.serve(right):
+                    raise OSError
+                return left.recv(1) == CURRENT
+
+            urls = frozenset(f"https://example.org/{i}" for i in range(4096))
+            selection = Discovery(urls, Check("authority", 1, 1))
+            transport = Mock()
+
+            def fetch(url: str, budget: Deadline, *, fresh: bool) -> Response:
+                timer.sleep(0.1)
+                return Response(200, b"match", {}, url)
+
+            transport.get.side_effect = fetch
+            result = verify_publication(
+                b"match",
+                lambda _: selection,
+                confirm,
+                transport,
+                timer.deadline,
+                final_currency=lambda budget: confirm(budget, FINAL),
+            )
+            self.assertEqual(result.outcome, "pass")
+            self.assertTrue(guard.final_accepted)
+            self.assertEqual({call.args[0] for call in transport.get.call_args_list}, urls)
+            self.assertGreater(reader.current.call_count, 3)
+            self.assertLess(reader.current.call_count, 10)
+
+    def test_bad_local_input_never_constructs_transport(self) -> None:
+        for mode in ("audit", "publication"):
+            for error, outcome in (
+                (InputError("invalid-policy"), "failure"),
+                (InputError("local-file-unavailable", severity="incomplete"), "incomplete"),
             ):
-                if missing_feed:
-                    feed.side_effect = FileNotFoundError()
-                    accepted = self.policy_raw
-                    mismatch = "policy-not-accepted-revision"
-                else:
-                    policy.side_effect = InputError("policy-unavailable", severity="incomplete")
-                    accepted = self.raw
-                    mismatch = "candidate-not-accepted-revision"
-                blob.return_value = accepted + b" " if drift else accepted
-                self.assertEqual(
-                    main("publication", ["--revision", self.revision]), 1 if drift else 2
-                )
-                document = json.loads(output.call_args.args[0])
-                if drift:
-                    self.assertEqual(document["findings"][0]["code"], mismatch)
-                self.assertEqual(
-                    document["stages"]["authority"]["reason"],
-                    "invalid-input" if drift else "unreadable-input",
-                )
-                transport.assert_not_called()
-
-    def test_live_commands_emit_one_final_line_with_actual_private_receipts(self) -> None:
-        cases: tuple[tuple[ReportMode, int, bool], ...] = (
-            ("audit", 200, False),
-            ("audit", 404, False),
-            ("audit", 404, True),
-            ("publication", 200, False),
-            ("publication", 404, False),
-        )
-        for mode, http, malformed in cases:
-            with self.subTest(mode=mode, http=http, malformed=malformed):
-                source = fake_evidence()
-                item = reg("8.8.8.0/24", (MANAGED,))
-                source.ranges.return_value = ([item], item)
-                source.transport.get.return_value = Response(http, self.raw, {}, MANAGED)
-                route = network("11.0.0.0/24")
-                evidence = ObservationEvidence(OBSERVATION_TIME, OBSERVATION_TIME, 1, 1, 1, 1)
-                source.observations.return_value = Observation((route,), evidence)
-                if malformed:
-                    source.observations.return_value = Mock(
-                        prefixes=(route,),
-                        evidence=ObservationEvidence(
-                            OBSERVATION_TIME, OBSERVATION_TIME, 1, 1, 0, 0
-                        ),
-                    )
-                source.rpki.return_value = "valid"
                 with (
-                    patch(f"{self.command}.Clock", return_value=Timer().clock),
-                    patch(f"{self.command}.read_bounded", return_value=self.raw),
-                    patch(f"{self.command}.load_policy", return_value=NO_POLICY),
-                    patch(f"{self.command}.read_policy", return_value=self.policy_raw),
-                    patch(f"{self.command}.require_accepted_inputs"),
-                    patch(f"{self.command}.Transport", return_value=source.transport),
-                    patch(f"{self.command}.Evidence", return_value=source),
-                    patch(f"{self.command}.current_main", return_value=True),
-                    patch("builtins.print") as output,
+                    patch.object(live, "_inputs", side_effect=error),
+                    patch.object(live, "Transport") as new,
                 ):
-                    status = main(mode, ["--revision", self.revision])
-                output.assert_called_once()
-                (line,) = output.call_args.args
-                report = decode_report(line, mode, self.revision)
-                self.assertIsNotNone(report.receipts)
-                expected = "incomplete" if malformed else "pass" if http == 200 else "failure"
-                self.assertEqual(report.outcome, expected)
-                self.assertEqual(status, {"pass": 0, "failure": 1, "incomplete": 2}[expected])
-                if malformed:
-                    self.assertIsNone(report.observations)
-                    self.assertLessEqual(
-                        {"malformed-bgp-observation", "feed-http-status"},
-                        {finding.code for finding in report.findings},
-                    )
-                elif mode == "audit":
-                    self.assertEqual(report.observations, evidence)
+                    self.assertEqual(live.run(mode, SHA).outcome, outcome)
+                    new.assert_not_called()
 
-    def test_receipt_encoding_failure_emits_one_incomplete_cli_line(self) -> None:
-        source = fake_evidence()
-        item = reg("8.8.8.0/24", (MANAGED,))
-        source.ranges.return_value = ([item], item)
-        source.transport.get.return_value = Response(200, self.raw, {}, MANAGED)
-        encode = encode_receipts
-        for invalid in (False, True):
-
-            def encode_boundary(
-                receipts: Receipts, *, corrupt: bool = invalid
-            ) -> dict[str, object]:
-                (row,) = receipts.selections
-                self.assertEqual(row.partition, 0)
-                if corrupt:
-                    receipts = replace(
-                        receipts, selections=(replace(row, partition=MAX_PARTITIONS),)
-                    )
-                return encode(receipts)
-
-            with (
-                self.subTest(invalid=invalid),
-                patch(f"{self.command}.Clock", return_value=Timer().clock),
-                patch(f"{self.command}.read_bounded", return_value=self.raw),
-                patch(f"{self.command}.read_policy", return_value=self.policy_raw),
-                patch(f"{self.command}.require_accepted_inputs"),
-                patch(f"{self.command}.Transport", return_value=source.transport),
-                patch(f"{self.command}.Evidence", return_value=source),
-                patch(f"{self.command}.current_main", return_value=True),
-                patch.object(encoding, "encode_receipts", side_effect=encode_boundary) as encoder,
-                patch("builtins.print") as output,
-            ):
-                self.assertEqual(
-                    main("publication", ["--revision", self.revision]), 2 if invalid else 0
-                )
-            encoder.assert_called_once()
-            output.assert_called_once()
-            (line,) = output.call_args.args
-            self.assertNotIn("\n", line)
-            result = decode_report(line, "publication", self.revision)
-            self.assertEqual(result.outcome, "incomplete" if invalid else "pass")
-            self.assertEqual(result.receipts is None, invalid)
-            self.assertEqual(
-                any(f.code == "receipt-evidence-unavailable" for f in result.findings), invalid
-            )
-
-    def test_inadmissible_candidates_never_construct_live_transport(self) -> None:
-        raw = b"".join(f"11.0.{i // 256}.{i % 256}/32,,,,\r\n".encode("ascii") for i in range(1024))
-        for delegations, status, code in (
-            (("11.0.0.0/32",), 1, "candidate-delegation-conflict"),
-            (("11.0.0.0/31",), 2, "candidate-scope-limit"),
+    def test_mismatched_accepted_blobs_stop_even_with_missing_sibling(self) -> None:
+        for missing, code in (
+            ("geofeed.csv", "policy-not-accepted-revision"),
+            ("geofeed-policy.json", "candidate-not-accepted-revision"),
         ):
-            policy = Policy(tuple(map(network, delegations)), frozenset())
-            policy_raw = json.dumps(
-                {"version": 1, "delegations": delegations, "https_ports": []}
-            ).encode("ascii")
-            modes: tuple[ReportMode, ...] = ("audit", "publication")
-            for mode in modes:
-                with (
-                    self.subTest(mode=mode, code=code),
-                    patch(f"{self.command}.load_policy", return_value=policy),
-                    patch(f"{self.command}.read_policy", return_value=policy_raw),
-                    patch(f"{self.command}.read_bounded", return_value=raw),
-                    patch(f"{self.command}.require_accepted_inputs"),
-                    patch(
-                        f"{self.command}.Transport",
-                        side_effect=AssertionError("live transport reached"),
-                    ) as transport,
-                    patch("builtins.print") as output,
-                ):
-                    self.assertEqual(main(mode, ["--revision", self.revision]), status)
-                    transport.assert_not_called()
-                    report = json.loads(output.call_args.args[0])
-                    self.assertEqual([finding["code"] for finding in report["findings"]], [code])
 
-    def test_admitted_aggregate_still_requires_independent_registry_evidence(self) -> None:
-        child = network("8.8.8.0/25")
-        policy_raw = b'{"version":1,"delegations":["8.8.8.0/25"],"https_ports":[]}'
-        modes: tuple[ReportMode, ...] = ("audit", "publication")
-        for mode in modes:
+            def blob(
+                rev: str, name: str, limit: int, *, allow_empty: bool = True, omitted: str = missing
+            ) -> bytes:
+                if name == omitted:
+                    raise InputError("base-revision-unavailable", severity="incomplete")
+                return b"different"
+
             with (
-                self.subTest(mode=mode),
-                patch(f"{self.command}.load_policy", return_value=Policy((child,), frozenset())),
-                patch(f"{self.command}.read_policy", return_value=policy_raw),
-                patch(f"{self.command}.read_bounded", return_value=self.raw),
-                patch(f"{self.command}.require_accepted_inputs"),
-                patch(f"{self.command}.Transport"),
-                patch(f"{self.command}.current_main", return_value=True),
-                patch(f"{self.command}.Evidence") as evidence,
-                patch("builtins.print") as output,
+                patch("ip_geofeed.feed.files._require_commit"),
+                patch("ip_geofeed.feed.files._revision_blob", side_effect=blob),
+                patch.object(live, "Transport") as new,
             ):
-                evidence.return_value.observations.side_effect = FetchError("http-timeout")
-                evidence.return_value.as_registrant.side_effect = FetchError("http-timeout")
-                self.assertEqual(main(mode, ["--revision", self.revision]), 2)
-            evidence.return_value.as_registrant.assert_called_once()
-            raw = output.call_args.args[0]
-            self.assertEqual(validate_report(raw, mode, self.revision), "incomplete")
-            report = json.loads(raw)
-            self.assertEqual(report["stages"]["input"]["state"], "complete")
-            self.assertEqual(
-                report["stages"]["authority"]["work"],
-                {"expected": 2, "attempted": 0, "evaluated": 0},
-            )
-            self.assertIn(
-                {"stage": "authority", "severity": "incomplete", "code": "http-timeout"},
-                report["findings"],
-            )
+                self.assertEqual(live.run("publication", SHA).findings, (Finding(code),))
+                new.assert_not_called()
 
-    def test_positive_bgp_without_rpki_exits_incomplete_despite_unrelated_warning(self) -> None:
-        def interrupted_audit(
-            _feed: Feed, _policy: Policy, _evidence: Evidence, _deadline: Deadline, report: Report
-        ) -> None:
-            report.record_observation(
-                ObservationEvidence(OBSERVATION_TIME, OBSERVATION_TIME, 1, 1, 1, 1),
-                (network("11.0.0.0/24"),),
-            )
-            complete_work(report, "bgp")
-            report.add("input", "warning", "input-warning")
+    def test_command_reads_accepted_bytes_and_requires_current_revision(self) -> None:
+        selection = Discovery(frozenset({URL}), Check("authority", 9, 9))
+        raw = Path("geofeed.csv").read_bytes()
+        for final, expected in ((True, "pass"), (False, "superseded"), (OSError(), "incomplete")):
+            with (
+                patch.object(live, "require_accepted_inputs") as accepted,
+                patch.object(live, "_discover", return_value=selection),
+                patch.object(live, "Transport") as transport,
+                patch.object(live, "current_main", side_effect=[True, True, final]),
+                redirect_stdout(io.StringIO()) as stream,
+            ):
+                transport.return_value.get.return_value = Response(200, raw, {}, URL)
+                status = live.main("publication", ["--revision", SHA])
+                result = decode(stream.getvalue().strip(), "publication", SHA)
+                self.assertEqual((result.outcome, result.exit_status), (expected, status))
+                self.assertNotIn(URL, stream.getvalue())
+                accepted.assert_called_once_with(SHA, raw, Path("geofeed-policy.json").read_bytes())
 
+    def test_invalid_channel_never_falls_back_to_public_api(self) -> None:
         with (
-            patch(f"{self.command}.load_policy", return_value=NO_POLICY),
-            patch(f"{self.command}.read_bounded", return_value=self.raw),
-            patch(f"{self.command}.Transport"),
-            patch(f"{self.command}.audit", side_effect=interrupted_audit),
-            patch("builtins.print") as output,
+            patch.dict(os.environ, {FD_ENV: "-1"}),
+            patch.object(live, "require_accepted_inputs"),
+            patch.object(live, "current_main") as api,
         ):
-            status = main("audit", ["--revision", self.revision])
-        self.assertEqual(status, 2)
-        raw = output.call_args.args[0]
-        document = json.loads(raw)
-        self.assertEqual(document["version"], 4)
-        self.assertEqual(document["stages"]["rpki"]["state"], "incomplete")
-        self.assertIn(
-            {"stage": "input", "severity": "warning", "code": "input-warning"}, document["findings"]
-        )
-        self.assertEqual(validate_report(raw, "audit", self.revision), "incomplete")
+            self.assertEqual(live.run("publication", SHA).outcome, "incomplete")
+            api.assert_not_called()
 
-    def test_audit_defaults_and_report_contract(self) -> None:
-        with (
-            patch(f"{self.command}.load_policy", return_value=NO_POLICY),
-            patch(f"{self.command}.read_bounded", return_value=self.raw),
-            patch(f"{self.command}.Transport"),
-            patch(f"{self.command}.audit") as audit_call,
-            patch("builtins.print") as output,
+    def test_bounded_channel_and_final_confirmation(self) -> None:
+        reader = Mock(deadline=Timer().deadline)
+        session = adapter._ReferenceSession(reader)
+        line = (encode(CLEAN, "publication", SHA) + "\n").encode()
+        left, right = socket.socketpair()
+        with left, right:
+            for marker in (CHECK, FINAL):
+                with self.assertRaises(ValueError):
+                    adapter._verified(line, 0, "publication", SHA, session)
+                left.sendall(marker)
+                self.assertTrue(session.serve(right))
+                self.assertEqual(left.recv(1), CURRENT)
+            self.assertEqual(adapter._verified(line, 0, "publication", SHA, session), CLEAN)
+            left.sendall(b"x")
+            self.assertFalse(session.serve(right))
+            self.assertEqual(reader.current.call_count, 2)
+            with self.assertRaises(ValueError):
+                adapter._verified(line, 0, "publication", SHA, session)
+
+    def test_no_child_credentials_or_runner_command_files(self) -> None:
+        probe = "import os;print(sorted(k for k in os.environ if k.startswith(('GH','GITHUB'))))"
+        with patch.dict(
+            os.environ,
+            {"GH_REF_TOKEN": "private", "GITHUB_OUTPUT": "private", "GITHUB_TOKEN": "private"},
         ):
-            self.assertEqual(main("audit", []), 2)
-        self.assertEqual(audit_call.call_args.args[2].asn, 149794)
-        document = json.loads(output.call_args.args[0])
-        self.assertEqual(
-            (document["version"], document["mode"], document["outcome"]), (4, "audit", "incomplete")
-        )
-        self.assertEqual(document["stages"]["input"]["state"], "complete")
-
-    def test_publication_defaults_and_forwards_superseded_outcome(self) -> None:
-        def verify(
-            raw: bytes,
-            _: object,
-            current: Callable[[Deadline], bool],
-            transport: object,
-            deadline: Deadline,
-            report: Report,
-            *,
-            final_currency: Callable[[Deadline], bool] | None,
-            checkpoints: MainRefChecks | None,
-        ) -> None:
-            self.assertEqual(raw, self.raw)
-            self.assertIs(transport, client.return_value)
-            self.assertFalse(current(deadline))
-            self.assertIsNone(final_currency)
-            self.assertIsNone(checkpoints)
-            stale_currency(report)
-
-        with (
-            patch(f"{self.command}.read_policy", return_value=self.policy_raw),
-            patch(f"{self.command}.read_bounded", return_value=self.raw),
-            patch(f"{self.command}.require_accepted_inputs") as accepted,
-            patch(f"{self.command}.Transport") as client,
-            patch(f"{self.command}.current_main", return_value=False) as currency,
-            patch(f"{self.command}.verify_publication", side_effect=verify),
-            patch("builtins.print") as output,
-        ):
-            self.assertEqual(main("publication", ["--revision", self.revision]), 3)
-        accepted.assert_called_once_with(self.revision, self.raw, self.policy_raw)
-        self.assertEqual(
-            currency.call_args.args[:3],
-            (client.return_value, "daryll-swer/ip-geofeed", self.revision),
-        )
-        document = json.loads(output.call_args.args[0])
-        self.assertEqual((document["mode"], document["outcome"]), ("publication", "superseded"))
-
-    def test_broken_ci_channel_does_not_fall_back_to_anonymous_currency(self) -> None:
-        for env in ({FD_ENV: "-1"}, {END_ENV: "nan"}, {FD_ENV: "2", END_ENV: "100"}):
-            with (
-                self.subTest(env=env),
-                patch.dict(os.environ, env, clear=True),
-                patch(f"{self.command}.read_policy", return_value=self.policy_raw),
-                patch(f"{self.command}.read_bounded", return_value=self.raw),
-                patch(f"{self.command}.require_accepted_inputs"),
-                patch(f"{self.command}.Transport"),
-                patch(f"{self.command}.current_main") as anonymous,
-                patch(f"{self.command}._discover_publication") as discovery,
-                patch("builtins.print") as output,
-            ):
-                status = main("publication", ["--revision", self.revision])
-            anonymous.assert_not_called()
-            discovery.assert_not_called()
-            self.assertEqual(status, 2)
-            raw = output.call_args.args[0]
-            self.assertEqual(validate_report(raw, "publication", self.revision), "incomplete")
-            self.assertIn("main-reference-ipc-unavailable", raw)
-
-    def test_inherited_connector_bounds_and_consumes_private_environment(self) -> None:
-        for reply, expected in (
-            (b"+", True),
-            (b"-", False),
-            (b"+other", None),
-            (b"!", None),
-            (b"", None),
-        ):
-            with self.subTest(reply=reply):
-                original, parent = socket.socketpair()
-                with original, parent:
-                    fd = os.dup(original.fileno())
-                    if reply:
-                        parent.sendall(reply)
-                    parent.shutdown(socket.SHUT_WR)
-                    timer = Timer(100)
-                    with (
-                        patch.dict(os.environ, {FD_ENV: str(fd), END_ENV: "55"}, clear=True),
-                        inherited_main_ref(timer.deadline) as (budget, reference),
-                    ):
-                        self.assertIsNotNone(reference)
-                        assert reference is not None
-                        self.assertEqual(budget.end, 55)
-                        self.assertNotIn(FD_ENV, os.environ)
-                        self.assertNotIn(END_ENV, os.environ)
-                        self.assertFalse(os.get_inheritable(fd))
-                        if expected is None:
-                            with self.assertRaisesRegex(
-                                FetchError, "main-reference-(ipc-)?unavailable"
-                            ):
-                                reference.final(budget)
-                        else:
-                            self.assertIs(reference.final(budget), expected)
-                        self.assertEqual(parent.recv(2), b"F")
-                    with self.assertRaises(OSError):
-                        os.fstat(fd)
-
-    def test_publication_rejects_missing_revision_and_old_mode_option(self) -> None:
-        cases: tuple[tuple[ReportMode, list[str]], ...] = (
-            ("publication", []),
-            ("audit", ["--mode", "audit"]),
-            ("audit", ["--json-report=report.json"]),
-            ("publication", ["--revision", self.revision, "--json-rep=report.json"]),
-        )
-        for mode, argv in cases:
-            with (
-                self.subTest(mode=mode, argv=argv),
-                redirect_stderr(io.StringIO()),
-                patch(f"{self.command}.Transport") as client,
-                patch("builtins.print") as output,
-                self.assertRaises(SystemExit) as exit_status,
-            ):
-                main(mode, argv)
-            self.assertEqual(exit_status.exception.code, 2)
-            client.assert_not_called()
-            output.assert_not_called()
-
-    def test_typed_input_errors_stop_before_creating_transport(self) -> None:
-        for error in (
-            InputError("policy-unavailable", severity="incomplete"),
-            InputError("invalid-policy"),
-            InputError("synthetic-limit"),
-        ):
-            with (
-                self.subTest(error=error),
-                patch(f"{self.command}.load_policy", side_effect=error),
-                patch(f"{self.command}.Transport") as client,
-                patch("builtins.print") as output,
-            ):
-                self.assertEqual(main("audit", []), {"failure": 1, "incomplete": 2}[error.severity])
-            client.assert_not_called()
-            output.assert_called_once()
-            document = json.loads(output.call_args.args[0])
-            self.assertEqual(document["outcome"], error.severity)
-            self.assertEqual(
-                document["findings"],
-                [{"stage": "input", "severity": error.severity, "code": error.code}],
+            output, status = adapter._capture(
+                [sys.executable, *STRICT_FLAGS, "-c", probe], 10, adapter._Cancellation(), None
             )
+        self.assertEqual((output, status), (b"[]\n", 0))
 
-    def test_unavailable_accepted_blob_is_incomplete_before_transport(self) -> None:
-        with (
-            patch(f"{self.command}.read_policy", return_value=self.policy_raw),
-            patch(f"{self.command}.read_bounded", return_value=self.raw),
-            patch(
-                f"{self.command}.require_accepted_inputs",
-                side_effect=InputError("accepted-feed-unavailable", severity="incomplete"),
+    def test_child_cannot_stamp_itself_or_hide_exit(self) -> None:
+        for run, exit_code in ((BINDING, 0), (None, 1)):
+            line = (encode(AUDIT, "audit", SHA, run) + "\n").encode()
+            with self.assertRaises(ValueError):
+                adapter._verified(line, exit_code, "audit", SHA, None)
+
+
+class ResultTests(unittest.TestCase):
+    def test_missing_scopes_and_contradictions(self) -> None:
+        clean = encode(AUDIT, "audit", SHA, BINDING)
+        self.assertEqual(decode(clean, "audit", SHA, BINDING), AUDIT)
+        for bad in (
+            clean.replace('"version":1', '"version":4'),
+            clean.replace('"version":1', '"version":1,"version":1'),
+            clean.replace("[13,4]", "[13,3]"),
+            clean.replace("9,9", "9,8"),
+            clean.replace("7,7", "7,true"),
+            clean.replace("7,7", "0,0"),
+            clean.replace("7,7", "6,7"),
+            clean.replace("rpki", "feeds"),
+            clean.replace("true", "false"),
+            clean.replace("[]", '[["private",null]]'),
+            clean + " " * 33000,
+            *(
+                encode(Result(AUDIT.checks[:i] + AUDIT.checks[i + 1 :]), "audit", SHA, BINDING)
+                for i in range(3)
             ),
-            patch(f"{self.command}.Transport") as client,
-            patch("builtins.print") as output,
         ):
-            self.assertEqual(main("publication", ["--revision", self.revision]), 2)
-        client.assert_not_called()
-        output.assert_called_once()
-        document = json.loads(output.call_args.args[0])
-        self.assertEqual(document["outcome"], "incomplete")
-        self.assertEqual(document["stages"]["currency"]["reason"], "unreadable-input")
+            with self.assertRaises(ValueError):
+                decode(bad, "audit", SHA, BINDING)
 
-    def test_publication_byte_mismatch_fails_locally_before_transport(self) -> None:
-        with (
-            patch(f"{self.command}.read_policy", return_value=self.policy_raw),
-            patch(f"{self.command}.read_bounded", return_value=self.raw),
-            patch(
-                f"{self.command}.require_accepted_inputs",
-                side_effect=InputError("candidate-not-accepted-revision"),
-            ),
-            patch(f"{self.command}.Transport") as client,
-            patch("builtins.print") as output,
-        ):
-            self.assertEqual(main("publication", ["--revision", self.revision]), 1)
-        client.assert_not_called()
-        document = json.loads(output.call_args.args[0])
-        self.assertEqual(document["stages"]["input"]["state"], "complete")
-        self.assertEqual(document["findings"][0]["code"], "candidate-not-accepted-revision")
+    def test_one_lookup_does_not_support_two_disputed_causes(self) -> None:
+        unrelated = Finding("rpki-invalid-length", network("9.9.9.0/24"))
+        stops = (
+            Finding("authority-unavailable", network("8.8.8.0/24")),
+            Finding("authority-unavailable"),
+        )
+        for pair in (stops, stops[::-1]):
+            result = Result((Check("authority", 9, 8), *AUDIT.checks[1:]), (*pair, unrelated))
+            got = decode(encode(result, "audit", SHA), "audit", SHA)
+            self.assertEqual(got.outcome, "incomplete")
+            self.assertEqual(got.findings, (unrelated, Finding("diagnosis-disputed")))
+
+    def test_reporting_limit_cannot_hide_failure_or_create_pass(self) -> None:
+        findings = tuple(
+            Finding("authority-unavailable", network(f"8.8.{i}.0/24")) for i in range(110)
+        )
+        fail = Finding("rpki-invalid-asn", network("9.9.9.0/24"))
+        result = Result(AUDIT.checks, (*findings, fail))
+        line = encode(result, "audit", SHA)
+        got = decode(line, "audit", SHA)
+        self.assertIn(fail, got.findings)
+        self.assertEqual(got.outcome, "incomplete")
+        self.assertLessEqual(len(line), 32768)

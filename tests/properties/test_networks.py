@@ -9,8 +9,8 @@ from unittest.mock import ANY, Mock
 from ip_geofeed.authority.authorisation import supporting_route
 from ip_geofeed.authority.discovery import partition
 from ip_geofeed.authority.evidence import Evidence
-from ip_geofeed.authority.routing import Rpki
 from ip_geofeed.domain.networks import Network, Span, network
+from ip_geofeed.routing import Rpki
 from tests.support.fixtures import Timer, response
 
 ASN = 149794

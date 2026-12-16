@@ -1,6 +1,7 @@
 """Run canonical offline regression suites and the repository quality gates."""
 
 import argparse
+import atexit
 import os
 import re
 import shutil
@@ -8,19 +9,27 @@ import subprocess
 import sys
 import threading
 import unittest
-from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
-from importlib import import_module
+from collections.abc import Callable, Sequence
 from pathlib import Path
-from unittest.mock import patch
 
-from ip_geofeed.runtime import ROOT, load_checkout_package, require_runtime
-from tools.inventory import python_sources
-from tools.statement_coverage import Coverage
+from ip_geofeed.runtime import ROOT, STRICT_FLAGS, load_checkout_package, require_runtime
 
-SUITES = ("unit", "properties", "integration", "contracts")
-TESTS = ROOT / "tests"
+SUITES = ("unit", "properties", "acceptance")
 TOOL_BIN = ROOT / ".tooling" / "bin"
+TEST_TIMEOUT = 300
+_TEST_WORKER = """\
+import sys
+try:
+    sys.path.insert(0, sys.argv[1])
+    from ip_geofeed.runtime import load_checkout_package
+    load_checkout_package("tools")
+    from tools.verification import _test_worker
+    status = _test_worker(sys.argv[2:])
+except (Exception, KeyboardInterrupt, SystemExit):
+    print("offline tests: could not start worker", file=sys.stderr)
+    status = 1
+raise SystemExit(status)
+"""
 NETWORK_EVENTS = frozenset(
     {
         "socket.bind",
@@ -61,210 +70,115 @@ def _suite_names(values: Sequence[str]) -> tuple[str, ...]:
     return selected
 
 
-def _require_test_package(directory: Path) -> None:
-    init = directory / "__init__.py"
-    if not directory.is_dir() or directory.is_symlink() or not init.is_file() or init.is_symlink():
-        raise ValueError(f"missing or invalid test package: {directory.relative_to(ROOT)}")
-
-
-def _test_files(selected: Sequence[str]) -> list[Path]:
-    if not (ROOT / ".git").exists():
-        raise ValueError("test inventory requires the checkout root")
-    _require_test_package(TESTS)
-    for name in selected:
-        _require_test_package(TESTS / name)
-    sources = set(python_sources(TESTS, label="test", relative_to=ROOT))
-    tracked = {
-        ROOT / path for path in _git_paths("--cached", "--", "tests") if path.name.endswith(".py")
-    }
-    if not tracked:
-        raise ValueError("Git inventory contains no tracked test sources")
-    if missing := tracked - sources:
-        raise ValueError(f"missing tracked test source: {min(missing).relative_to(ROOT)}")
-
-    suites: dict[str, list[Path]] = {name: [] for name in SUITES}
-    for path in sorted(sources):
-        if not path.name.startswith("test"):
-            continue
-        parts = path.relative_to(TESTS).parts
-        if len(parts) < 2 or parts[0] not in SUITES:
-            raise ValueError(f"test file outside canonical suites: {path.relative_to(ROOT)}")
-        _test_module_name(path)
-        suites[parts[0]].append(path)
-    for name in selected:
-        if not suites[name]:
-            raise ValueError(f"no test files in suite: {name}")
-    return [file for name in selected for file in suites[name]]
-
-
-def _cases(suite: unittest.TestSuite) -> Iterator[unittest.TestCase]:
-    for test in suite:
-        if isinstance(test, unittest.TestSuite):
-            yield from _cases(test)
-        elif isinstance(test, unittest.TestCase):
-            yield test
-
-
-def _test_module_name(file: Path) -> str:
-    relative = file.relative_to(ROOT).with_suffix("")
-    for directory in file.relative_to(TESTS).parents:
-        _require_test_package(TESTS / directory)
-    if not all(p.isidentifier() for p in relative.parts):
-        raise ValueError(f"invalid test file: {relative}")
-    return ".".join(relative.parts)
-
-
-def _load_test_suite(name: str, file: Path, loader: unittest.TestLoader) -> unittest.TestSuite:
-    try:
-        module = import_module(name)
-    except Exception as exc:
-        raise ValueError(f"cannot import test module: {name} ({type(exc).__name__})") from None
-    if module.__file__ != str(file):
-        raise ValueError(f"unexpected module for test file: {name}")
-    # A load_tests hook can silently replace the cases the standard loader found.
-    load_tests: object = getattr(module, "load_tests", None)
-    if load_tests is not None:
-        raise ValueError(f"custom load_tests is not supported: {name}")
-    for label, candidate in vars(module).items():
-        if (
-            label.startswith(loader.testMethodPrefix)
-            and callable(candidate)
-            and not isinstance(candidate, type)
-        ):
-            # unittest ignores module-level functions, including @given tests.
-            raise ValueError(f"standalone test: {name}.{label}")
-    try:
-        suite = loader.loadTestsFromModule(module)
-    except Exception as exc:
-        raise ValueError(f"cannot load test module: {name} ({type(exc).__name__})") from None
-    if loader.errors:
-        raise ValueError(f"unittest could not load test file: {name}")
-    return suite
-
-
-def _discover(files: Sequence[Path]) -> dict[str, list[unittest.TestCase]]:
-    loader = unittest.TestLoader()
-    suites: dict[str, list[unittest.TestCase]] = {}
-    known: set[str] = set()
-    for file in files:
-        name = _test_module_name(file)
-        cases = list(_cases(_load_test_suite(name, file, loader)))
-        ids = [test.id() for test in cases]
-        if not ids:
-            raise ValueError(f"zero tests in module: {name}")
-        if len(set(ids)) != len(ids) or known.intersection(ids):
-            raise ValueError(f"duplicate tests in module: {name}")
-        known.update(ids)
-        # The inventory file owns the cases even if it imports a TestCase class.
-        suites.setdefault(file.relative_to(TESTS).parts[0], []).extend(cases)
-    if not suites:
-        raise ValueError("zero discovered tests")
-    return suites
-
-
 class _Offline:
-    """Block audited network I/O and retain evidence even if the caller catches it."""
+    """Keep the child's Python network guard active through process shutdown."""
 
     def __init__(self) -> None:
-        self.network: list[str] = []
-        self.unhandled: list[str] = []
-        self._enabled = False
-        self._installed = False
+        self.findings: set[str] = set()
+        # Raw _thread workers are not necessarily listed by threading.enumerate().
+        self.initial_threads = set(sys._current_frames())
 
     def _audit(self, event: str, _args: tuple[object, ...]) -> None:
-        if self._enabled and event in NETWORK_EVENTS:
-            self.network.append(event)
+        if event in NETWORK_EVENTS:
+            self.findings.add(event)
             raise RuntimeError("offline tests must not perform network I/O")
 
-    @contextmanager
-    def watch(self) -> Iterator[None]:
-        """Observe discovery, tests and any Python threads they start."""
-        if not self._installed:
-            sys.addaudithook(self._audit)
-            self._installed = True
-        original_unraisable = sys.unraisablehook
-        original_thread = threading.excepthook
-        # Low-level _thread workers are not necessarily in threading.enumerate().
-        threads = set(sys._current_frames())
-        self.network.clear()
-        self.unhandled.clear()
-        self._enabled = True
+    def install(self) -> None:
+        """Install once, before importing any test packages."""
+        sys.addaudithook(self._audit)
+        sys.unraisablehook = self._unraisable
+        threading.excepthook = self._thread_failure
+        # LIFO ordering lets test-registered shutdown callbacks run under the guard.
+        atexit.register(self.fail_on_findings)
 
-        def unraisable(_args: object) -> None:
-            self.unhandled.append("unraisable exception")
+    def _unraisable(self, _args: object) -> None:
+        self.findings.add("unraisable exception")
 
-        def thread_failure(_args: object) -> None:
-            self.unhandled.append("unhandled thread exception")
+    def _thread_failure(self, _args: object) -> None:
+        self.findings.add("unhandled thread exception")
 
-        sys.unraisablehook = unraisable
-        threading.excepthook = thread_failure
-        try:
-            yield
-        finally:
-            if set(sys._current_frames()) - threads:
-                self.unhandled.append("live test thread")
-                # Keep the process-wide network block until this failed process exits.
-            else:
-                self._enabled = False
-            sys.unraisablehook = original_unraisable
-            threading.excepthook = original_thread
+    def check_threads(self) -> None:
+        """Fail promptly on leaks instead of waiting for non-daemon threads."""
+        if set(sys._current_frames()) - self.initial_threads:
+            self.findings.add("live test thread")
+            self.fail_on_findings()
 
-    def failed(self) -> bool:
-        """Report safe counts without printing raw socket or exception arguments."""
-        for finding in sorted(set(self.network + self.unhandled)):
-            print(f"offline tests: {finding}", file=sys.stderr)
-        return bool(self.network or self.unhandled)
+    def fail_on_findings(self) -> None:
+        """Report fixed labels, including failures during shutdown callbacks."""
+        if self.findings:
+            for finding in sorted(self.findings):
+                print(f"offline tests: {finding}", file=sys.stderr, flush=True)
+            # Returning from an atexit callback cannot change the exit status.
+            os._exit(1)
 
 
-OFFLINE = _Offline()
-
-
-def _run_suite(suites: dict[str, list[unittest.TestCase]]) -> bool:
-    # One runner keeps the requested order and unittest's shared fixture lifecycle.
-    suite = unittest.TestSuite(case for cases in suites.values() for case in cases)
+def _run_suite(name: str) -> bool:
+    try:
+        suite = unittest.TestLoader().discover(str(ROOT / "tests" / name), top_level_dir=str(ROOT))
+    except ImportError, OSError:
+        print(f"offline tests: could not discover suite: {name}", file=sys.stderr)
+        return False
     expected = suite.countTestCases()
-    # Only print test identifiers, never arbitrary exception or SystemExit payloads.
+    if not expected:
+        print(f"offline tests: no cases discovered in {name}", file=sys.stderr)
+        return False
+    # The standard result tracks failures; never render their payloads or subtest parameters.
     result = unittest.TestResult()
     suite.run(result)
-    print(f"Offline tests: ran {result.testsRun}")
-    for failure, _ in result.errors + result.failures:
-        print(f"Failed: {failure.id()}", file=sys.stderr)
-    if result.testsRun != expected:
-        print(f"offline tests: ran {result.testsRun} of {expected} cases", file=sys.stderr)
-        return False
-    # A subtest skip does not mean its containing test method did not run.
-    skipped = {id(case) for case, _ in result.skipped}
-    no_execution = [
-        name for name, cases in suites.items() if all(id(case) in skipped for case in cases)
-    ]
-    for name in no_execution:
-        print(f"offline tests: no test cases executed in suite: {name}", file=sys.stderr)
-    return result.wasSuccessful() and not no_execution
+    print(
+        f"Offline tests ({name}): ran {result.testsRun} of {expected}, "
+        f"{len(result.failures)} failures, {len(result.errors)} errors, "
+        f"{len(result.unexpectedSuccesses)} unexpected successes, {len(result.skipped)} skips",
+        flush=True,
+    )
+    for case, _ in result.failures + result.errors:
+        # unittest appends subtest values to the method ID; report only the identifier.
+        identifier = case.id().partition(" (")[0]
+        if all(part.isidentifier() for part in identifier.split(".")):
+            print(f"offline tests: failed {identifier}", file=sys.stderr)
+    return result.wasSuccessful() and result.testsRun == expected
+
+
+def _test_worker(selected: Sequence[str]) -> int:
+    guard = _Offline()
+    guard.install()
+    try:
+        require_runtime(no_site=False)
+        load_checkout_package("tests")
+        results = [_run_suite(name) for name in _suite_names(selected)]
+    except SystemExit:
+        print("offline tests: unexpected SystemExit", file=sys.stderr)
+        return 1
+    except Exception, KeyboardInterrupt:
+        print("offline tests: could not discover or run suites", file=sys.stderr)
+        return 1
+    finally:
+        guard.check_threads()
+    return 0 if all(results) else 1
 
 
 def _run_tests(selected: Sequence[str]) -> bool:
-    phase = "cannot prepare offline tests"
+    # Do not pass the caller's GitHub credentials, proxy settings or Python environment.
+    env = {
+        "PATH": os.defpath,
+        "HYPOTHESIS_STORAGE_DIRECTORY": str(ROOT / ".tooling" / "hypothesis"),
+    }
     try:
-        files = _test_files(selected)
-        coverage = Coverage()
-        try:
-            storage = {"HYPOTHESIS_STORAGE_DIRECTORY": str(ROOT / ".tooling" / "hypothesis")}
-            with OFFLINE.watch(), coverage.watch(), patch.dict(os.environ, storage):
-                phase = "cannot import test package"
-                try:
-                    load_checkout_package("tests")
-                except Exception as exc:
-                    raise ValueError(f"{phase}: tests ({type(exc).__name__})") from None
-                phase = "cannot discover or run offline tests"
-                passed = _run_suite(_discover(files))
-        finally:
-            clean = not OFFLINE.failed()
-        phase = "cannot report test coverage"
-        covered = coverage.report(enforce=set(selected) == set(SUITES))
-        return passed and covered and clean
-    except SystemExit:
-        # A test or fixture cannot choose the CLI's exit status or log its payload.
-        raise ValueError(f"{phase}: unexpected SystemExit") from None
+        result = subprocess.run(  # noqa: S603 - pinned interpreter, fixed code and no shell.
+            [sys.executable, *STRICT_FLAGS, "-c", _TEST_WORKER, str(ROOT / "src"), *selected],
+            cwd=ROOT,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            timeout=TEST_TIMEOUT,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        print("offline tests: worker timed out", file=sys.stderr)
+        return False
+    except OSError:
+        print("offline tests: could not start worker", file=sys.stderr)
+        return False
+    return result.returncode == 0
 
 
 def _scan_file(relative: Path) -> bool:

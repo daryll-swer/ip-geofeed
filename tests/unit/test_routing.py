@@ -4,20 +4,18 @@ import unittest
 from datetime import UTC, datetime
 from unittest.mock import Mock
 
+from ip_geofeed.audit import audit
 from ip_geofeed.authority.asn import as_number
 from ip_geofeed.authority.authorisation import supporting_route
 from ip_geofeed.authority.evidence import Evidence
 from ip_geofeed.authority.registration import Registration
-from ip_geofeed.authority.routing import fetch_irr_routes
 from ip_geofeed.domain.networks import Network, Span, network
-from ip_geofeed.domain.policy import Policy
-from ip_geofeed.domain.reports import Report
-from ip_geofeed.evidence.encoding import finalise_report
-from ip_geofeed.geofeed.parser import Feed
+from ip_geofeed.feed.parser import Feed
 from ip_geofeed.networking.deadlines import FetchError
 from ip_geofeed.networking.transport import Response
-from ip_geofeed.operations.audit import audit
-from tests.support.fixtures import Timer, complete_work, issue_lines, response, serialise_fixture
+from ip_geofeed.results import Finding, Result
+from ip_geofeed.routing import fetch_irr_routes
+from tests.support.fixtures import Timer, response
 
 ASN = 149794
 REVISION = "a" * 40
@@ -103,7 +101,7 @@ class RegistryRouteEdgeTests(unittest.TestCase):
                         )
 
 
-def audit_route(timer: Timer, route: Network, validation_reply: Response) -> Report:
+def audit_route(timer: Timer, route: Network, validation_reply: Response) -> Result:
     transport = Mock()
     transport.ports = frozenset()
     transport.get.side_effect = [
@@ -125,16 +123,7 @@ def audit_route(timer: Timer, route: Network, validation_reply: Response) -> Rep
     evidence.as_registrant.return_value = "ORG-OWNER"
     registration = Registration(Span.of(route), "ORG-OWNER", (URL,))
     evidence.ranges.return_value = ([registration], registration)
-    report = Report("audit", REVISION)
-    complete_work(report, "input")
-    audit(
-        Feed({route: ("", "", "", "")}, ()),
-        Policy((), frozenset()),
-        evidence,
-        timer.deadline,
-        report,
-    )
-    return report
+    return audit(Feed({route: ("", "", "", "")}, ()), evidence, timer.deadline)
 
 
 class RoutingCorroborationTests(unittest.TestCase):
@@ -234,21 +223,8 @@ class RoutingCorroborationTests(unittest.TestCase):
                     too_long = roa(block, ASN, maximum)
                     vrps = (foreign, too_long) if label == "invalid_asn" else (too_long, foreign)
                     report = audit_route(self.timer, route, validation(route, label, *vrps))
-                    self.assertEqual(finalise_report(report.snapshot()).outcome, "failure")
-                    self.assertEqual(report.stages["rpki"].state, "complete")
-                    self.assertEqual(report.stages["rpki"].work.evaluated, 1)
-                    self.assertEqual(
-                        [
-                            (row["code"], row["prefix"])
-                            for row in report.findings
-                            if row["stage"] == "rpki"
-                        ],
-                        [("rpki-invalid-asn", str(route)), ("rpki-invalid-length", str(route))],
-                    )
-                    complete, lines = issue_lines(serialise_fixture(report), "audit", REVISION)
-                    self.assertFalse(complete)
-                    self.assertTrue(any("rpki-invalid-asn" in line for line in lines))
-                    self.assertTrue(any("rpki-invalid-length" in line for line in lines))
+                    self.assertEqual(report.outcome, "failure")
+                    self.assertIn(Finding("rpki-invalid-asn-and-length", route), report.findings)
 
     def test_bad_lease_evidence_does_not_fall_back_to_irr(self) -> None:
         bad = validation(V4, "invalid_length", roa(str(V4), "AS0", 24))
@@ -260,16 +236,8 @@ class RoutingCorroborationTests(unittest.TestCase):
             supporting_route(V4, Span.of(V4), (V4,), self.evidence, self.timer.deadline)
         self.assertNotIn(V4, self.evidence.rpki_cache)
         report = audit_route(self.timer, V4, bad)
-        self.assertEqual(report.stages["rpki"].state, "incomplete")
-        self.assertIn(
-            {
-                "stage": "rpki",
-                "severity": "incomplete",
-                "code": "malformed-rpki-evidence",
-                "prefix": str(V4),
-            },
-            report.findings,
-        )
+        self.assertEqual(report.outcome, "incomplete")
+        self.assertIn(Finding("rpki-unavailable", V4), report.findings)
 
     def test_invalid_supporting_block_beats_irr_only_but_not_independent_validity(self) -> None:
         row = network("8.8.8.1")

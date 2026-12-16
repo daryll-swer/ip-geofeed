@@ -7,7 +7,10 @@ from ip_geofeed.authority.registration import (
     fetch_as_registrant,
     fetch_rdap,
 )
-from ip_geofeed.authority.routing import (
+from ip_geofeed.domain.networks import Network, Span
+from ip_geofeed.networking.deadlines import Deadline, FetchError
+from ip_geofeed.networking.transport import Transport
+from ip_geofeed.routing import (
     Observation,
     Rpki,
     RpkiState,
@@ -15,9 +18,6 @@ from ip_geofeed.authority.routing import (
     fetch_observations,
     fetch_rpki,
 )
-from ip_geofeed.domain.networks import Network, Span
-from ip_geofeed.networking.deadlines import Deadline, FetchError
-from ip_geofeed.networking.transport import Transport
 
 
 class Evidence:

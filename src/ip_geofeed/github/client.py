@@ -29,9 +29,7 @@ class Operation(Enum):
     MAIN_REF = "main-ref"
     RUN = "workflow-run"
     RUNS = "workflow-runs"
-    ISSUES = "issue-list"
     ISSUE = "issue-read"
-    CREATE = "issue-create"
     PATCH = "issue-patch"
 
 
@@ -226,16 +224,9 @@ class GitHubAPI:
 
     def write(self, operation: Operation, path: str, payload: dict[str, str]) -> Reply:
         """Send one mutation; never wait or retry after the caller's guard."""
-        if operation not in {Operation.CREATE, Operation.PATCH}:
+        if operation is not Operation.PATCH:
             raise ValueError("invalid write operation")
-        return self._request(
-            operation,
-            path,
-            "POST" if operation is Operation.CREATE else "PATCH",
-            payload,
-            self.deadline,
-            None,
-        )
+        return self._request(operation, path, "PATCH", payload, self.deadline, None)
 
     def _exchange(
         self,
@@ -296,7 +287,7 @@ class GitHubAPI:
         limit: int | None,
     ) -> Reply:
         read = method == "GET"
-        expected = 201 if method == "POST" else 200
+        expected = 200
         attempts = READ_ATTEMPTS if read else 1
         for attempt in range(1, attempts + 1):
             if read:
