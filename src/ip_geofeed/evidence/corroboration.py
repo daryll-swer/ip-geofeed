@@ -1,5 +1,6 @@
 """Corroborate public selections and diagnostics against the accepted policy."""
 
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -329,12 +330,11 @@ def authority_attribution(
     invalid = bound.invalid if bound is not None else frozenset()
     slots: tuple[AuthoritySlot, ...] | None = None
     if receipts is not None:
-        selected = (
-            bound.attached.keys() if bound is not None else {r.prefix for r in receipts.selections}
+        counts = Counter(
+            (r.prefix, r.delegated) for r in receipts.selections if r.prefix not in invalid
         )
-        managed = {r.prefix for r in receipts.selections if not r.delegated} - invalid
         slots = tuple(
-            AuthoritySlot(state, i in selected and i not in invalid, i in managed)
+            AuthoritySlot(state, counts[i, False], counts[i, True])
             for i, state in enumerate(receipts.authority)
         )
     aggregate = slots if bound is None else None

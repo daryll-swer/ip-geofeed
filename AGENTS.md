@@ -121,6 +121,10 @@ snapshot from the same collector. Only the changed draft should lose
 receipts. Compare one warning with 101 copies and 101 distinct rows.
 For interrupted registration, pair a denial with selection notes on
 one and two addresses, with and without the receipt projection.
+Insert an unrecorded timeout and a valid input advisory together.
+Only the advisory should survive, with no recovery. Without trusted
+policy, permute anonymous receipts: an owned miss and a selection
+cannot both fit one /32. Keep the /31 control and an unrelated claim.
 With two evaluations and one named failure, substitute the singleton
 digest for both commitments. Keep the true two-route digest as a
 control. A mismatch with a partial list alone proves no exclusion.

@@ -6,10 +6,12 @@ from collections.abc import Hashable, Iterable, Mapping
 from dataclasses import dataclass, replace
 
 from ip_geofeed.domain.common import load_json, object_fields
-from ip_geofeed.domain.execution import Disposition, IdentityEvidence
-from ip_geofeed.domain.obligations import PrefixWitness, cover
+from ip_geofeed.domain.execution import Disposition, IdentityEvidence, StageReason, Work
+from ip_geofeed.domain.findings import EMPTY_BGP, INPUT_ADVISORIES, NO_MANAGED, OWNED_UNDISCOVERABLE
+from ip_geofeed.domain.obligations import PrefixPartition, PrefixWitness, cover
 from ip_geofeed.domain.observations import ObservationEvidence
 from ip_geofeed.domain.reports import (
+    DELEGATED_FEED_WARNING,
     FINDING_LIMIT,
     MAX_FINDINGS,
     MAX_REPORT_CHARS,
@@ -46,6 +48,7 @@ from ip_geofeed.evidence.receipts import (
 )
 
 RUN_BINDING_RESERVE = 65
+MAX_DRAFT_ADDITIONS = 2 * MAX_FINDINGS  # Allow a full public batch and its replay.
 
 
 def _state(
@@ -206,6 +209,14 @@ def _qualified_stage(
 ) -> tuple[set[_Binding], tuple[_Binding, ...], bool]:
     results = dict(work.results)
     urls = dict(evidence.urls)
+    # A duplicate key is ambiguous, not last-writer-wins. A missing
+    # disposition can mean interruption, so do not just drop the key.
+    ambiguous = {
+        key
+        for rows in (work.results, evidence.urls)
+        for key, count in Counter(identity for identity, _ in rows).items()
+        if count > 1
+    }
     byte_mismatches = {
         identity
         for identity, finding in evidence.representatives
@@ -215,7 +226,10 @@ def _qualified_stage(
     def supports(identity: Hashable, finding: Finding) -> bool:
         claims = urls.get(identity)
         return (
-            identity in work.attempted
+            identity not in ambiguous
+            and work.plan is not None
+            and identity in work.plan.ids
+            and identity in work.attempted
             and (claims is None or claims.supports(finding))
             and _supports_work(finding, results.get(identity), identity in byte_mismatches)
         )
@@ -226,7 +240,9 @@ def _qualified_stage(
         if supports(identity, finding)
     )
     represented = {(identity, finding.severity) for identity, finding in supported}
-    valid = not (evidence.unsupported or len(supported) != len(evidence.representatives)) and all(
+    valid = not (
+        ambiguous or evidence.unsupported or len(supported) != len(evidence.representatives)
+    ) and all(
         (identity, "failure" if disposition is Disposition.FAILURE else "warning") in represented
         for identity, disposition in results.items()
         if disposition in {Disposition.FAILURE, Disposition.WARNING}
@@ -242,7 +258,9 @@ def _qualified_stage(
 
 
 def _work_support(
-    source: ReceiptSource, stages: tuple[tuple[ReportStage, Execution], ...]
+    source: ReceiptSource,
+    stages: tuple[tuple[ReportStage, Execution], ...],
+    original: ReceiptSource,
 ) -> _WorkSupport:
     executions = dict(stages)
     scrutinised: set[Finding] = set()
@@ -250,18 +268,26 @@ def _work_support(
     representatives: list[_Binding] = []
     guards: set[Finding] = set()
     valid = True
+    occurrences = Counter(stage for stage, _ in source.work_findings)
     for stage, evidence in source.work_findings:
         work = source.authority if stage == "authority" else source.downstream
         qualified, supported, backed = _qualified_stage(work, evidence)
         valid &= backed
         scrutinised.update(row for _, row in evidence.representatives)
         scrutinised.update(row for row, _ in evidence.contributors)
-        pairs.update(qualified)
-        representatives.extend(supported)
+        eligible = occurrences[stage] == 1
+        valid &= eligible
+        if eligible:
+            pairs.update(qualified)
+            representatives.extend(supported)
         for code in evidence.guards:
             guard = Finding(stage, "incomplete", code)
             scrutinised.add(guard)
-            if supports_url_guard(code, work, executions[stage]):
+            if (
+                eligible
+                and stage in executions
+                and supports_url_guard(code, work, executions[stage], original.downstream)
+            ):
                 guards.add(guard)
             else:
                 valid = False
@@ -270,46 +296,92 @@ def _work_support(
     )
 
 
-def _completed_witnesses(source: ReceiptSource) -> dict[PrefixWitness, Disposition]:
-    """A collision needs completed, uniquely witnessed registration attempts."""
-    work = source.authority
-    if work.plan is None or source.scope is None:
-        return {}
+def _completed_witnesses(
+    source: ReceiptSource,
+) -> set[tuple[PrefixWitness, Disposition, PrefixPartition]]:
+    """Prove each contributing query locally; other partitions can change."""
+    work, scope = source.authority, source.scope
+    if work.plan is None or scope is None:
+        return set()
     counts = Counter(key for key, _ in work.results)
     results = dict(work.results)
     witnesses = Counter(w.prefix for w in source.prefixes)
-    return {
-        w: results[w.prefix]
-        for w in source.prefixes
-        if w.prefix in work.plan.ids
-        and w.prefix in work.attempted
-        and witnesses[w.prefix] == counts[w.prefix] == 1
-        and results[w.prefix].evaluated
-    }
+    required = Counter(scope.required_prefixes)
+    occurrences = Counter(p.prefix for p in scope.partitions)
+    parts = {p.prefix: p for p in scope.partitions}
+    completed: set[tuple[PrefixWitness, Disposition, PrefixPartition]] = set()
+    for witness in source.prefixes:
+        key = witness.prefix
+        if (
+            key not in work.plan.ids
+            or key not in work.attempted
+            or not (counts[key] == witnesses[key] == required[key] == occurrences[key] == 1)
+            or not results[key].evaluated
+        ):
+            continue
+        try:
+            # IP network equality ignores a changed cached broadcast bound.
+            last_offset = (1 << (key.max_prefixlen - key.prefixlen)) - 1
+            if key.broadcast_address != key.network_address + last_offset:
+                continue
+            if cover(parts[key], witness.cells) == witness:
+                completed.add((witness, results[key], parts[key]))
+        except ValueError:
+            continue  # Incomplete coverage cannot support this side of a collision.
+    return completed
 
 
 def _surviving_collision(snapshot: ReportDraft) -> bool:
     original = snapshot._baseline.source
     current = snapshot.source
-    if current.scope != original.scope or current.generation != original.generation:
-        return False
-    retained = _completed_witnesses(original).items() & _completed_witnesses(current).items()
-    return authority_collision(witness for witness, _ in retained)
+    retained = _completed_witnesses(original) & _completed_witnesses(current)
+    return authority_collision(witness for witness, _, _ in retained)
+
+
+def _attributed_feed_rows(snapshot: ReportDraft, pairs: frozenset[_Binding]) -> frozenset[_Binding]:
+    """A surviving URL alone cannot substantiate another query's label or role."""
+    witnesses = _completed_witnesses(snapshot.source) & _completed_witnesses(
+        snapshot._baseline.source
+    )
+    roles = {
+        (url, str(w.prefix), independent)
+        for w, _, _ in witnesses
+        for _, independent, url in w.references
+    }
+    labels = {(url, prefix) for url, prefix, _ in roles}
+    managed = {url for url, _, independent in roles if not independent}
+    delegated = {url for url, _, independent in roles if independent}
+    retained: set[_Binding] = set()
+    for key, row in pairs:
+        if row.stage == "feeds":
+            if row.code == DELEGATED_FEED_WARNING:
+                if (key, row.prefix, True) not in roles:
+                    continue
+            elif row.prefix is not None and (key, row.prefix) not in labels:
+                continue
+            if row.code == "fetched-publication-requires-crlf" and key not in managed:
+                continue
+            if row.code == "lf-line-ending" and key not in delegated:
+                continue
+        retained.add((key, row))
+    return frozenset(retained)
 
 
 def _qualify_work(
     snapshot: ReportDraft, supplied_stages: tuple[tuple[ReportStage, Execution], ...]
 ) -> tuple[list[Finding], bool]:
     original = snapshot._baseline
-    current = _work_support(snapshot.source, supplied_stages)
+    current = _work_support(snapshot.source, supplied_stages, original.source)
     before = (
         current
         if snapshot.source == original.source and supplied_stages == original.stages
-        else _work_support(original.source, original.stages)
+        else _work_support(original.source, original.stages, original.source)
     )
     # Omitting a binding cannot exempt its finding from scrutiny. Intersect
     # contributors before redaction; a stage guard is a separate proof.
     surviving = before.contributors & current.contributors
+    if snapshot.mode == "audit":
+        surviving = _attributed_feed_rows(snapshot, surviving)
     accepted = {row for _, row in surviving} | (current.guards & before.guards)
     rejected = set(before.scrutinised | current.scrutinised) - accepted
     valid = current.valid and before.valid and not rejected
@@ -331,7 +403,7 @@ def _qualify_work(
     rows.extend(
         finding
         for key, finding in representatives.items()
-        if key[0] in compacted and key not in found
+        if key[0] in compacted and key not in found and finding not in original.findings
     )
     return rows, valid
 
@@ -410,6 +482,15 @@ def _evidence_stage(snapshot: ReportDraft) -> ReportStage:
     return "bgp" if snapshot.mode == "audit" and snapshot.observations else "authority"
 
 
+def _routing_replaced(snapshot: ReportDraft) -> bool:
+    before, after = snapshot._baseline.source, snapshot.source
+    return snapshot.mode == "audit" and (
+        after.reset_since(before, "bgp")
+        or before.bgp != after.bgp
+        or before.observed != after.observed
+    )
+
+
 def _route_execution(snapshot: ReportDraft) -> tuple[ReportDraft, bool]:
     """Align public route execution and claims with the detached private proof."""
     original = snapshot._route_projection
@@ -420,6 +501,34 @@ def _route_execution(snapshot: ReportDraft) -> tuple[ReportDraft, bool]:
     if original is None:
         raise ValueError("audit requires an original route projection")
     source = snapshot.source
+    if dict(snapshot._baseline.stages)["bgp"].reason in {
+        StageReason.INVALID_INPUT,
+        StageReason.UNREADABLE_INPUT,
+    }:
+        # These skips belong to an admission refusal, not to a lookup.
+        return snapshot, snapshot.source == snapshot._baseline.source
+    if _routing_replaced(snapshot):
+        # Observations and their dependent skips belong to the same lookup.
+        # Neither can be imported from a later query on this collector.
+        unknown = Execution(StageState.INCOMPLETE, StageReason.WORK_UNKNOWN, Work(None, 0, 0))
+        stages = dict(snapshot.stages)
+        stages["bgp"] = stages["rpki"] = unknown
+        retained = tuple(f for f in snapshot.findings if f.stage not in {"bgp", "rpki"})
+        return replace(
+            snapshot, stages=tuple(stages.items()), findings=retained, observations=None
+        ), False
+    if source.reset_since(snapshot._baseline.source, "rpki"):
+        source = replace(
+            source,
+            rpki=IdentityEvidence(None, frozenset(), ()),
+            route_contributors=(),
+            route_diagnoses=(),
+        )
+        snapshot = replace(
+            snapshot,
+            source=source,
+            findings=tuple(f for f in snapshot.findings if f.stage != "rpki"),
+        )
     recorded = dict(snapshot.stages)["rpki"]
     route_findings = tuple(finding for finding in snapshot.findings if finding.stage == "rpki")
     intact = original.matches(snapshot, recorded, route_findings)
@@ -449,7 +558,12 @@ def _route_execution(snapshot: ReportDraft) -> tuple[ReportDraft, bool]:
             finding: owners & original_bindings.get(finding, frozenset())
             for finding, owners in contributors.items()
         }
+        # Intersecting conclusive results can drop new or repeated result
+        # keys. That does not turn those keys back into pending lookups.
+        disputed = {key for key, _ in source.rpki.results} - dict(work.results).keys()
         diagnoses = original.surviving_diagnoses(diagnoses)
+        for key in disputed:
+            diagnoses.pop(key, None)
         findings = tuple(f for f in findings if f.stage != "rpki" or f in original.findings)
     rows, backed = qualify_route_findings(
         findings,
@@ -526,17 +640,327 @@ def _fit_report(
             raise ValueError("mandatory report exceeds transport limit")
 
 
-def finalise_report(snapshot: ReportDraft) -> FinalReport:
-    """Project and fit one detached draft; only the fitted value has a verdict."""
+def _qualify_additions(snapshot: ReportDraft) -> tuple[ReportDraft, bool]:
+    """Filter before interpreting verdicts, compaction markers or contributor records."""
+    original = frozenset(snapshot._baseline.findings)
+    original_input = dict(snapshot._baseline.stages)["input"]
+    evidence = snapshot.source.input
+    input_intact = (
+        dict(snapshot.stages)["input"] == original_input
+        and evidence == snapshot._baseline.source.input
+    )
+    evaluated = (
+        input_intact
+        and original_input.work.evaluated == 1
+        and len(evidence.results) == 1
+        and evidence.results[0][0] in evidence.attempted
+    )
+    rows: list[Finding] = []
+    # Collector snapshots are bounded. Limit detached edits before hashing
+    # arbitrary rows; normal duplicates still count once at wire fitting.
+    if len(snapshot.findings) > len(snapshot._baseline.findings) + MAX_DRAFT_ADDITIONS:
+        raise ValueError("excessive draft findings")
+    for row in snapshot.findings:
+        # Only finalisation knows whether receipts could be issued.
+        if (
+            len(row.stage) > 16
+            or len(row.severity) > 16
+            or len(row.code) > 63
+            or row.code == RECEIPTS_UNAVAILABLE
+            or (row.prefix is not None and len(row.prefix) > 43)
+        ):
+            continue
+        if (row in original and (row.stage != "input" or input_intact)) or (
+            evaluated
+            and row.stage == "input"
+            and row.severity == "warning"
+            and row.prefix is None
+            and row.code in INPUT_ADVISORIES
+        ):
+            rows.append(row)
+    intact = len(rows) == len(snapshot.findings) and original.issubset(rows)
+    return replace(snapshot, findings=tuple(rows)), intact
+
+
+def _common_progress(
+    view: Execution, before: IdentityEvidence, after: IdentityEvidence, same_epoch: bool
+) -> Execution:
+    """Intersect attempted identities before counting unique matching results."""
+    if not same_epoch and view.reason == StageReason.AUTHORITY_BLOCKED:
+        return Execution(StageState.INCOMPLETE, StageReason.WORK_UNKNOWN, Work(None, 0, 0))
+    if not same_epoch and view.reason in {
+        StageReason.NO_MANAGED_URLS,
+        StageReason.NO_SELECTED_URLS,
+    }:
+        return Execution(StageState.INCOMPLETE, StageReason.WORK_SCOPE_MISMATCH, Work(None, 0, 0))
+    if not view.work.expected or before.plan is None:
+        return view
+    attempted: frozenset[Hashable] = frozenset()
+    if same_epoch and after.plan is not None:
+        attempted = before.plan.ids & after.plan.ids & before.attempted & after.attempted
+    occurrences = Counter(key for key, _ in after.results)
+    results = dict(after.results)
+    evaluated = sum(
+        key in attempted and occurrences[key] == 1 and results[key] == result
+        for key, result in before.results
+    )
+    work = Work(view.work.expected, len(attempted), evaluated)
+    if work == view.work or not view.work.attempted:
+        return view
+    if view.state == StageState.SUPERSEDED or view.reason == StageReason.WORK_SCOPE_MISMATCH:
+        return replace(view, work=work)
+    return Execution(StageState.INCOMPLETE, StageReason.WORK_INCOMPLETE, work)
+
+
+def _reconcile_discovery(snapshot: ReportDraft) -> ReportDraft:
+    """A detached edit cannot invent scope or carry work across a reset."""
     original = snapshot._baseline
-    if (snapshot.mode, snapshot.revision) != original.identity:
-        raise ValueError("invalid report identity")
+    before, after = original.source, snapshot.source
+    stages = dict(snapshot.stages)
+    recorded = dict(original.stages)
+    downstream: ReportStage = "feeds" if snapshot.mode == "audit" else "publication"
+    same_registry = before.generation == after.generation and not after.reset_since(
+        before, "authority"
+    )
+    same_sweep = same_registry and not after.reset_since(before, downstream)
+    # A withdrawn cell invalidates the receipt and its attribution, not a
+    # separately recorded HTTP comparison or historical query disposition.
+    authority = _common_progress(
+        recorded["authority"], before.authority, after.authority, same_registry
+    )
+    stages["authority"] = authority
+    discovery = original.discovery
+    rows = snapshot.findings
+    if not same_registry:
+        rows = tuple(row for row in rows if row.stage != "authority")
+    if authority != recorded["authority"] and discovery is not None:
+        # A partial audit may keep selections witnessed by surviving queries.
+        # Publication requires the complete authority decision, even on stop.
+        witnesses = (
+            _completed_witnesses(before) & _completed_witnesses(after) if same_registry else set()
+        )
+        refs = {url for witness, _, _ in witnesses for _, _, url in witness.references}
+        if downstream == "feeds" and refs:
+            managed = {
+                url
+                for witness, _, _ in witnesses
+                for _, independent, url in witness.references
+                if not independent
+            }
+            discovery = DiscoveryCounts(len(refs), len(managed))
+            after = replace(
+                after,
+                downstream=replace(
+                    after.downstream, attempted=after.downstream.attempted.intersection(refs)
+                ),
+            )
+        else:
+            discovery = None
+            same_sweep = False
+    if not same_sweep:
+        rows = tuple(row for row in rows if row.stage != downstream)
+    stale = downstream == "publication" and stages["currency"].state == StageState.SUPERSEDED
+    if stale and not same_sweep:
+        # The stop survives a reset, not the abandoned sweep's URL plan.
+        stages[downstream] = Execution(
+            StageState.SKIPPED, StageReason.STALE_REVISION, Work(None, 0, 0)
+        )
+    elif discovery is None and original.discovery is not None:
+        stages[downstream] = Execution(
+            StageState.INCOMPLETE, StageReason.WORK_UNKNOWN, Work(None, 0, 0)
+        )
+    else:
+        progress = _common_progress(
+            recorded[downstream], before.downstream, after.downstream, same_sweep
+        )
+        if discovery is not None and discovery != original.discovery:
+            work = replace(progress.work, expected=discovery.selected_urls)
+            reason = (
+                StageReason.WORK_UNFINISHED
+                if work.expected == work.evaluated
+                else StageReason.WORK_INCOMPLETE
+            )
+            progress = Execution(StageState.INCOMPLETE, reason, work)
+        stages[downstream] = progress
+    return replace(
+        snapshot, stages=tuple(stages.items()), findings=rows, discovery=discovery, source=after
+    )
+
+
+def _check_upstream_skips(snapshot: ReportDraft, rows: list[Finding]) -> ReportDraft:
+    """Removing the only explanation for a skip leaves the stage unstarted."""
+    stages = dict(snapshot.stages)
+    unknown = Execution(StageState.INCOMPLETE, StageReason.WORK_UNKNOWN, Work(None, 0, 0))
+    refusal = {StageReason.INVALID_INPUT, StageReason.UNREADABLE_INPUT}
+    if stages["authority"].reason in refusal and not any(
+        f.stage == "input" and f.severity in {"failure", "incomplete"} for f in rows
+    ):
+        stages = dict.fromkeys(stages, unknown)
+        rows[:] = [f for f in rows if f.stage != "input"]
+    elif snapshot.mode == "audit":
+        bgp = [f for f in rows if f.stage == "bgp"]
+        reason = stages["rpki"].reason
+        reset = snapshot.source.reset_since(snapshot._baseline.source, "rpki")
+        if reason == StageReason.NO_OBSERVED_ROUTES and (
+            reset or not any(f.code in {EMPTY_BGP, FINDING_LIMIT} for f in bgp)
+        ):
+            stages["rpki"] = replace(unknown, reason=StageReason.WORK_SCOPE_MISMATCH)
+        elif reason == StageReason.BGP_UNAVAILABLE and (
+            reset
+            or not any(
+                f.severity == "incomplete"
+                and f.code not in {FINDING_LIMIT, SIZE_LIMIT, RECEIPTS_UNAVAILABLE}
+                for f in bgp
+            )
+        ):
+            stages["rpki"] = unknown
+    return replace(snapshot, stages=tuple(stages.items()))
+
+
+def _check_skip_support(snapshot: ReportDraft, rows: list[Finding]) -> ReportDraft:
+    """Do not restore a deleted prerequisite to make a zero-work skip fit."""
+    snapshot = _check_upstream_skips(snapshot, rows)
+    discovery = snapshot.discovery
+    if discovery is None:
+        return snapshot
+    stages = dict(snapshot.stages)
+    downstream: ReportStage = "feeds" if snapshot.mode == "audit" else "publication"
+    stale = downstream == "publication" and stages["currency"].state == StageState.SUPERSEDED
+    authority = [f for f in rows if f.stage == "authority"]
+    failure = any(f.severity == "failure" for f in authority)
+    unexplained_empty = not discovery.selected_urls and not any(
+        f.code in {OWNED_UNDISCOVERABLE, FINDING_LIMIT} for f in authority
+    )
+    if not failure and unexplained_empty:
+        stages["authority"] = Execution(
+            StageState.INCOMPLETE, StageReason.WORK_SCOPE_MISMATCH, stages["authority"].work
+        )
+        discovery = None
+        stages[downstream] = (
+            Execution(StageState.SKIPPED, StageReason.STALE_REVISION, Work(None, 0, 0))
+            if stale
+            else Execution(StageState.INCOMPLETE, StageReason.WORK_UNKNOWN, Work(None, 0, 0))
+        )
+        rows[:] = [row for row in rows if row.stage != downstream]
+    elif (
+        downstream == "publication"
+        and not failure
+        and stages[downstream].reason in {StageReason.AUTHORITY_BLOCKED, StageReason.WORK_UNKNOWN}
+        and (
+            stages["authority"].state == StageState.COMPLETE
+            or stages["authority"].reason == StageReason.WORK_UNFINISHED
+        )
+    ):
+        # A missing failure no longer licenses a skip. No fetch is implied.
+        stages[downstream] = Execution(
+            StageState.INCOMPLETE,
+            StageReason.WORK_SCOPE_MISMATCH,
+            Work(discovery.managed_urls or None, 0, 0),
+        )
+    elif stages[downstream].reason == StageReason.NO_MANAGED_URLS and not any(
+        f.stage == downstream and f.code in {NO_MANAGED, FINDING_LIMIT} for f in rows
+    ):
+        stages[downstream] = Execution(
+            StageState.INCOMPLETE, StageReason.WORK_SCOPE_MISMATCH, Work(None, 0, 0)
+        )
+    return replace(snapshot, stages=tuple(stages.items()), discovery=discovery)
+
+
+def _reconcile_draft(snapshot: ReportDraft) -> ReportDraft:
+    """Restore only a real currency stop before reconciling its dependent progress."""
+    original = snapshot._baseline
+    # Public scalars never establish work. Restore the prerequisite structure
+    # and confirmed stop, but never a withdrawn diagnosis. Positive route
+    # counts have their own verifier which must see any scalar disagreement.
+    stages = dict(original.stages)
+    if original.observations is not None and original.observations.prefixes:
+        work = stages["rpki"].work
+        if work != dict(snapshot.stages)["rpki"].work:
+            reason = (
+                StageReason.WORK_ID_UNKNOWN if work.attempted else StageReason.WORK_SCOPE_MISMATCH
+            )
+            stages["rpki"] = Execution(StageState.INCOMPLETE, reason, work)
+    stop = tuple(f for f in original.findings if f.severity == "superseded")
+    return _reconcile_discovery(
+        replace(snapshot, stages=tuple(stages.items()), findings=(*stop, *snapshot.findings))
+    )
+
+
+def _parent_stop(snapshot: ReportDraft) -> bool:
+    stages = dict(snapshot.stages)
+    return (
+        snapshot.mode == "publication"
+        and stages["currency"].state == StageState.SUPERSEDED
+        and stages["input"].work == Work(None, 0, 0)
+    )
+
+
+def _unbound_source(snapshot: ReportDraft) -> FinalReport:
+    """No dependent work can be claimed without the original input binding."""
+    original = snapshot._baseline
+    unknown = Execution(StageState.INCOMPLETE, StageReason.WORK_UNKNOWN, Work(None, 0, 0))
+    stages = dict.fromkeys(STAGES[snapshot.mode], unknown)
+    rows = [f for f in original.findings if f.severity == "superseded"]
+    if rows:
+        recorded = dict(original.stages)
+        if recorded["input"].work.expected is None:
+            raise ValueError("invalid pre-input supersession")
+        # A confirmed stop after admission is historical, not evidence for
+        # recovery. v4 reserves an unknown input here for the parent-only stop.
+        stages["input"] = recorded["input"]
+        stages["currency"] = recorded["currency"]
+        stale = Execution(StageState.SKIPPED, StageReason.STALE_REVISION, Work(None, 0, 0))
+        stages["authority"] = stages["publication"] = stale
+    stripped = replace(
+        snapshot,
+        stages=tuple(stages.items()),
+        findings=tuple(rows),
+        discovery=None,
+        observations=None,
+    )
+    return _without_receipts(stripped, rows)
+
+
+def _terminal_rows(snapshot: ReportDraft, rows: list[Finding]) -> tuple[list[Finding], bool]:
+    # An interrupted lookup cannot assert an empty snapshot. A currency
+    # stop precludes ordinary publication verdicts in the v4 receiver.
+    if snapshot.mode == "audit":
+        if snapshot.observations is not None and not snapshot.observations.prefixes:
+            return rows, True
+        retained = [row for row in rows if row.code != EMPTY_BGP]
+    elif dict(snapshot.stages)["currency"].state == StageState.SUPERSEDED:
+        retained = [row for row in rows if row.stage != "publication"]
+    else:
+        return rows, True
+    return retained, len(retained) == len(rows)
+
+
+def _check_structure(snapshot: ReportDraft) -> None:
     expected = STAGES[snapshot.mode]
     if len(snapshot.stages) != len(expected) or {stage for stage, _ in snapshot.stages} != set(
         expected
     ):
         raise ValueError("invalid report stages")
-    _check_observations(snapshot)
+    if not _routing_replaced(snapshot):
+        _check_observations(replace(snapshot, stages=snapshot._baseline.stages))
+
+
+def finalise_report(snapshot: ReportDraft) -> FinalReport:
+    """Project and fit one detached draft; only the fitted value has a verdict."""
+    original = snapshot._baseline
+    if (snapshot.mode, snapshot.revision) != original.identity:
+        raise ValueError("invalid report identity")
+    if (
+        (not original.source_intact and original.source.authority.plan is None)
+        or snapshot.source.identity != original.identity
+        or snapshot.source.collector is not original.source.collector
+        or snapshot.source.input != original.source.input
+        or snapshot.source.currency != original.source.currency
+        or snapshot.source.reset_since(original.source, "input")
+        or snapshot.source.reset_since(original.source, "currency")
+    ):
+        return _unbound_source(snapshot)
+    _check_structure(snapshot)
     try:
         source, source_intact = snapshot.source.detached()
     except ValueError:
@@ -546,22 +970,16 @@ def finalise_report(snapshot: ReportDraft) -> FinalReport:
     if source_intact:
         snapshot = replace(snapshot, source=source)
     supplied_stages = snapshot.stages
-    intact = source_intact and original.matches(snapshot)
-    if not intact and (
-        _outcome(original.stages, original.findings) == "superseded"
-        or _outcome(snapshot.stages, snapshot.findings) == "superseded"
-    ):
-        # Supersession is a stop decision, not just a more severe diagnostic.
-        # Restore its currency decision, never a withdrawn work attempt.
-        snapshot = replace(
-            snapshot,
-            stages=original.stages,
-            findings=original.findings,
-            observations=original.observations,
-            discovery=original.discovery,
-        )
+    snapshot, findings_intact = _qualify_additions(snapshot)
+    intact = source_intact and findings_intact and original.matches(snapshot)
+    if not intact:
+        snapshot = _reconcile_draft(snapshot)
     snapshot, routes_match = _route_execution(snapshot)
     rows, supported = _qualify_work(snapshot, supplied_stages)
+    rows, compatible = _terminal_rows(snapshot, rows)
+    supported &= compatible
+    if not intact:
+        snapshot = _check_skip_support(snapshot, rows)
     # Multiple contributors can support the same public finding. Validate
     # ownership first, then count and serialise each finding only once.
     distinct: dict[Finding, None] = dict.fromkeys(rows)
@@ -575,5 +993,14 @@ def finalise_report(snapshot: ReportDraft) -> FinalReport:
         receipts = None
         encoded_receipts = None
     if receipts is None:
-        _mark(rows, _evidence_stage(snapshot), RECEIPTS_UNAVAILABLE)
+        return _without_receipts(snapshot, rows)
     return _fit_report(snapshot, rows, receipts, encoded_receipts)
+
+
+def _without_receipts(snapshot: ReportDraft, rows: list[Finding]) -> FinalReport:
+    if _parent_stop(snapshot):
+        # The trusted parent's pre-input stop permits only an empty receipt,
+        # never a missing-receipt diagnostic on skipped work.
+        raise ValueError("invalid pre-input supersession")
+    _mark(rows, _evidence_stage(snapshot), RECEIPTS_UNAVAILABLE)
+    return _fit_report(snapshot, rows, None, None)

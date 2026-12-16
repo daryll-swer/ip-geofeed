@@ -8,9 +8,10 @@ from dataclasses import replace
 from hashlib import sha256
 from itertools import permutations, product
 from struct import pack
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from ip_geofeed.authority.discovery import Discovery, Selection
+from ip_geofeed.domain.common import object_fields
 from ip_geofeed.domain.execution import Disposition, Execution, StageReason, StageState, Work
 from ip_geofeed.domain.networks import Network, Span, network
 from ip_geofeed.domain.obligations import (
@@ -30,7 +31,7 @@ from ip_geofeed.networking.deadlines import Deadline
 from ip_geofeed.networking.transport import Response
 from ip_geofeed.publication.verification import verify_publication
 from tests.support import wire
-from tests.support.fixtures import Timer, complete_work, final_pair
+from tests.support.fixtures import Timer, complete_work, final_pair, projectable_report
 
 _POLICY = b'{"version":1,"delegations":[],"https_ports":[]}'
 _URL = "https://managed.example/feed"
@@ -448,6 +449,596 @@ class ReceiptConsistencyTests(unittest.TestCase):
                     self.assertEqual(any(f.code == code for f in result.findings), not wrong)
                     received = decode_report(result.text, mode, wire.REVISION)
                     self.assertEqual(received.outcome, result.outcome)
+
+    def test_final_guard_needs_a_common_unfinished_planned_url(self) -> None:
+        report, urls = _shared_url_report("publication")
+        report.start("publication", urls)
+        report.attempt("publication", urls[0])
+        report.evaluate("publication", urls[0], Disposition.COMPLETE)
+        code = "publication-final-check-unavailable"
+        report.add("publication", "incomplete", code)
+        draft = report.snapshot()
+        for ids in ((urls[0],), urls, (*urls, "extra"), (urls[1],)):
+            results = tuple((key, Disposition.COMPLETE) for key in ids)
+            work = replace(draft.source.downstream, results=results)
+            final = finalise_report(replace(draft, source=replace(draft.source, downstream=work)))
+            self.assertEqual(code in {f.code for f in final.findings}, ids == (urls[0],))
+            self.assertEqual(final.receipts is not None, ids == (urls[0],))
+            self.assertEqual(final.exit_status, 2)
+
+    def test_removed_authority_failure_cannot_license_a_publication_skip(self) -> None:
+        report = _report("publication", with_authority=False)
+        scope = _candidate("8.8.8.8/32")
+        part = scope.partitions[0]
+        report.plan_authority(
+            frozenset(scope.required_prefixes), scope.required_prefixes, scope=scope
+        )
+        report.attempt("authority", part.prefix)
+        report.add("authority", "failure", "lease-invalid", part.prefix)
+        cell = CellWitness(Span.of(part.prefix), False, _URL, Span.of(part.prefix))
+        report.record_prefix(cover(part, (cell,)), Disposition.FAILURE)
+        report.skip("publication", StageReason.AUTHORITY_BLOCKED)
+        before = report.snapshot()
+        report.record_discovery(1, 1)
+        withdrawn = finalise_report(replace(report.snapshot(), findings=()))
+        self.assertEqual(
+            decode_report(withdrawn.text, "publication", wire.REVISION).outcome, "incomplete"
+        )
+        report.finish("authority")
+        blocked = report.snapshot()
+        self.assertEqual(finalise_report(blocked).outcome, "failure")
+        final = finalise_report(replace(blocked, findings=()))
+        self.assertEqual(
+            decode_report(final.text, "publication", wire.REVISION).outcome, "incomplete"
+        )
+        self.assertNotIn("lease-invalid", {f.code for f in final.findings})
+        report.reset("publication")
+        combined = finalise_report(replace(blocked, findings=(), source=report.snapshot().source))
+        self.assertEqual(
+            decode_report(combined.text, "publication", wire.REVISION).outcome, "incomplete"
+        )
+        report.reset("authority")
+        for draft in (before, blocked):
+            cleared = finalise_report(replace(draft, source=report.snapshot().source))
+            received = decode_report(cleared.text, "publication", wire.REVISION)
+            self.assertEqual(received.stages["authority"].work, Work(1, 0, 0))
+
+    def test_shared_url_does_not_transfer_a_withdrawn_prefix_warning(self) -> None:
+        code = "delegated-feed-has-no-in-scope-data"
+        for label in ("8.8.8.0/24", "8.8.8.128/25"):
+            report, urls = _mixed_role_audit()
+            report.evaluate("feeds", urls[0])
+            report.add("feeds", "warning", code, network(label), work_id=urls[1])
+            report.evaluate("feeds", urls[1], Disposition.WARNING)
+            report.finish("feeds")
+            draft = report.snapshot()
+            for removed in ("8.8.8.0/24", "8.8.8.128/25"):
+                witnesses = tuple(w for w in draft.source.prefixes if str(w.prefix) != removed)
+                final = finalise_report(
+                    replace(draft, source=replace(draft.source, prefixes=witnesses))
+                )
+                self.assertEqual(code in {f.code for f in final.findings}, label != removed)
+                received = decode_report(final.text, "audit", wire.REVISION)
+                self.assertEqual(received.stages["feeds"].work, Work(2, 2, 2))
+                self.assertEqual(received.outcome, "incomplete")
+
+    def test_scalar_edits_and_deleted_bgp_skip_reasons_cannot_break_decoding(self) -> None:
+        draft = _report("publication").snapshot()
+        invalid = Execution(StageState.INCOMPLETE, StageReason.WORK_INCOMPLETE, Work(1, 1, 0))
+        for key in ("input", "currency"):
+            stages = tuple((k, invalid if k == key else v) for k, v in draft.stages)
+            final = finalise_report(replace(draft, stages=stages))
+            self.assertEqual(
+                decode_report(final.text, "publication", wire.REVISION).outcome, "incomplete"
+            )
+        report = _report("audit")
+        report.reset("bgp")
+        complete_work(report, "bgp")
+        observation = ObservationEvidence.from_document(
+            wire.OBSERVED | {"prefixes": 0, "matching_paths": 0}
+        )
+        report.record_observation(observation, ())
+        report.add("bgp", "warning", "no-observed-origin-routes")
+        report.skip("rpki", StageReason.NO_OBSERVED_ROUTES)
+        empty = report.snapshot()
+        self.assertEqual(finalise_report(empty).outcome, "warning")
+        final = finalise_report(replace(empty, findings=()))
+        self.assertEqual(decode_report(final.text, "audit", wire.REVISION).outcome, "incomplete")
+
+    def test_bgp_reset_cannot_lend_observations_or_skip_reasons(self) -> None:
+        report = _report("audit")
+        positive = report.snapshot()
+        report.reset("bgp")
+        cleared = report.snapshot()
+        complete_work(report, "bgp")
+        observation = ObservationEvidence.from_document(
+            wire.OBSERVED | {"prefixes": 0, "matching_paths": 0}
+        )
+        report.record_observation(observation, ())
+        report.add("bgp", "warning", "no-observed-origin-routes")
+        report.skip("rpki", StageReason.NO_OBSERVED_ROUTES)
+        empty = report.snapshot()
+        for first, second in ((positive, cleared), (empty, positive), (positive, empty)):
+            for observations in (first.observations, second.observations):
+                final = finalise_report(
+                    replace(first, source=second.source, observations=observations)
+                )
+                received = decode_report(final.text, "audit", wire.REVISION)
+                self.assertEqual(received.outcome, "incomplete")
+                self.assertIsNone(final.observations)
+                self.assertEqual(received.stages["authority"].work, Work(1, 1, 1))
+                self.assertEqual(received.stages["rpki"].work, Work(None, 0, 0))
+                self.assertFalse(any(f.stage in {"bgp", "rpki"} for f in final.findings))
+
+    def test_interrupted_work_cannot_invent_empty_or_blocked_scope(self) -> None:
+        report = _report("audit")
+        report.reset("bgp")
+        report.start("bgp", ("lookup",))
+        report.attempt("bgp", "lookup")
+        report.evaluate("bgp", "lookup")
+        report.add("bgp", "warning", "no-observed-origin-routes")
+        audit = finalise_report(report.snapshot())
+        self.assertNotIn("no-observed-origin-routes", {f.code for f in audit.findings})
+        self.assertEqual(decode_report(audit.text, "audit", wire.REVISION).outcome, "incomplete")
+        publication = _report("publication", with_authority=False)
+        scope = _candidate("8.8.8.8/32")
+        part = scope.partitions[0]
+        publication.plan_authority(
+            frozenset(scope.required_prefixes), scope.required_prefixes, scope=scope
+        )
+        publication.attempt("authority", part.prefix)
+        cell = CellWitness(Span.of(part.prefix), False, _URL, Span.of(part.prefix))
+        publication.record_prefix(cover(part, (cell,)), Disposition.COMPLETE)
+        publication.record_discovery(1, 1)
+        publication.skip("publication", StageReason.AUTHORITY_BLOCKED)
+        final = finalise_report(publication.snapshot())
+        received = decode_report(final.text, "publication", wire.REVISION)
+        self.assertEqual(received.stages["publication"].state, StageState.INCOMPLETE)
+
+    def test_reset_distinguishes_input_refusals_from_stage_local_skips(self) -> None:
+        for reason in (StageReason.INVALID_INPUT, StageReason.UNREADABLE_INPUT):
+            report = Report("audit", wire.REVISION)
+            report.start("input", ("input",))
+            report.attempt("input", "input")
+            if reason == StageReason.INVALID_INPUT:
+                report.evaluate("input", "input", Disposition.FAILURE)
+                report.finish("input")
+                report.add("input", "failure", "candidate-delegation-conflict")
+            else:
+                report.add("input", "incomplete", "local-file-unavailable")
+            for key in ("authority", "feeds", "bgp", "rpki"):
+                report.skip(key, reason)
+            original = report.snapshot()
+            report.reset("bgp")
+            report.skip("bgp", reason)
+            report.skip("rpki", reason)
+            final = finalise_report(replace(original, source=report.snapshot().source))
+            received = decode_report(final.text, "audit", wire.REVISION)
+            self.assertEqual(received.stages["bgp"].reason, reason)
+            self.assertEqual(received.stages["rpki"].reason, reason)
+            self.assertIsNone(received.receipts)
+        blocked = _report("audit", with_authority=False)
+        blocked.skip("feeds", StageReason.AUTHORITY_BLOCKED)
+        original = blocked.snapshot()
+        blocked.reset("feeds")
+        final = finalise_report(replace(original, source=blocked.snapshot().source))
+        received = decode_report(final.text, "audit", wire.REVISION)
+        self.assertEqual(received.stages["feeds"].state, StageState.INCOMPLETE)
+
+    def test_resets_invalidate_even_zero_work_skips(self) -> None:
+        report = _report("audit", with_authority=False)
+        report.reset("bgp")
+        complete_work(report, "bgp")
+        report.record_observation(
+            ObservationEvidence.from_document(wire.OBSERVED | {"prefixes": 0, "matching_paths": 0}),
+            (),
+        )
+        report.add("bgp", "warning", "no-observed-origin-routes")
+        report.skip("rpki", StageReason.NO_OBSERVED_ROUTES)
+        scope = _candidate("8.8.8.8/32")
+        part = scope.partitions[0]
+        report.plan_authority(
+            frozenset(scope.required_prefixes), scope.required_prefixes, scope=scope
+        )
+        report.attempt("authority", part.prefix)
+        report.add("authority", "warning", "owned-reference-undiscoverable", part.prefix)
+        cell = CellWitness(Span.of(part.prefix), False, None)
+        report.record_prefix(cover(part, (cell,)), Disposition.WARNING)
+        report.finish("authority")
+        report.record_discovery(0, 0)
+        report.skip("feeds", StageReason.NO_SELECTED_URLS)
+        draft = report.snapshot()
+        self.assertEqual(finalise_report(draft).outcome, "warning")
+        for stage in ("rpki", "feeds"):
+            report.reset(stage)
+            final = finalise_report(replace(draft, source=report.snapshot().source))
+            received = decode_report(final.text, "audit", wire.REVISION)
+            self.assertEqual(received.stages[stage].state, StageState.INCOMPLETE)
+
+    def test_rpki_counts_cannot_transfer_completion_in_either_direction(self) -> None:
+        report = _report("audit")
+        report.reset("rpki")
+        report.start("rpki", (_ROUTE,))
+        planned = report.snapshot()
+        report.attempt("rpki", _ROUTE)
+        attempted = report.snapshot()
+        report.evaluate("rpki", _ROUTE)
+        evaluated = report.snapshot()
+        report.finish("rpki")
+        finished = report.snapshot()
+        points = (planned, attempted, evaluated, finished)
+        for original, evidence, summary in product(range(4), repeat=3):
+            draft = replace(
+                points[original], source=points[evidence].source, stages=points[summary].stages
+            )
+            final = finalise_report(draft)
+            received = decode_report(final.text, "audit", wire.REVISION)
+            self.assertEqual(received.outcome == "pass", original == summary == 3 and evidence >= 2)
+            progress = min(original, evidence)
+            self.assertEqual(
+                received.stages["rpki"].work, Work(1, int(progress >= 1), int(progress >= 2))
+            )
+
+    def test_bgp_unavailable_does_not_permit_a_completed_lookup_on_the_wire(self) -> None:
+        report = _report("audit")
+        report.reset("bgp")
+        report.start("bgp", ("lookup",))
+        report.attempt("bgp", "lookup")
+        report.add("bgp", "incomplete", "http-timeout")
+        report.skip("rpki", StageReason.BGP_UNAVAILABLE)
+        document = finalise_report(report.snapshot()).document()
+        bgp = object_fields(object_fields(document["stages"])["bgp"])
+        bgp["reason"] = "work-id-unknown"
+        self.assertEqual(
+            decode_report(wire.encode(document), "audit", wire.REVISION).outcome, "incomplete"
+        )
+        object_fields(bgp["work"])["evaluated"] = 1
+        with self.assertRaises(ValueError):
+            decode_report(wire.encode(document), "audit", wire.REVISION)
+
+    def test_corruption_before_snapshot_distinguishes_cache_from_invalid_identity(self) -> None:
+        report = _report("publication", with_authority=False)
+        scope = _candidate("8.8.8.0/24")
+        (part,) = scope.partitions
+        prefix = part.prefix
+        area = Span.of(prefix)
+        report.plan_authority(frozenset({prefix}), (prefix,), scope=scope)
+        report.attempt("authority", prefix)
+        # Record the result and the registration cells with equal but
+        # independent network objects so either can be damaged alone.
+        report.evaluate("authority", prefix)
+        label = network(str(prefix))
+        witness = cover(part, (CellWitness(area, False, _URL, area),))
+        report.record_prefix(replace(witness, prefix=label), Disposition.COMPLETE)
+        report.finish("authority")
+        report.record_discovery(1, 1)
+        report.start("publication", (_URL,))
+        report.attempt("publication", _URL)
+        code = "publication-byte-mismatch"
+        report.add("publication", "failure", code, work_id=_URL)
+        report.evaluate("publication", _URL, Disposition.FAILURE)
+        report.finish("publication")
+        for target, field, address, supported in (
+            (prefix, "broadcast_address", network("9.9.9.0/24").broadcast_address, True),
+            (prefix, "network_address", network("2600::1").network_address, False),
+            (label, "network_address", network("2600::1").network_address, True),
+        ):
+            with (
+                self.subTest(field=field, supported=supported),
+                patch.object(target, field, address),
+            ):
+                final = finalise_report(report.snapshot())
+                self.assertIsNone(final.receipts)
+                self.assertEqual(code in {f.code for f in final.findings}, supported)
+                self.assertEqual(
+                    decode_report(final.text, "publication", wire.REVISION).outcome, "incomplete"
+                )
+
+    def test_missing_broadcast_cache_cannot_prevent_a_terminal_report(self) -> None:
+        for mode in ("audit", "publication"):
+            report, urls = _shared_url_report(mode, 1)
+            stage: ReportStage = "feeds" if mode == "audit" else "publication"
+            report.start(stage, urls)
+            report.attempt(stage, urls[0])
+            if mode == "publication":
+                report.supersede()
+            draft = report.snapshot()
+            with patch.object(draft.source.prefixes[0].prefix, "broadcast_address", None):
+                final = finalise_report(draft)
+                self.assertIsNone(final.receipts)
+                self.assertEqual(
+                    decode_report(final.text, mode, wire.REVISION).outcome,
+                    "superseded" if mode == "publication" else "incomplete",
+                )
+
+    def test_invalid_network_cannot_erase_stop_or_substantiate_a_label(self) -> None:
+        report = _report("publication", with_authority=False)
+        prefix = network("8.8.8.0/24")
+        scope = partition_scope(frozenset({prefix}), frozenset())
+        report.plan_authority(frozenset({prefix}), (prefix,), scope=scope)
+        report.attempt("authority", prefix)
+        report.supersede()
+        with patch.object(prefix, "network_address", network("2600::1").network_address):
+            final = finalise_report(report.snapshot())
+            self.assertIsNone(final.receipts)
+            self.assertEqual(
+                decode_report(final.text, "publication", wire.REVISION).outcome, "superseded"
+            )
+        audit, urls = _mixed_role_audit()
+        audit.evaluate("feeds", urls[0])
+        delegated = network("8.8.8.128/25")
+        code = "delegated-feed-has-no-in-scope-data"
+        audit.add("feeds", "warning", code, delegated, work_id=urls[1])
+        audit.evaluate("feeds", urls[1], Disposition.WARNING)
+        audit.finish("feeds")
+        draft = audit.snapshot()
+        label = next(w.prefix for w in draft.source.prefixes if w.prefix == delegated)
+        with patch.object(label, "broadcast_address", network("9.9.9.0/24").broadcast_address):
+            final = finalise_report(draft)
+            self.assertNotIn(code, {f.code for f in final.findings})
+            self.assertEqual(
+                decode_report(final.text, "audit", wire.REVISION).outcome, "incomplete"
+            )
+
+    def test_reporting_loss_cannot_explain_a_skipped_lookup(self) -> None:
+        report = _report("audit")
+        report.reset("bgp")
+        report.start("bgp", ("lookup",))
+        report.attempt("bgp", "lookup")
+        report.add("bgp", "incomplete", "receipt-evidence-unavailable")
+        report.skip("rpki", StageReason.BGP_UNAVAILABLE)
+        final = finalise_report(report.snapshot())
+        issued = decode_report(final.text, "audit", wire.REVISION)
+        self.assertIsNone(issued.receipts)
+        self.assertEqual(issued.stages["rpki"].state, StageState.INCOMPLETE)
+        doc = wire.document("audit", observations={}, unavailable=True)
+        doc["receipts"] = None
+        reason = {"stage": "bgp", "severity": "incomplete", "code": "http-timeout"}
+        loss = {**reason, "code": "receipt-evidence-unavailable"}
+        for marker in (None, "finding-limit", "report-size-limit"):
+            rows = [loss] if marker is None else [loss, {**reason, "code": marker}]
+            for ordered in permutations(rows):
+                with self.assertRaises(ValueError):
+                    decode_report(wire.encode(doc | {"findings": ordered}), "audit", wire.REVISION)
+                supported = doc | {"findings": (*ordered, reason)}
+                received = decode_report(wire.encode(supported), "audit", wire.REVISION)
+                self.assertEqual(received.outcome, "incomplete")
+
+    def test_unaccounted_authority_cannot_justify_skipping_all_selected_feeds(self) -> None:
+        doc = wire.document("audit", observations=wire.OBSERVED, authority=1, selected=0, managed=0)
+        loss = {
+            "stage": "authority",
+            "severity": "incomplete",
+            "code": "receipt-evidence-unavailable",
+        }
+        miss = {
+            "stage": "authority",
+            "severity": "warning",
+            "code": "owned-reference-undiscoverable",
+            "prefix": "8.8.8.8/32",
+        }
+        stages = object_fields(doc["stages"])
+        stages["feeds"] = wire.execution("skipped", "no-selected-urls", 0, 0, 0)
+        doc.update(stages=stages, outcome="incomplete", receipts=None, findings=[miss, loss])
+        self.assertEqual(
+            decode_report(wire.encode(doc), "audit", wire.REVISION).outcome, "incomplete"
+        )
+        stages["authority"] = wire.execution("incomplete", "work-scope-mismatch", 1, 1, 1)
+        for findings in ([loss], [miss, loss]):
+            with self.assertRaises(ValueError):
+                decode_report(wire.encode(doc | {"findings": findings}), "audit", wire.REVISION)
+
+    def test_bgp_unavailable_requires_an_unevaluated_attempt_and_a_reason(self) -> None:
+        for evaluated in (False, True):
+            report = _report("audit")
+            report.reset("bgp")
+            report.start("bgp", ("lookup",))
+            report.attempt("bgp", "lookup")
+            if evaluated:
+                report.evaluate("bgp", "lookup")
+            report.add("bgp", "incomplete", "http-timeout")
+            report.skip("rpki", StageReason.BGP_UNAVAILABLE)
+            draft = report.snapshot()
+            for findings in (draft.findings, ()):
+                final = finalise_report(replace(draft, findings=findings))
+                received = decode_report(final.text, "audit", wire.REVISION)
+                self.assertEqual(
+                    received.stages["rpki"].state == StageState.SKIPPED,
+                    bool(findings) and not evaluated,
+                )
+
+    def test_rpki_finish_and_reset_are_not_transferable(self) -> None:
+        report = _report("audit")
+        report.reset("rpki")
+        report.start("rpki", (_ROUTE,))
+        report.attempt("rpki", _ROUTE)
+        report.evaluate("rpki", _ROUTE)
+        unfinished = report.snapshot()
+        report.finish("rpki")
+        done = report.snapshot()
+        report.reset("rpki")
+        complete_work(report, "rpki", _ROUTE)
+        for draft, evaluated in (
+            (replace(unfinished, stages=done.stages), 1),
+            (replace(done, source=report.snapshot().source), 0),
+        ):
+            final = finalise_report(draft)
+            received = decode_report(final.text, "audit", wire.REVISION)
+            self.assertEqual(received.outcome, "incomplete")
+            self.assertEqual(received.stages["rpki"].state, StageState.INCOMPLETE)
+            self.assertEqual(received.stages["rpki"].work.evaluated, evaluated)
+
+    def test_distinct_collectors_cannot_share_evidence_at_equal_epochs(self) -> None:
+        for mode in ("audit", "publication"):
+            draft = _report(mode).snapshot()
+            donor = _report(mode).snapshot()
+            self.assertEqual(finalise_report(draft).outcome, "pass")
+            final = finalise_report(replace(draft, source=donor.source))
+            self.assertIsNone(final.receipts)
+            self.assertEqual(decode_report(final.text, mode, wire.REVISION).outcome, "incomplete")
+
+    def test_unlabelled_lf_warning_needs_surviving_delegated_coverage(self) -> None:
+        report, urls = _mixed_role_audit()
+        report.evaluate("feeds", urls[0])
+        report.add("feeds", "warning", "lf-line-ending", work_id=urls[1])
+        report.evaluate("feeds", urls[1], Disposition.WARNING)
+        report.finish("feeds")
+        draft = report.snapshot()
+        for witnesses in (draft.source.prefixes, draft.source.prefixes[:1], ()):
+            final = finalise_report(
+                replace(draft, source=replace(draft.source, prefixes=witnesses))
+            )
+            self.assertEqual("lf-line-ending" in {f.code for f in final.findings}, bool(witnesses))
+            self.assertEqual(
+                decode_report(final.text, "audit", wire.REVISION).outcome, final.outcome
+            )
+
+    def test_scalar_withdrawal_cannot_orphan_a_prerequisite_skip(self) -> None:
+        audit = _report("audit")
+        audit.reset("bgp")
+        audit.start("bgp", ("lookup",))
+        audit.attempt("bgp", "lookup")
+        audit.add("bgp", "incomplete", "http-timeout")
+        audit.skip("rpki", StageReason.BGP_UNAVAILABLE)
+        refused = Report("publication", wire.REVISION)
+        _stage(refused, "input", "candidate", Disposition.FAILURE)
+        refused.add("input", "failure", "candidate-not-accepted-revision")
+        for stage in ("currency", "authority", "publication"):
+            refused.skip(stage, StageReason.INVALID_INPUT)
+        unknown = Execution(StageState.INCOMPLETE, StageReason.WORK_UNKNOWN, Work(None, 0, 0))
+        for draft in (
+            audit.snapshot(),
+            refused.snapshot(),
+            _report("audit").snapshot(),
+            _report("publication").snapshot(),
+        ):
+            for stage, previous in draft.stages:
+                if previous == unknown:
+                    continue
+                stages = tuple(
+                    (key, unknown if key == stage else value) for key, value in draft.stages
+                )
+                final = finalise_report(replace(draft, stages=stages))
+                self.assertIsNone(final.receipts)
+                self.assertEqual(
+                    decode_report(final.text, draft.mode, wire.REVISION).outcome, "incomplete"
+                )
+
+    def test_equal_work_from_another_revision_cannot_supply_the_source(self) -> None:
+        for mode in ("publication", "audit"):
+            draft = projectable_report(mode, wire.REVISION).snapshot()
+            foreign = projectable_report(mode, "0" * 40).snapshot()
+            final = finalise_report(replace(draft, source=foreign.source))
+            self.assertIsNone(final.receipts)
+            self.assertEqual(decode_report(final.text, mode, wire.REVISION).outcome, "incomplete")
+
+    def test_withdrawn_query_preserves_only_independent_audit_selections(self) -> None:
+        report, urls = _mixed_role_audit()
+        for url in urls:
+            report.evaluate("feeds", url, Disposition.COMPLETE)
+        report.finish("feeds")
+        draft = report.snapshot()
+        for row in draft.source.authority.results:
+            work = replace(draft.source.authority, results=(row,))
+            final = finalise_report(replace(draft, source=replace(draft.source, authority=work)))
+            received = decode_report(final.text, "audit", wire.REVISION)
+            self.assertEqual(received.outcome, "incomplete")
+            count = 2 if str(row[0]) == "8.8.8.0/24" else 1
+            self.assertEqual(received.stages["feeds"].work, Work(count, count, count))
+
+    def test_empty_skip_cannot_outlive_its_justification(self) -> None:
+        report = _report("publication", with_authority=False)
+        scope = _candidate("8.8.8.8/32")
+        part = scope.partitions[0]
+        report.plan_authority(
+            frozenset(scope.required_prefixes), scope.required_prefixes, scope=scope
+        )
+        report.attempt("authority", part.prefix)
+        report.add("authority", "warning", "owned-reference-undiscoverable", part.prefix)
+        cell = CellWitness(Span.of(part.prefix), False, None)
+        report.record_prefix(cover(part, (cell,)), Disposition.WARNING)
+        report.finish("authority")
+        report.record_discovery(0, 0)
+        report.skip("publication", StageReason.NO_MANAGED_URLS)
+        report.add("publication", "warning", "no-managed-publications")
+        draft = report.snapshot()
+        for rows in (draft.findings, draft.findings[:1], draft.findings[1:], ()):
+            final = finalise_report(replace(draft, findings=rows))
+            received = decode_report(final.text, "publication", wire.REVISION)
+            self.assertEqual(
+                received.outcome, "warning" if rows == draft.findings else "incomplete"
+            )
+
+    def test_actual_collection_loss_does_not_revive_manually_deleted_diagnoses(self) -> None:
+        for obsolete in (False, True):
+            report, urls = _shared_url_report("publication", 110)
+            report.start("publication", urls)
+            for i, url in enumerate(urls):
+                report.attempt("publication", url)
+                if i:
+                    report.add("publication", "incomplete", f"error-{i}", work_id=url)
+                else:
+                    report.add("publication", "failure", "publication-http-status", work_id=url)
+                    report.evaluate("publication", url, Disposition.FAILURE)
+            report.finish("publication")
+            if obsolete:
+                report.supersede()
+            draft = report.snapshot()
+            self.assertIn("finding-limit", {f.code for f in draft.findings})
+            original = finalise_report(draft)
+            self.assertEqual(
+                "publication-http-status" in {f.code for f in original.findings}, not obsolete
+            )
+            self.assertEqual(
+                decode_report(original.text, "publication", wire.REVISION).outcome, original.outcome
+            )
+            replacement = replace(draft.source, generation=draft.source.generation + 1)
+            updated = finalise_report(replace(draft, source=replacement))
+            self.assertFalse(any(f.stage == "publication" for f in updated.findings))
+            self.assertEqual(updated.exit_status, 3 if obsolete else 2)
+            self.assertIsNone(updated.receipts)
+            for reset in ("publication", "authority"):
+                report.reset(reset)
+                cleared = finalise_report(replace(draft, source=report.snapshot().source))
+                self.assertFalse(any(f.stage == "publication" for f in cleared.findings))
+                if obsolete:
+                    for stage in ("input", "currency"):
+                        self.assertEqual(dict(cleared.stages)[stage], dict(draft.stages)[stage])
+                    self.assertEqual(dict(cleared.stages)["publication"].work, Work(None, 0, 0))
+                self.assertEqual(
+                    decode_report(cleared.text, "publication", wire.REVISION).outcome,
+                    updated.outcome,
+                )
+            rows = tuple(f for f in draft.findings if f.severity != "failure")
+            final = finalise_report(replace(draft, findings=rows))
+            self.assertNotIn("publication-http-status", {f.code for f in final.findings})
+            self.assertEqual(final.exit_status, 3 if obsolete else 2)
+            self.assertIsNone(final.receipts)
+
+    def test_diagnoses_require_one_result_per_identity_in_the_same_generation(self) -> None:
+        report, urls = _shared_url_report("publication")
+        report.start("publication", urls)
+        codes = ("publication-http-status", "publication-byte-mismatch")
+        for url, code in zip(urls, codes, strict=True):
+            report.attempt("publication", url)
+            report.add("publication", "failure", code, work_id=url)
+            report.evaluate("publication", url, Disposition.FAILURE)
+        report.finish("publication")
+        draft = report.snapshot()
+        source = draft.source
+        first, second = source.downstream.results
+        extra = (first[0], Disposition.COMPLETE)
+        for rows in ((first, second, extra), (extra, first, second), (first, first, second)):
+            work = replace(source.downstream, results=rows)
+            final = finalise_report(replace(draft, source=replace(source, downstream=work)))
+            self.assertIsNone(final.receipts)
+            self.assertEqual(
+                {f.code for f in final.findings if f.severity == "failure"}, {codes[1]}
+            )
+        refreshed = replace(source, generation=source.generation + 1)
+        final = finalise_report(replace(draft, source=refreshed))
+        self.assertIsNone(final.receipts)
+        self.assertFalse({f.code for f in final.findings}.intersection(codes))
 
     def test_stage_guards_are_validated_against_frozen_work_in_either_order(self) -> None:
         codes = (

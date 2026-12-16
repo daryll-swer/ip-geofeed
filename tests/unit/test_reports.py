@@ -25,7 +25,7 @@ from ip_geofeed.domain.reports import (
     ReportStage,
     Work,
 )
-from ip_geofeed.evidence.encoding import RUN_BINDING_RESERVE, finalise_report
+from ip_geofeed.evidence.encoding import RUN_BINDING_RESERVE, _fit_report, finalise_report
 from ip_geofeed.evidence.validation import validate_report
 from ip_geofeed.networking.deadlines import Deadline, FetchError
 from ip_geofeed.networking.transport import Response
@@ -39,6 +39,7 @@ from tests.support.fixtures import (
     projectable_report,
     report_fixture,
     serialise_fixture,
+    stale_currency,
 )
 from tests.support.publication import record_selection
 
@@ -162,6 +163,24 @@ class ReportTests(unittest.TestCase):
                 self.assertEqual(final.outcome, "incomplete")
                 self.assertIsNone(final.receipts)
         self.assertEqual(finalise_report(draft), original)
+
+    def test_rebuilding_sets_cannot_hide_changed_network_keys(self) -> None:
+        modes: tuple[ReportMode, ...] = ("publication", "audit")
+        for mode in modes:
+            draft = projectable_report(mode, REVISION).snapshot()
+            work = draft.source.authority
+            (expected,) = work.attempted
+            first = network(str(expected))
+            for duplicate in (True, False):
+                changed = network("9.9.9.0/24")
+                ids = frozenset((first, changed) if duplicate else (changed,))
+                source = replace(draft.source, authority=replace(work, attempted=ids))
+                with patch.object(changed, "network_address", first.network_address):
+                    final = finalise_report(replace(draft, source=source))
+                    self.assertEqual(final.exit_status, 2)
+                    self.assertIsNone(final.receipts)
+            copy = replace(draft.source, authority=replace(work, attempted=frozenset({first})))
+            self.assertEqual(finalise_report(replace(draft, source=copy)).outcome, "pass")
 
     def test_independent_snapshots_own_their_public_and_private_networks(self) -> None:
         for mode in ("audit", "publication"):
@@ -361,10 +380,258 @@ class ReportTests(unittest.TestCase):
                                 result.outcome, "superseded" if obsolete else "incomplete"
                             )
 
+    def test_collision_survives_removal_of_unrelated_partition_only(self) -> None:
+        shared = network("9.9.9.0/24")
+        other = network("11.0.0.0/24")
+        code = "managed-and-delegated-reference-collision"
+        report = projectable_report("publication", REVISION)
+        report.reset("authority")
+        scope = partition_scope(frozenset({PREFIX, other}), frozenset({shared}))
+        required = scope.required_prefixes
+        report.plan_authority(frozenset(required), required, scope=scope)
+        for part in scope.partitions:
+            area = Span.of(part.prefix)
+            report.attempt("authority", part.prefix)
+            url = (
+                "https://example.net/other" if part.prefix == other else "https://example.net/feed"
+            )
+            cell = CellWitness(area, part.prefix == shared, url, area)
+            report.record_prefix(cover(part, (cell,)), Disposition.COMPLETE)
+        report.add("authority", "failure", code)
+        report.finish("authority")
+        report.record_discovery(2, 2)
+        draft = report.snapshot()
+        source = draft.source
+        for removed in required:
+            subset = partition_scope(
+                scope.candidate_prefixes - {removed}, scope.delegation_prefixes - {removed}
+            )
+            witnesses = tuple(w for w in source.prefixes if w.prefix != removed)
+            altered = replace(source, scope=subset, prefixes=witnesses)
+            with self.subTest(removed=removed):
+                result = finalise_report(replace(draft, source=altered))
+                self.assertEqual(code in {f.code for f in result.findings}, removed == other)
+                self.assertIsNone(result.receipts)
+                self.assertEqual(result.outcome, "incomplete")
+
+    def test_detached_additions_cannot_forge_diagnostics_or_loss(self) -> None:
+        report = projectable_report("publication", REVISION)
+        report.add("input", "warning", "legacy-blank-country")
+        draft = report.snapshot()
+        advisory = Finding("input", "warning", "omitted-fields")
+        for inserted in (
+            Finding("currency", "incomplete", "main-reference-ipc-timeout"),
+            Finding("publication", "incomplete", "main-reference-ipc-timeout"),
+            Finding("authority", "info", "geofeed-signature-not-verified"),
+            Finding("publication", "incomplete", "finding-limit"),
+            Finding("input", "warning", "report-size-limit"),
+            Finding("input", "warning", "main-reference-ipc-timeout"),
+            Finding("input", "warning", "deadline-exceeded"),
+            Finding("input", "warning", "http-timeout"),
+            Finding("input", "warning", "lease-invalid"),
+            Finding("input", "failure", "invalid-prefix"),
+            replace(advisory, prefix=str(PREFIX)),
+            replace(advisory, code="bad code"),
+        ):
+            with self.subTest(inserted=inserted):
+                altered = replace(draft, findings=(*draft.findings, inserted, advisory))
+                final = finalise_report(altered)
+                self.assertEqual(final.exit_status, 2)
+                self.assertIsNone(final.receipts)
+                self.assertNotIn(inserted, final.findings)
+                self.assertTrue(set(draft.findings) | {advisory} <= set(final.findings))
+                self.assertEqual(validate_report(final.text, "publication", REVISION), "incomplete")
+
+    def test_additive_warning_requires_original_and_surviving_input_evaluation(self) -> None:
+        completed = projectable_report("publication", REVISION).snapshot()
+        empty = Report("publication", REVISION).snapshot()
+        advisory = Finding("input", "warning", "omitted-fields")
+        for draft, supplied in ((empty, completed), (completed, empty)):
+            with self.subTest(original=draft.stages):
+                replacement = replace(
+                    draft, stages=completed.stages, source=supplied.source, findings=(advisory,)
+                )
+                final = finalise_report(replacement)
+                self.assertEqual(final.exit_status, 2)
+                self.assertNotIn(advisory, final.findings)
+        with self.assertRaises(ValueError):
+            finalise_report(replace(completed, findings=(advisory,) * (2 * MAX_FINDINGS + 1)))
+
+    def test_unbound_prerequisites_cannot_claim_current_publication(self) -> None:
+        for obsolete in (False, True):
+            report = projectable_report("publication", REVISION)
+            if obsolete:
+                report.supersede()
+            draft = report.snapshot()
+            for source in (
+                replace(
+                    draft.source,
+                    input=replace(draft.source.input, attempted=frozenset(), results=()),
+                ),
+                replace(
+                    draft.source,
+                    currency=replace(draft.source.currency, attempted=frozenset(), results=()),
+                ),
+            ):
+                final = finalise_report(replace(draft, source=source))
+                stages = dict(final.stages)
+                for key in ("input", "currency"):
+                    self.assertEqual(
+                        stages[key].work, Work(1, 1, 1) if obsolete else Work(None, 0, 0)
+                    )
+                self.assertEqual(stages["publication"].work, Work(None, 0, 0))
+                self.assertIsNone(final.receipts)
+                self.assertEqual(
+                    validate_report(final.text, "publication", REVISION),
+                    "superseded" if obsolete else "incomplete",
+                )
+
+    def test_pre_input_stop_cannot_be_serialised_without_its_receipt(self) -> None:
+        report = Report("publication", REVISION)
+        stale_currency(report)
+        draft = report.snapshot()
+        self.assertIsNotNone(finalise_report(draft).receipts)
+        with self.assertRaisesRegex(ValueError, "invalid pre-input supersession"):
+            finalise_report(replace(draft, findings=()))
+
+    def test_unscoped_timeout_needs_a_matching_attempt(self) -> None:
+        cases: tuple[tuple[ReportMode, ReportStage], ...] = (
+            ("publication", "publication"),
+            ("audit", "feeds"),
+        )
+        for mode, stage in cases:
+            for attempted in (None, "other", "url"):
+                report = Report(mode, REVISION)
+                if attempted is not None:
+                    report.start(stage, (attempted,))
+                    report.attempt(stage, attempted)
+                report.add(stage, "incomplete", "http-timeout", work_id="url")
+                report.add(stage, "incomplete", "no-managed-publications", work_id="url")
+                result = finalise_report(report.snapshot())
+                self.assertNotIn("no-managed-publications", {f.code for f in result.findings})
+                self.assertEqual(
+                    "http-timeout" in {f.code for f in result.findings}, attempted == "url"
+                )
+                self.assertEqual(result.exit_status, 2)
+
+    def test_edited_progress_uses_common_identities_through_the_receiver(self) -> None:
+        cases: tuple[tuple[ReportMode, ReportStage], ...] = (
+            ("publication", "publication"),
+            ("audit", "feeds"),
+        )
+        for mode, downstream in cases:
+            report = projectable_report(mode, REVISION)
+            draft = report.snapshot()
+            for stage in ("authority", downstream):
+                authority = stage == "authority"
+                work = draft.source.authority if authority else draft.source.downstream
+                for altered, expected in (
+                    (work, Work(1, 1, 1)),
+                    (replace(work, results=()), Work(1, 1, 0)),
+                    (replace(work, results=work.results * 2), Work(1, 1, 0)),
+                    (replace(work, attempted=frozenset({"elsewhere"})), Work(1, 0, 0)),
+                ):
+                    source = (
+                        replace(draft.source, authority=altered)
+                        if authority
+                        else replace(draft.source, downstream=altered)
+                    )
+                    stages = tuple(
+                        (key, replace(row, work=Work(1, 0, 0)) if key == stage else row)
+                        for key, row in draft.stages
+                    )
+                    final = finalise_report(replace(draft, source=source, stages=stages))
+                    self.assertEqual(dict(final.stages)[stage].work, expected)
+                    self.assertIsNone(final.receipts)
+                    self.assertEqual(validate_report(final.text, mode, REVISION), "incomplete")
+            for reset in (downstream, "authority"):
+                report.reset(reset)
+                result = finalise_report(replace(draft, source=report.snapshot().source))
+                self.assertEqual(dict(result.stages)[downstream].work.attempted, 0)
+                self.assertEqual(validate_report(result.text, mode, REVISION), "incomplete")
+
+    def test_confirmed_stop_retains_only_surviving_publication_work(self) -> None:
+        report = projectable_report("publication", REVISION)
+        report.supersede()
+        draft = report.snapshot()
+        work = draft.source.downstream
+        stages = tuple(
+            (stage, replace(view, work=Work(1, 0, 0)) if stage == "publication" else view)
+            for stage, view in draft.stages
+        )
+        for evidence, expected in (
+            (work, Work(1, 1, 1)),
+            (replace(work, results=()), Work(1, 1, 0)),
+            (replace(work, results=work.results * 2), Work(1, 1, 0)),
+            (replace(work, attempted=frozenset(), results=()), Work(1, 0, 0)),
+            (replace(work, plan=None), Work(1, 0, 0)),
+            (
+                replace(
+                    work,
+                    attempted=frozenset({"foreign"}),
+                    results=(("foreign", Disposition.COMPLETE),),
+                ),
+                Work(1, 0, 0),
+            ),
+        ):
+            source = replace(draft.source, downstream=evidence)
+            result = finalise_report(replace(draft, stages=stages, source=source))
+            self.assertEqual(dict(result.stages)["publication"].work, expected)
+            self.assertIsNone(result.receipts)
+            self.assertEqual(validate_report(result.text, "publication", REVISION), "superseded")
+
+    def test_supersession_preserves_only_qualified_additions(self) -> None:
+        report = projectable_report("publication", REVISION)
+        report.supersede()
+        draft = report.snapshot()
+        advisory = Finding("input", "warning", "omitted-fields")
+        invented = Finding("publication", "incomplete", "main-reference-ipc-timeout")
+        for rows in ((advisory, invented), (*draft.findings, invented, advisory)):
+            result = finalise_report(replace(draft, findings=rows))
+            self.assertEqual(result.outcome, "superseded")
+            self.assertIn(advisory, result.findings)
+            self.assertNotIn(invented, result.findings)
+            self.assertIsNone(result.receipts)
+            self.assertEqual(validate_report(result.text, "publication", REVISION), "superseded")
+
+    def test_supersession_never_restores_an_input_diagnosis_after_withdrawal(self) -> None:
+        report = projectable_report("publication", REVISION)
+        report.add("input", "warning", "legacy-blank-country")
+        report.supersede()
+        draft = report.snapshot()
+        work = replace(draft.source.input, attempted=frozenset(), results=())
+        for rows in ((), draft.findings):
+            result = finalise_report(
+                replace(draft, source=replace(draft.source, input=work), findings=rows)
+            )
+            self.assertIsNone(result.receipts)
+            self.assertNotIn("legacy-blank-country", {f.code for f in result.findings})
+            self.assertEqual(validate_report(result.text, "publication", REVISION), "superseded")
+
+    def test_rediscovery_does_not_repeat_the_revision_input_evaluation(self) -> None:
+        report = projectable_report("publication", REVISION)
+        report.add("input", "warning", "legacy-blank-country")
+        before = report.snapshot()
+        scope = before.source.scope
+        assert scope is not None
+        report.reset("authority")
+        report.plan_authority(
+            frozenset(scope.required_prefixes), scope.required_prefixes, scope=scope
+        )
+        refreshed = report.snapshot()
+        self.assertGreater(refreshed.source.generation, before.source.generation)
+        self.assertEqual(refreshed.source.input, before.source.input)
+        self.assertIn(before.findings[0], refreshed.findings)
+        added = Finding("input", "warning", "omitted-fields")
+        changed = replace(before, source=refreshed.source, findings=(*before.findings, added))
+        final = finalise_report(changed)
+        self.assertIsNone(final.receipts)
+        self.assertTrue({before.findings[0], added} <= set(final.findings))
+
     def test_public_fitting_counts_distinct_findings_before_either_limit(self) -> None:
         draft = projectable_report("publication", REVISION).snapshot()
         warning = Finding("input", "warning", "omitted-fields")
-        other = Finding("input", "warning", "independent-advisory")
+        other = Finding("input", "warning", "extra-fields-ignored")
         single = finalise_report(replace(draft, findings=(warning,)))
         pair = finalise_report(replace(draft, findings=(warning, other)))
         self.assertIsNotNone(single.receipts)
@@ -375,8 +642,11 @@ class ReportTests(unittest.TestCase):
         with patch("ip_geofeed.evidence.encoding.MAX_REPORT_CHARS", cap):
             repeated = replace(draft, findings=(warning, other, warning))
             self.assertEqual(finalise_report(repeated), pair)
-        distinct = tuple(replace(warning, code=f"advisory-{i}") for i in range(MAX_FINDINGS + 1))
-        overflow = finalise_report(replace(draft, findings=distinct))
+        # Exercise distinct extensions through their legitimate collector path.
+        report = projectable_report("publication", REVISION)
+        for i in range(MAX_FINDINGS + 1):
+            report.add("input", "warning", f"advisory-{i}")
+        overflow = finalise_report(report.snapshot())
         self.assertEqual((overflow.outcome, overflow.exit_status), ("incomplete", 2))
         self.assertIn("finding-limit", {f.code for f in overflow.findings})
         self.assertLessEqual(len(overflow.findings), MAX_FINDINGS)
@@ -594,13 +864,26 @@ class ReportTests(unittest.TestCase):
     def test_overflow_preserves_a_proven_failure_per_stage(self) -> None:
         report = complete_report("audit")
         report.reset("authority")
-        report.start("authority", (PREFIX, "unfinished"))
+        pending = network("9.9.9.0/24")
+        required = frozenset({PREFIX, pending})
+        scope = partition_scope(required, frozenset())
+        report.plan_authority(required, scope.required_prefixes, scope=scope)
         report.attempt("authority", PREFIX)
         report.add("authority", "failure", "proved-authority", PREFIX)
-        report.evaluate("authority", PREFIX, Disposition.FAILURE)
-        report.attempt("authority", "unfinished")
         urls = tuple(f"https://fixture.example/{index}" for index in range(2 * MAX_FINDINGS + 1))
-        report.record_discovery(len(urls), 1)
+        area = Span.of(PREFIX)
+        cells = tuple(
+            CellWitness(
+                Span(4, area.first + i, area.last if i == len(urls) - 1 else area.first + i),
+                False,
+                url,
+                area,
+            )
+            for i, url in enumerate(urls)
+        )
+        report.record_prefix(cover(scope.partitions[0], cells), Disposition.FAILURE)
+        report.attempt("authority", pending)
+        report.record_discovery(len(urls), len(urls))
         report.start("feeds", urls)
         report.attempt("feeds", urls[0])
         report.add("feeds", "failure", "proved-feeds", PREFIX, work_id=urls[0])
@@ -674,13 +957,12 @@ class ReportTests(unittest.TestCase):
         # These rows exercise the wire fitter only; collected findings and
         # observations cannot contain arbitrary Unicode padding.
         row = Finding("publication", "info", "x" * 63)
-        control = replace(draft, findings=(row,))
-        escaped = replace(draft, findings=(replace(row, code="x" * 62 + "\u2603"),))
-        expected = finalise_report(control)
+        escaped = replace(row, code="x" * 62 + "\u2603")
+        expected = _fit_report(draft, [row], None, None)
         cap = len(expected.text) + RUN_BINDING_RESERVE
         with patch("ip_geofeed.evidence.encoding.MAX_REPORT_CHARS", cap):
-            self.assertEqual(finalise_report(control).text, expected.text)
-            fitted = finalise_report(escaped)
+            self.assertEqual(_fit_report(draft, [row], None, None).text, expected.text)
+            fitted = _fit_report(draft, [escaped], None, None)
         self.assertLess(len(fitted.text), cap - RUN_BINDING_RESERVE)
         self.assertTrue(fitted.text.isascii())
         self.assertEqual(fitted.observations, None)

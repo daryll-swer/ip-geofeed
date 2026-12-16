@@ -4,6 +4,9 @@ Read [AGENTS.md](AGENTS.md), [architecture](ARCHITECTURE.md) and the applicable 
 
 ## Semantic consistency
 
+**Release candidate:** [detached evidence ownership](#detached-evidence-ownership).
+Check the corresponding PR for hosted results and the accepted tree.
+
 **Release status:** [#39 verified](https://github.com/daryll-swer/ip-geofeed/pull/39#issuecomment-7752538769)
 at `4ad1b95`. Both hosted validations passed 775 tests. Nine registration
 queries, seven valid observed routes and a matching managed feed.
@@ -34,7 +37,9 @@ findings after checking contributors and disputes incompatible claims
 on interrupted queries. In isolated tests, disabling those guards
 broke four snapshot cases, one retention case and 140 registration
 cases respectively. All controls passed with the guards enabled.
-All 774 baseline test identities remain; thirteen regressions were added.
+The initial local checkpoint retained all 774 baseline tests and
+added thirteen regressions. The workflow integration adds the new
+gate contract from #39 and a further regression for partial scope changes.
 
 Review caught two intermediate defects. A draft with an address
 outside its network family could raise before preserving supersession.
@@ -52,21 +57,68 @@ receipt cannot be bound to a prefix. Confirm that removing work
 and its contributor record together cannot revive an unsupported
 finding. Retain a collision only with surviving evidence on both sides.
 
-Local checkpoint only. Validation, base comparison, the 787-test
-gate (93.6% statements), strict tools and diff checks passed before
-this status update. No release approval from review. Resolve:
+The follow-up candidate isolates collectors and tracks resets before
+replanning, checks original and surviving contributors, and counts
+only common attempts and unique matching results. It rejects invented
+timeouts. Only validated input advisories can add new information.
+Account for hidden registration selections, lease and interruption
+constraints together. Reserve pending attempts used by coherent named
+queries before checking overlapping conflicts. Charge each proposed
+assignment against the same eligible queries and address capacity.
 
-- With no policy, a named single-address miss and a selected warning
-  receipt can compete for the same address. The bound receiver
-  detects this. Test the anonymous assignment and a /31 control.
-- Withdrawing an unrelated partition must not erase a genuine
-  collision. Test surviving partitions, not whole-scope equality.
+Verification against `4ad1b95`: all 775 baseline identities retained.
+The 826-test checkpoint passed the strict offline gate. Review exposed
+a pending-slot reservation error, invalidation of input-refusal skips
+and unsupported publication after loss of a currency attempt.
+The next gate passed 829 tests. Review then tightened the receiver's
+unavailable-BGP prerequisite, reset handling, damaged network fallback
+and address capacity before reserving pending slots. The revised
+producer and receiver controls passed 157 focused tests. The 64-way
+route matrix varies original stage, private work and supplied counts.
+Independent checks include 216 registration assignments, all orderings
+of a three-way /32 contradiction, and actual handoff with simulated
+writes for two 32,695-character reports. Search may withhold valid
+detail at its effort limits. No live issue experiment.
 
-An inserted unbound guard survived producer rendering on both trees
-but the decoder rejected the report. Do not claim a publisher write.
-Next: resolve the policy for unsupported draft additions and anonymous
-receipt constraints, fix the partition regression and repeat all gates
-on the updated base. Keep this candidate local pending review.
+The 832-test checkpoint passed before the final review changes.
+A delayed stop must exclude ordinary publication verdicts. A malformed
+caller-held network key now withholds unbound work; a damaged cached
+broadcast bound alone cannot erase a supported comparison. The overflow
+fixture now records the cells selecting its URLs. All 158 focused
+producer and handoff cases passed after these changes.
+
+The 833-test gate passed at 93.8% production statement coverage.
+Review then reproduced a missing broadcast cache raising during
+attribution and a damaged witness hiding an independently recorded
+comparison. Both now have regression coverage. All 159 focused cases
+passed. A two-address named query with one hidden singleton retained
+the named claims in all 24 permutations. Stop counts refer to input
+and currency, not withdrawn URL work. Preserve structural rejection
+when an observation is removed from an otherwise completed BGP lookup.
+
+The 834-test checkpoint passed. Further review reproduced three
+cases: a receipt marker substituted for a BGP interruption, a scope
+mismatch justified skipping all feeds, and a superseded sweep kept
+its URL plan across reset. Reject the unsupported skips and abandon
+the reset sweep. All 161 focused tests passed. The widened named
+query is now also a permanent positive control.
+
+The 836-test offline gate passed with 93.9% production statement
+coverage. All 24 isolated guard mutations were detected. Protected
+review and the adapter handoff confirmed that a zero-evaluation
+mismatch is disputed, not forwarded as a supported observation.
+
+[Accepted policy](docs/adr/0021-execution-receipts.md#clarification-publication-failures):
+retain a separately proven mismatch without receipts if only
+registration cells are lost. If a required authority query or revision
+check is missing, report incomplete and withhold dependent results.
+Neither case permits issue closure.
+
+Next: confirm the final tree and checks on the release PR.
+Require hosted validation, read-only audit and skipped PR writer.
+Verify both production workflows, actual reports, publication and
+reconciliation before two independent audits on one accepted SHA.
+Do not treat historical results below as current release evidence.
 
 ### Report identity and commitments
 

@@ -193,9 +193,14 @@ for a match, a blocked check or a failure of input or authority.
 
 Require the conclusive adapter path as well. An incomplete handoff
 does not attest the last sweep or final revision confirmation. Keep
-the negative observation without treating it as conclusive. Count
-discoveries separately from sweeps: when the initial download window
+the supported negative observation without treating it as conclusive.
+Count discoveries separately from sweeps: when the initial download window
 has expired, the first download may follow the second discovery.
+
+**Accepted clarification:** Losing
+registration cells alone does not erase a recorded comparison. If
+required authority or revision work is itself missing, v4 cannot
+support dependent publication results. Report incomplete without them.
 
 ## Consequences
 
