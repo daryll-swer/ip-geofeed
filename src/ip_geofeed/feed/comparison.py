@@ -49,7 +49,6 @@ class _Arguments(argparse.Namespace):
     policy: Path
     base: Path | None = None
     base_revision: str | None = None
-    check: bool = False
 
 
 def _arguments(command: str, argv: list[str]) -> _Arguments:
@@ -106,11 +105,13 @@ def _compare(candidate: bytes, feed: Feed, args: _Arguments) -> None:
 def _candidate(raw: bytes, *, publication: bool) -> Feed:
     feed = parse_feed(raw, own=True)
     admit_candidate(feed)
-    # Interoperable parsing and historical comparisons may tolerate a row
-    # that we would not publish. Decide before installing any repaired bytes.
-    if publication and feed.warnings:
-        code, line = feed.warnings[0]
-        raise InputError(code, line=line)
+    # Apply publication-only rules before installing any repaired bytes.
+    if publication:
+        if feed.warnings:
+            code, line = feed.warnings[0]
+            raise InputError(code, line=line)
+        if not raw.endswith(b"\r\n"):
+            raise InputError("publication-requires-final-crlf")
     return feed
 
 
@@ -155,8 +156,6 @@ def main(command: str, argv: list[str]) -> int:
         else:
             candidate = read_bounded(args.geofeed)
             feed = _candidate(candidate, publication=command == "validate")
-            if args.check and not candidate.endswith(b"\r\n"):
-                raise InputError("publication-requires-final-crlf")
             if command == "compare":
                 _compare(candidate, feed, args)
     except (OSError, InputError) as exc:

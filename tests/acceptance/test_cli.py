@@ -83,28 +83,50 @@ class CliTests(unittest.TestCase):
             self.assertEqual(after.st_ino, before.st_ino)
             self.assertEqual(after.st_mtime_ns, before.st_mtime_ns)
 
+    def assert_read_only_validation(self, *args: str, env: dict[str, str] | None = None) -> None:
+        for raw, code, hint in (
+            (CANDIDATE, "", ""),
+            (CANDIDATE[:-2], "publication-requires-final-crlf", "End the last line with CRLF."),
+            (
+                CANDIDATE[:-2] + b"\n",
+                "publication-requires-crlf",
+                "Use CRLF line endings throughout the file.",
+            ),
+        ):
+            with self.subTest(args=args, env=env, code=code):
+                self.candidate.write_bytes(raw)
+                before = self.candidate.stat()
+                result = self.cli("validate", *args, env=env)
+                if code:
+                    self.assertEqual((result.returncode, result.stdout), (1, ""))
+                    self.assertEqual(result.stderr, f"ERROR: {code}\n{hint}\nNo changes written.\n")
+                else:
+                    self.assertEqual(
+                        (result.returncode, result.stdout, result.stderr), (0, SUCCESS, "")
+                    )
+                self.assertEqual(self.candidate.read_bytes(), raw)
+                after = self.candidate.stat()
+                self.assertEqual(
+                    (after.st_ino, after.st_mtime_ns), (before.st_ino, before.st_mtime_ns)
+                )
+
     def test_repair_belongs_only_to_plain_local_validation(self) -> None:
-        self.candidate.write_bytes(CANDIDATE[:-2])
-        self.assertEqual(self.cli("validate").returncode, 0)  # External input, as before.
-        self.assertEqual(self.cli("validate", "--check").returncode, 1)
-        self.assertEqual(self.candidate.read_bytes(), CANDIDATE[:-2])
+        self.assert_read_only_validation()  # Outside the checkout.
+        self.managed_checkout()
+        self.assert_read_only_validation("--check")
+        self.assert_read_only_validation("geofeed.csv")
+        self.assert_read_only_validation("--policy", "geofeed-policy.json")
+        for variable in ("CI", "GITHUB_ACTIONS"):
+            for value in ("true", ""):
+                self.assert_read_only_validation(env={variable: value})
+
+    def test_comparison_never_repairs_lf_input(self) -> None:
+        self.managed_checkout()
         raw = CANDIDATE.replace(b"\r\n", b"\n")
         self.candidate.write_bytes(raw)
-        self.assertEqual(self.cli("validate").returncode, 1)  # Outside the checkout.
-        self.managed_checkout()
-        for args, env in (
-            (("validate", "geofeed.csv"), {}),
-            (("validate", "--policy", "geofeed-policy.json"), {}),
-            (("compare", "--base", "geofeed.csv"), {}),
-            (("validate",), {"CI": "true"}),
-            (("validate",), {"GITHUB_ACTIONS": "true"}),
-            (("validate",), {"CI": ""}),
-            (("validate",), {"GITHUB_ACTIONS": ""}),
-        ):
-            with self.subTest(args=args, env=env):
-                result = self.cli(*args, env=env)
-                self.assertEqual(result.returncode, 1)
-                self.assertEqual(self.candidate.read_bytes(), raw)
+        result = self.cli("compare", "--base", "geofeed.csv")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(self.candidate.read_bytes(), raw)
 
     def test_check_rejects_each_format_that_local_validation_repairs(self) -> None:
         self.managed_checkout()
@@ -153,6 +175,23 @@ class CliTests(unittest.TestCase):
         self.assertIn("WARNING: omitted-fields (line 1)", result.stdout)
         self.assertEqual(json.loads(result.stdout.splitlines()[0])["before"][-1], "0007")
         self.assertEqual(self.candidate.read_bytes(), raw)
+
+    def test_comparison_accepts_unterminated_candidate_and_history_without_writing(self) -> None:
+        self.managed_checkout()
+        raw = CANDIDATE[:-2]
+        history = raw.replace(b"Current", b"Previous")
+        self.candidate.write_bytes(raw)
+        self.base.write_bytes(history)
+
+        result = self.cli("compare", "--base", self.base)
+
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        diff, status = result.stdout.splitlines()
+        self.assertEqual(json.loads(diff)["before"], ["US", "US-CA", "Previous", "0007"])
+        self.assertEqual(json.loads(diff)["after"], ["US", "US-CA", "Current", "0007"])
+        self.assertEqual(status, SUCCESS.rstrip())
+        self.assertEqual(self.candidate.read_bytes(), raw)
+        self.assertEqual(self.base.read_bytes(), history)
 
     def test_invalid_data_or_policy_never_causes_a_partial_rewrite(self) -> None:
         self.managed_checkout()
