@@ -13,6 +13,7 @@ from ip_geofeed.domain.common import BODY_LIMIT, load_json, object_fields
 from ip_geofeed.networking.addresses import Target, dial, url_target
 from ip_geofeed.networking.deadlines import Deadline, FetchError
 from ip_geofeed.networking.http import (
+    AmbiguousHeader,
     HeaderBudget,
     Reader,
     body_framing,
@@ -184,31 +185,40 @@ class Transport:
         request = _request_bytes(target, extra, method, body, github_token)
         status = None
         fields: dict[str, str] = {}
+        primary: FetchError | None = None
         try:
             with dial(target.host, target.port, deadline, self.context) as sock:
-                sock.settimeout(deadline.remaining())
-                sock.sendall(request)
-                reader = Reader(sock, deadline)
-                head = HeaderBudget()
-                status = read_final_status(reader, head)
-                fields = headers(reader, head)
-                response_body = _response_body(
-                    reader, fields, status, limit, github=github_token is not None
-                )
-                if github_token is None and status in TRANSIENT:
-                    raise self._public_transient(target, fields, deadline)
-                deadline.remaining()
+                try:
+                    sock.settimeout(deadline.remaining())
+                    sock.sendall(request)
+                    reader = Reader(sock, deadline)
+                    head = HeaderBudget()
+                    status = read_final_status(reader, head)
+                    fields = headers(reader, head)
+                    response_body = _response_body(
+                        reader, fields, status, limit, github=github_token is not None
+                    )
+                    if github_token is None and status in TRANSIENT:
+                        raise self._public_transient(target, fields, deadline)
+                    deadline.remaining()
+                except FetchError as failure:
+                    # Closing the socket can itself fail. Preserve the original
+                    # protocol decision and any server-directed delay.
+                    primary = failure
+                    raise
         except (FetchError, OSError) as exc:
-            if isinstance(exc, FetchError) and github_token is None:
-                # A malformed head cannot yield a response, but a complete
-                # Retry-After field still constrains the responding URL.
-                if (
-                    exc.code == "invalid-http-framing"
-                    and (status in REDIRECT or status in TRANSIENT)
-                    and (not_before := _public_retry_at(fields, deadline)) is not None
-                ):
+            if primary is not None and isinstance(exc, OSError):
+                exc = primary
+            if github_token is None and not isinstance(exc, _RetryAfter):
+                # A complete public head still constrains the responder if
+                # framing, deadline or connection teardown rejects the response.
+                # _RetryAfter already carries the original monotonic expiry.
+                if isinstance(exc, AmbiguousHeader) and exc.retry_after is not None:
+                    fields = {"retry-after": exc.retry_after}
+                if (status in REDIRECT or status in TRANSIENT) and (
+                    not_before := _public_retry_at(fields, deadline)
+                ) is not None:
                     self._remember_public_wait(target.url, not_before)
-                raise
             error = (
                 exc
                 if isinstance(exc, FetchError)

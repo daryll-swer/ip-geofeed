@@ -2,6 +2,7 @@
 
 import json
 import unittest
+from collections.abc import Hashable, Sequence
 from itertools import product
 from unittest.mock import Mock
 
@@ -103,7 +104,13 @@ def produce(
     origins = tuple(network(f"11.0.{i}.0/24") for i in range(REQUIRED["audit"]["rpki"]))
     for stage, count in REQUIRED[mode].items():
         size = stop if stage == interrupted and shrink else count
-        identities = origins[:size] if stage == "rpki" else range(size)
+        identities: Sequence[Hashable]
+        if stage == "currency":
+            identities = ("head",)[:size]
+        elif stage == "rpki":
+            identities = origins[:size]
+        else:
+            identities = range(size)
         report.start(stage, identities)
         for position, identity in enumerate(identities):
             report.attempt(stage, identity)

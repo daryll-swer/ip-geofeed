@@ -262,7 +262,17 @@ def _publication_disputes(
     failed: frozenset[int],
     attached: Mapping[int, frozenset[int]],
     labels: Mapping[str | None, int] | None,
+    *,
+    detail_lost: bool,
 ) -> TerminalDisputes:
+    # An impossible mismatch cannot support parsing warnings. A joint dispute
+    # over an eligible mismatch need not invalidate unrelated groups.
+    has_mismatch = any(
+        f.code == _BYTE_MISMATCH and bool(slots)
+        for f, (slots, _) in zip(failures, terminal, strict=True)
+    )
+    if warnings and not has_mismatch and not detail_lost:
+        return TerminalDisputes(_deficient(terminal) | frozenset(warnings))
     fixed, opaque, incompatible, unverified = _publication_warnings(
         warnings, failed, attached, labels
     )
@@ -683,14 +693,15 @@ def disputed_group_findings(
         return _feed_disputes(
             early, owners, (*shared, (warned, opaque)) if opaque else shared, disputed_interruptions
         )
-    # The final sweep records a mismatch before any interrupted parse warning.
-    # Only loss of detail from this stage can explain a missing prerequisite.
-    if warnings and not (
-        any(f.code == _BYTE_MISMATCH for f in failures)
-        or any(f.stage == stage and f.code in _RETENTION for f in findings)
-    ):
-        return TerminalDisputes(_deficient(terminal) | disputed_interruptions | frozenset(warnings))
-    publication = _publication_disputes(failures, terminal, warnings, failed, attached, labels)
+    publication = _publication_disputes(
+        failures,
+        terminal,
+        warnings,
+        failed,
+        attached,
+        labels,
+        detail_lost=any(f.stage == stage and f.code in _RETENTION for f in findings),
+    )
     return TerminalDisputes(
         publication.incompatible | disputed_interruptions, publication.unverified
     )

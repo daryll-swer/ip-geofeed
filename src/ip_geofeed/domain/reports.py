@@ -81,6 +81,7 @@ _PUBLICATION_FINAL_GUARD = "publication-final-check-unavailable"
 _SELECTION_GUARD = "authority-selection-mismatch"
 _REPORT_ONLY_CODES = frozenset(
     {
+        "main-revision-superseded",
         FINDING_LIMIT,
         SIZE_LIMIT,
         RPKI_EVIDENCE_MISSING,
@@ -690,7 +691,10 @@ class Report:
                     raise self._stage_error(stage, "invalid RPKI route identity")
                 routes.add(self._detached_route(identity))
             ids = routes
-        self._progress[stage] = Plan(frozenset(ids))
+        plan = Plan(frozenset(ids))
+        if stage == "currency" and plan.ids != {"head"}:
+            raise ValueError("currency requires a head check")
+        self._progress[stage] = plan
         if stage in {"feeds", "publication"}:
             self._bind_urls(stage)
 
@@ -821,15 +825,37 @@ class Report:
 
     def supersede(self) -> None:
         """Record a conclusive negative currency check for the accepted revision."""
+        if self.mode != "publication":
+            raise ValueError("only publication checks revision currency")
         currency = self._progress["currency"]
-        if describe(currency).work != Work(1, 1, 1):
+        # Validate both transitions before replacing either stage. Counts
+        # alone can survive an unknown work ID or a contradictory result.
+        view = describe(currency)
+        _, _, results = identities(currency)
+        if (
+            view.work != Work(1, 1, 1)
+            or (view.state != StageState.COMPLETE and view.reason != StageReason.WORK_UNFINISHED)
+            or results[0][1] != Disposition.COMPLETE
+        ):
             raise ValueError("currency was not evaluated")
+        publication = self._progress["publication"]
+        plan, _, _ = identities(publication)
+        if publication is not None:
+            # Historical, coherent results can survive a confirmed stop as
+            # work counts, never as evidence of current publication.
+            managed = {url for url, evidence in self._urls.items() if evidence.managed}
+            if (
+                plan is None
+                or not plan.ids
+                or len(plan.ids) != self._known_scope("publication")
+                or (self._scope is not None and plan.ids != managed)
+                or describe(publication).reason == StageReason.WORK_ID_UNKNOWN
+            ):
+                raise ValueError("inconsistent publication before supersession")
         self._progress["currency"] = terminal(
             currency, StageState.SUPERSEDED, StageReason.STALE_REVISION
         )
-        self.add("currency", "superseded", "main-revision-superseded")
-        publication = self._progress["publication"]
-        plan, _, _ = identities(publication)
+        self._retain_finding(Finding("currency", "superseded", "main-revision-superseded"))
         if plan is None:
             self.skip("publication", StageReason.STALE_REVISION)
         else:
@@ -837,8 +863,24 @@ class Report:
                 publication, StageState.SUPERSEDED, StageReason.STALE_REVISION
             )
 
-    def reset(self, stage: ReportStage) -> None:
-        """Discard stale work and findings; rediscovery invalidates downstream work."""
+    def begin_currency_check(self) -> None:
+        """Replace the live guard without discarding an in-flight sweep."""
+        # Guards run between downloads and before assessment. Once results
+        # are committed, a new check cannot rebind them to another guard.
+        sweep = self._progress["publication"]
+        if isinstance(sweep, Terminal) or (isinstance(sweep, Active) and sweep.results):
+            self.reset("currency")
+        else:
+            self._clear_stage("currency")
+        self.start("currency", ("head",))
+
+    def _clear_stage(self, stage: ReportStage) -> None:
+        if (
+            stage in {"input", "currency"}
+            and self.mode == "publication"
+            and describe(self._progress["currency"]).state == StageState.SUPERSEDED
+        ):
+            raise ValueError("cannot resume a superseded revision")
         # A reset invalidates private evidence before the next plan exists.
         self._epochs[stage] = self._epochs.get(stage, 0) + 1
         self._progress[stage] = None
@@ -855,7 +897,21 @@ class Report:
         }
         if stage in {"feeds", "publication"}:
             self._urls.clear()
-        if stage == "authority":
+
+    def reset(self, stage: ReportStage) -> None:
+        """Discard stale work and findings, including dependent evidence."""
+        self._clear_stage(stage)
+        if stage == "input":
+            # Even reusing the same logical input ID requires fresh evidence.
+            self._generation = 0
+            if self.mode == "audit":
+                self.reset("authority")
+                self.reset("bgp")
+            else:
+                self.reset("currency")
+        elif stage == "currency":
+            self.reset("authority")
+        elif stage == "authority":
             self._discovery = None
             self._scope = None
             self._prefixes.clear()
@@ -1092,7 +1148,7 @@ class Report:
         """Record a classified finding without changing execution progress."""
         if not CODE.fullmatch(code) or code in _REPORT_ONLY_CODES:
             raise self._stage_error(stage, "invalid diagnostic code")
-        if severity not in {"info", "warning", "failure", "incomplete", "superseded"}:
+        if severity not in {"info", "warning", "failure", "incomplete"}:
             raise self._stage_error(stage, "invalid finding severity")
         # Only an explicit stage deadline is independent of a specific lookup.
         if (

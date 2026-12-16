@@ -70,8 +70,7 @@ class _Execution:
     def confirm(self, action: Confirm) -> Revision:
         check = self._revision_check(action)
         # Every guard replaces the prior currency proof, including a failed final check.
-        self.report.reset("currency")
-        self.report.start("currency", ("head",))
+        self.report.begin_currency_check()
         try:
             self.deadline.remaining()
             self.report.attempt("currency", "head")

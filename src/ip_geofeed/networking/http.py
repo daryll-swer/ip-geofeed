@@ -74,13 +74,31 @@ def read_status(reader: Reader, budget: HeaderBudget | None = None) -> int:
     return int(match[1])
 
 
+class AmbiguousHeader(FetchError):
+    """Expose only the retry instruction from an otherwise unusable head."""
+
+    def __init__(self, retry_after: str | None) -> None:
+        super().__init__("ambiguous-http-header")
+        self.retry_after = retry_after
+
+
 def headers(reader: Reader, budget: HeaderBudget | None = None) -> dict[str, str]:
     """Parse bounded fields and reject repeated framing or validator headers."""
     budget = budget or HeaderBudget()
     result: dict[str, str] = {}
+    ambiguous = False
     for _ in range(101):
-        line = budget.line(reader)
+        try:
+            line = budget.line(reader)
+        except FetchError, OSError:
+            if ambiguous:
+                # The response was already invalid. Do not retry it or
+                # derive a cooldown from an unfinished set of fields.
+                raise FetchError("ambiguous-http-header") from None
+            raise
         if not line:
+            if ambiguous:
+                raise AmbiguousHeader(result.get("retry-after"))
             return result
         key, sep, value = line.partition(b":")
         if (
@@ -91,7 +109,10 @@ def headers(reader: Reader, budget: HeaderBudget | None = None) -> dict[str, str
             raise FetchError("invalid-http-header")
         name, text = key.decode("ascii").lower(), value.strip(b" \t").decode("latin-1")
         if name in result and name in SINGLE_HEADERS:
-            raise FetchError("ambiguous-http-header")
+            # Finish the bounded head: a later Retry-After can either
+            # impose a cooldown or invalidate an earlier duplicate.
+            ambiguous = True
+            continue
         if name == "retry-after" and name in result:
             # This field is not a list. Joining repeats could fabricate a
             # valid HTTP date. Keep a present but malformed value for callers.

@@ -3673,6 +3673,18 @@ class TerminalFindingsTests(unittest.TestCase):
                             retained,
                         )
 
+    def test_disputed_mismatch_cannot_support_a_parse_warning(self) -> None:
+        a, b = "8.8.8.0/24", "9.9.9.0/24"
+        inputs = _inputs((a, b))
+        warning = _finding("publication", "managed-row-count-limit", b, severity="warning")
+        for prefix in (a, b):
+            mismatch = _finding("publication", "publication-byte-mismatch", prefix)
+            for rows in permutations((mismatch, warning)):
+                doc = _frame("publication", (2, 2), ((0,), (1,)), (2, 3), rows)
+                self.assert_handoff(
+                    "publication", doc, inputs, rows if prefix == b else (), invalid=prefix == a
+                )
+
     def test_overlapping_publication_reservations_against_joint_oracle(self) -> None:
         prefixes = ("8.8.8.0/24", "9.9.9.0/24", "11.0.0.0/24")
         inputs = _inputs(prefixes)

@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 
 from ip_geofeed.authority.discovery import Discovery, Selection
 from ip_geofeed.domain.common import InputError
-from ip_geofeed.domain.execution import Disposition
+from ip_geofeed.domain.execution import Disposition, StageReason
 from ip_geofeed.domain.findings import Finding
 from ip_geofeed.domain.networks import Span, network
 from ip_geofeed.domain.obligations import CellWitness, cover, partition_scope
@@ -22,6 +22,7 @@ from ip_geofeed.domain.reports import (
     PUBLICATION_WINDOW,
     Report,
     ReportMode,
+    ReportSeverity,
     ReportStage,
     Work,
 )
@@ -66,6 +67,91 @@ def selection(url: str) -> Discovery:
 
 
 class ReportTests(unittest.TestCase):
+    def test_readmitting_input_does_not_reuse_dependent_evidence(self) -> None:
+        for mode in ("audit", "publication"):
+            report = projectable_report(mode, REVISION)
+            report.reset("input")
+            complete_work(report, "input")
+            final = finalise_report(report.snapshot())
+            self.assertEqual(validate_report(final.text, mode, REVISION), "incomplete")
+            self.assertIsNone(final.discovery)
+            self.assertIsNone(final.observations)
+            for stage, execution in final.stages:
+                if stage != "input":
+                    self.assertEqual(execution.work, Work(None, 0, 0))
+
+    def test_supersession_can_only_be_recorded_by_a_currency_transition(self) -> None:
+        report = projectable_report("publication", REVISION)
+        cases: tuple[tuple[ReportSeverity, str], ...] = (
+            ("superseded", "main-revision-superseded"),
+            ("superseded", "extension"),
+            ("incomplete", "main-revision-superseded"),
+        )
+        for severity, code in cases:
+            with self.assertRaises(ValueError):
+                report.add("currency", severity, code)
+        self.assertEqual(finalise_report(report.snapshot()).outcome, "pass")
+        report.supersede()
+        for stage in ("input", "currency"):
+            with self.assertRaises(ValueError):
+                report.reset(stage)
+        with self.assertRaises(ValueError):
+            report.begin_currency_check()
+        final = finalise_report(report.snapshot())
+        self.assertEqual(validate_report(final.text, "publication", REVISION), "superseded")
+
+    def test_supersession_rejects_contradictions_before_changing_either_stage(self) -> None:
+        for reason in ("unknown", "conflict", "skip", "repeated", "negative"):
+            report = Report("publication", REVISION)
+            report.begin_currency_check()
+            report.attempt("currency", "head")
+            result = Disposition.FAILURE if reason == "negative" else Disposition.COMPLETE
+            report.evaluate("currency", "head", result)
+            if reason == "unknown":
+                report.attempt("currency", "foreign")
+            elif reason == "conflict":
+                report.evaluate("currency", "head", Disposition.FAILURE)
+            elif reason == "skip":
+                report.skip("publication", StageReason.AUTHORITY_BLOCKED)
+            elif reason == "repeated":
+                report.supersede()
+            before = report.snapshot()
+            with self.subTest(reason=reason), self.assertRaises(ValueError):
+                report.supersede()
+            self.assertEqual(before, report.snapshot())
+
+    def test_stop_requires_head_and_a_coherent_publication_plan(self) -> None:
+        blank = Report("publication", REVISION)
+        original = blank.snapshot()
+        with self.assertRaises(ValueError):
+            blank.start("currency", ("foreign",))
+        self.assertEqual(original, blank.snapshot())
+
+        for reason in ("empty", "foreign", "unknown", "conflict", "untouched", "attempted"):
+            report = projectable_report("publication", REVISION)
+            report.reset("publication")
+            url = "https://managed.example/feed"
+            if reason != "untouched":
+                plan = () if reason == "empty" else ("other" if reason == "foreign" else url,)
+                report.start("publication", plan)
+            if reason in {"attempted", "unknown", "conflict"}:
+                report.attempt("publication", "unknown" if reason == "unknown" else url)
+            if reason == "conflict":
+                report.evaluate("publication", url)
+                report.evaluate("publication", url, Disposition.FAILURE)
+            with self.subTest(reason=reason):
+                if reason in {"untouched", "attempted"}:
+                    report.supersede()
+                    final = finalise_report(report.snapshot())
+                    self.assertEqual(
+                        validate_report(final.text, "publication", REVISION), "superseded"
+                    )
+                else:
+                    before = report.snapshot()
+                    with self.assertRaises(ValueError):
+                        report.supersede()
+                    self.assertEqual(before, report.snapshot())
+
     def test_report_identity_cannot_be_reassigned_or_deleted(self) -> None:
         revision, foreign = "1" * 40, "2" * 40
         report = projectable_report("publication", revision)
@@ -117,9 +203,7 @@ class ReportTests(unittest.TestCase):
 
     def test_detached_nested_work_cannot_be_substituted_at_equal_public_counts(self) -> None:
         original = projectable_report("publication", "1" * 40).snapshot()
-        foreign = projectable_report("publication", "2" * 40)
-        foreign.reset("input")
-        complete_work(foreign, "input", "foreign-input")
+        foreign = projectable_report("publication", "2" * 40, input_id="foreign-input")
         donor = foreign.snapshot()
         self.assertEqual(original.stages, donor.stages)
         self.assertEqual(original.findings, donor.findings)
@@ -138,12 +222,7 @@ class ReportTests(unittest.TestCase):
         for mode in ("audit", "publication"):
             for identity in (object(), ("typed", object()), NoCopy()):
                 with self.subTest(mode=mode, identity_type=type(identity)):
-                    report = projectable_report(mode, REVISION)
-                    report.reset("input")
-                    report.start("input", (identity,))
-                    report.attempt("input", identity)
-                    report.evaluate("input", identity)
-                    report.finish("input")
+                    report = projectable_report(mode, REVISION, input_id=identity)
                     final = finalise_report(report.snapshot())
                     self.assertEqual(final.outcome, "pass")
                     self.assertIsNotNone(final.receipts)

@@ -261,8 +261,15 @@ def _run_tests(selected: Sequence[str]) -> bool:
 
 def _scan_file(relative: Path) -> bool:
     path = ROOT / relative
-    if not path.exists() and not path.is_symlink():
-        return True  # Removed from the candidate working tree.
+    # Path.exists() also suppresses inspection errors. Only confirmed
+    # absence is a deletion; an unreadable candidate must fail the scan.
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        print(f"secret scan: cannot inspect candidate: {relative}", file=sys.stderr)
+        return False
     if not path.is_file() or path.resolve() != path:
         print(f"secret scan: not a regular checkout file: {relative}", file=sys.stderr)
         return False
