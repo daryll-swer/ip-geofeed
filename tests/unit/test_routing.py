@@ -13,9 +13,9 @@ from ip_geofeed.domain.networks import Network, Span, network
 from ip_geofeed.feed.parser import Feed
 from ip_geofeed.networking.deadlines import FetchError
 from ip_geofeed.networking.transport import Response
-from ip_geofeed.results import Finding, Result
+from ip_geofeed.results import Check, Finding, Result, decode, encode
 from ip_geofeed.routing import fetch_irr_routes
-from tests.support.fixtures import Timer, response
+from tests.support.fixtures import OBSERVATION_TIME, Timer, response
 
 ASN = 149794
 REVISION = "a" * 40
@@ -131,6 +131,49 @@ class RoutingCorroborationTests(unittest.TestCase):
         self.timer = Timer()
         self.transport = Mock()
         self.evidence = Evidence(self.transport, ASN)
+
+    def test_ris_snapshot_limit_bounds_the_produced_rpki_scope(self) -> None:
+        self.transport.ports = frozenset()
+        body = b"8.8.8.0/24,,,,\r\n"
+        registration = Registration(Span.of(V4), "OWNER", (URL,))
+        source = Mock(wraps=self.evidence)
+        source.transport = self.transport
+        source.as_registrant.return_value = "OWNER"
+        source.ranges.return_value = ([registration], registration)
+        source.rpki.side_effect = lambda *_: "valid"
+        feed = Feed({V4: ("", "", "", "")}, ())
+        for count in (29999, 30000, 30001):
+            with self.subTest(count=count):
+                rows = [
+                    {
+                        "target_prefix": f"8.10.{i // 256}.{i % 256}/32",
+                        "source_id": "01-8.8.4.4",
+                        "path": [ASN],
+                    }
+                    for i in range(count)
+                ]
+                self.transport.get.side_effect = [
+                    ripe(
+                        "bgp-state",
+                        {
+                            "timestamp": OBSERVATION_TIME.isoformat(),
+                            "nr_routes": count,
+                            "bgp_state": rows,
+                        },
+                    ),
+                    Response(200, body, {}, URL),
+                ]
+                result = audit(feed, source, self.timer.deadline)
+                self.assertEqual(
+                    decode(encode(result, "audit", REVISION), "audit", REVISION), result
+                )
+                if count <= 30000:
+                    self.assertEqual(result.checks[2], Check("rpki", count, count))
+                    self.assertEqual(result.exit_status, 0)
+                else:
+                    self.assertEqual(result.checks[2], Check("rpki", None, 0))
+                    self.assertEqual(result.findings, (Finding("bgp-unavailable"),))
+                    self.assertEqual(result.exit_status, 2)
 
     def test_asn_accepts_only_supported_nonzero_forms(self) -> None:
         for value in (1, "AS1", "1", 4294967295, "AS4294967295"):

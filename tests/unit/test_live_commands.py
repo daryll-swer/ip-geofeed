@@ -27,6 +27,7 @@ BINDING = RunBinding(13, 4)
 URL = "https://site.example/hidden"
 CLEAN = Result((Check("authority", 9, 9), Check("feeds", 1, 1)))
 AUDIT = Result((*CLEAN.checks, Check("rpki", 7, 7)))
+INFO_CODE = "plaintext-whois-url-binding"
 
 
 class LiveTests(unittest.TestCase):
@@ -86,6 +87,8 @@ class LiveTests(unittest.TestCase):
                 final_currency=lambda budget: confirm(budget, FINAL),
             )
             self.assertEqual(result.outcome, "pass")
+            self.assertEqual(result.checks, (selection.check, Check("feeds", 4096, 4096)))
+            self.assertEqual(decode(encode(result, "publication", SHA), "publication", SHA), result)
             self.assertTrue(guard.final_accepted)
             self.assertEqual({call.args[0] for call in transport.get.call_args_list}, urls)
             self.assertGreater(reader.current.call_count, 3)
@@ -103,6 +106,27 @@ class LiveTests(unittest.TestCase):
                 ):
                     self.assertEqual(live.run(mode, SHA).outcome, outcome)
                     new.assert_not_called()
+
+    def test_candidate_admission_at_registry_query_limit(self) -> None:
+        for count in (1023, 1024, 1025):
+            raw = "".join(f"8.9.{i // 256}.{i % 256}/32,,,,\r\n" for i in range(count))
+            for mode in ("audit", "publication"):
+                with (
+                    self.subTest(count=count, mode=mode),
+                    patch.object(live, "read_bounded", return_value=raw.encode("ascii")),
+                    patch.object(live, "require_accepted_inputs"),
+                    patch.object(live, "Transport", side_effect=OSError("private")) as new,
+                    redirect_stdout(io.StringIO()) as stream,
+                ):
+                    self.assertEqual(live.main(mode, ["--revision", SHA]), 2)
+                    result = decode(stream.getvalue().strip(), mode, SHA)
+                    if count <= 1024:
+                        new.assert_called_once_with()
+                        self.assertEqual(result.findings, (Finding("check-interrupted"),))
+                    else:
+                        new.assert_not_called()
+                        self.assertEqual(result.checks, ())
+                        self.assertEqual(result.findings, (Finding("registry-query-count-limit"),))
 
     def test_mismatched_accepted_blobs_stop_even_with_missing_sibling(self) -> None:
         for missing, code in (
@@ -126,10 +150,12 @@ class LiveTests(unittest.TestCase):
                 new.assert_not_called()
 
     def test_command_reads_accepted_bytes_and_requires_current_revision(self) -> None:
-        selection = Discovery(frozenset({URL}), Check("authority", 9, 9))
-        raw = Path("geofeed.csv").read_bytes()
+        raw = b"8.8.8.0/24,,,,\r\n"
+        selection = Discovery(frozenset({URL}), Check("authority", 1, 1))
         for final, expected in ((True, "pass"), (False, "superseded"), (OSError(), "incomplete")):
             with (
+                self.subTest(outcome=expected),
+                patch.object(live, "read_bounded", return_value=raw) as read,
                 patch.object(live, "require_accepted_inputs") as accepted,
                 patch.object(live, "_discover", return_value=selection),
                 patch.object(live, "Transport") as transport,
@@ -141,7 +167,36 @@ class LiveTests(unittest.TestCase):
                 result = decode(stream.getvalue().strip(), "publication", SHA)
                 self.assertEqual((result.outcome, result.exit_status), (expected, status))
                 self.assertNotIn(URL, stream.getvalue())
+                read.assert_called_once_with(Path("geofeed.csv"))
                 accepted.assert_called_once_with(SHA, raw, Path("geofeed-policy.json").read_bytes())
+
+    def test_candidate_row_addition_and_removal_must_match_evaluated_work(self) -> None:
+        first = b"8.8.8.0/24,,,,\r\n"
+        second = b"2001:4860::/32,,,,\r\n"
+        for raw, expected in ((first, 1), (first + second, 2), (second, 1)):
+            for reported in (1, 2):
+                with (
+                    self.subTest(raw=raw, reported=reported),
+                    patch.object(live, "read_bounded", return_value=raw),
+                    patch.object(live, "require_accepted_inputs"),
+                    patch.object(live, "Transport"),
+                    patch.object(
+                        live,
+                        "audit",
+                        return_value=Result(
+                            (Check("authority", reported, reported), *AUDIT.checks[1:])
+                        ),
+                    ),
+                    redirect_stdout(io.StringIO()) as stream,
+                ):
+                    status = live.main("audit", ["--revision", SHA])
+                    result = decode(stream.getvalue().strip(), "audit", SHA)
+                    if reported == expected:
+                        self.assertEqual(status, 0)
+                        self.assertEqual(result.checks[0], Check("authority", expected, expected))
+                    else:
+                        self.assertEqual(status, 2)
+                        self.assertEqual(result.findings, (Finding("check-interrupted"),))
 
     def test_invalid_channel_never_falls_back_to_public_api(self) -> None:
         with (
@@ -225,14 +280,103 @@ class ResultTests(unittest.TestCase):
             self.assertEqual(got.outcome, "incomplete")
             self.assertEqual(got.findings, (unrelated, Finding("diagnosis-disputed")))
 
-    def test_reporting_limit_cannot_hide_failure_or_create_pass(self) -> None:
-        findings = tuple(
-            Finding("authority-unavailable", network(f"8.8.{i}.0/24")) for i in range(110)
-        )
-        fail = Finding("rpki-invalid-asn", network("9.9.9.0/24"))
-        result = Result(AUDIT.checks, (*findings, fail))
-        line = encode(result, "audit", SHA)
-        got = decode(line, "audit", SHA)
-        self.assertIn(fail, got.findings)
-        self.assertEqual(got.outcome, "incomplete")
+    def test_all_work_scopes_have_inclusive_wire_limits(self) -> None:
+        for index, (name, cap) in enumerate(
+            (("authority", 1024), ("feeds", 4096), ("rpki", 30000))
+        ):
+            for count in (cap - 1, cap, cap + 1):
+                with self.subTest(name=name, count=count):
+                    checks = list(AUDIT.checks)
+                    checks[index] = Check(name, count, count)
+                    result = Result(tuple(checks))
+                    line = encode(result, "audit", SHA, BINDING)
+                    if count <= cap:
+                        self.assertEqual(decode(line, "audit", SHA, BINDING), result)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "^invalid scope$"):
+                            decode(line, "audit", SHA, BINDING)
+
+    def public(self, *findings: Finding) -> Result:
+        line = encode(Result(AUDIT.checks, findings), "audit", SHA)
         self.assertLessEqual(len(line), 32768)
+        return decode(line, "audit", SHA)
+
+    def test_info_only_overflow_does_not_change_a_clean_outcome(self) -> None:
+        info = tuple(Finding(INFO_CODE, network(f"8.8.{i // 256}.{i % 256}")) for i in range(1024))
+        for count in (99, 100, 101, 1024):
+            with self.subTest(count=count):
+                result = self.public(*info[:count])
+                self.assertEqual((result.outcome, result.exit_status), ("pass", 0))
+                self.assertEqual(
+                    result.findings, info[:count] if count <= 100 else (Finding(INFO_CODE),)
+                )
+
+    def test_redaction_and_deduplication_precede_overflow(self) -> None:
+        info = tuple(Finding(INFO_CODE, network(f"8.8.8.{i}")) for i in range(99))
+        private = tuple(Finding(INFO_CODE, network(f"10.0.0.{i}")) for i in range(5))
+        self.assertEqual(self.public(*private, *info, *info).findings, (Finding(INFO_CODE), *info))
+
+    def test_overflow_roundtrip_preserves_dispute_redaction_and_both_info_codes(self) -> None:
+        checks = (Check("authority", 1024, 1023), *AUDIT.checks[1:])
+        public, private = network("8.8.8.8"), network("10.0.0.1")
+        info = tuple(Finding(INFO_CODE, network(f"8.8.9.{i}")) for i in range(101))
+        result = Result(
+            checks,
+            (
+                Finding("authority-unavailable", public),
+                Finding("owned-reference-undiscoverable", private),
+                Finding(INFO_CODE, private),
+                Finding("lease-supported-by-apnic-irr", public),
+                *info,
+                Finding("authority-unavailable"),
+                Finding("rpki-invalid-length", public),
+            ),
+        )
+        line = encode(result, "audit", SHA, BINDING)
+        expected = (
+            Finding("owned-reference-undiscoverable"),
+            Finding("rpki-invalid-length", public),
+            Finding("diagnosis-disputed"),
+            Finding(INFO_CODE),
+            Finding("lease-supported-by-apnic-irr"),
+        )
+        self.assertNotIn("10.0.0.1", line)
+        decoded = decode(line, "audit", SHA, BINDING)
+        self.assertEqual(decoded, Result(checks, expected))
+        self.assertEqual(decoded.exit_status, 2)
+
+    def test_info_uses_only_space_left_after_actionable_findings(self) -> None:
+        info = (
+            Finding(INFO_CODE, network("8.8.8.8")),
+            Finding("lease-supported-by-apnic-irr", network("8.8.8.8")),
+            Finding(INFO_CODE, network("8.8.8.9")),
+        )
+        warnings = tuple(
+            Finding("owned-reference-undiscoverable", network(f"9.9.9.{i}")) for i in range(100)
+        )
+        failure = Finding("rpki-invalid-asn")
+        for count in (97, 98, 99, 100):
+            with self.subTest(count=count):
+                actions = (*warnings[: count - 1], failure)
+                result = self.public(*info, *actions)
+                self.assertEqual((result.outcome, result.exit_status), ("failure", 1))
+                expected = (
+                    (*info, *actions)
+                    if count == 97
+                    else (*actions, *(Finding(f.code) for f in info[: 100 - count]))
+                )
+                self.assertEqual(result.findings, expected)
+        self.assertEqual(self.public(*info, *warnings).outcome, "warning")
+
+    def test_actionable_overflow_retains_each_code_and_marks_incomplete(self) -> None:
+        failures = tuple(Finding("rpki-invalid-asn", network(f"8.8.8.{i}")) for i in range(101))
+        rare = (
+            Finding("rpki-invalid-length", network("8.8.9.0/24")),
+            Finding("feed-unavailable"),
+            Finding("owned-reference-undiscoverable"),
+        )
+        for bulk in (failures[:98], failures):
+            with self.subTest(count=len(bulk)):
+                result = self.public(Finding(INFO_CODE), rare[1], *bulk, rare[0], rare[2])
+                self.assertEqual((result.outcome, result.exit_status), ("incomplete", 2))
+                self.assertEqual(result.findings, (*bulk[:96], *rare, Finding("detail-limit")))

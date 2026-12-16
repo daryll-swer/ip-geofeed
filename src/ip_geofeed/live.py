@@ -75,6 +75,8 @@ def run(mode: str, revision: str) -> Result:
         code = "input-unavailable" if error.severity == "incomplete" else "invalid-input"
         if error.code in {"candidate-not-accepted-revision", "policy-not-accepted-revision"}:
             code = error.code
+        elif error.code == "candidate-scope-limit":
+            code = "registry-query-count-limit"
         return Result((), (Finding(code),))
     warnings = tuple(Finding(code) for code, _ in feed.warnings)
     try:

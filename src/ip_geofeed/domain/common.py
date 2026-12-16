@@ -6,6 +6,8 @@ from datetime import UTC, datetime
 from typing import Literal
 
 BODY_LIMIT = 20 * 1024 * 1024
+CANDIDATE_LIMIT = 1024
+SELECTED_URL_LIMIT = 4096
 _DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 type InputSeverity = Literal["incomplete", "failure"]
 
