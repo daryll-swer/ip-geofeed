@@ -2,22 +2,19 @@
 
 import json
 import re
-from typing import Literal
 
 BODY_LIMIT = 20 * 1024 * 1024
 CANDIDATE_LIMIT = 1024
 _DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
-type InputSeverity = Literal["incomplete", "failure"]
 
 
 class InputError(ValueError):
     """Public-safe input finding; never interpolate input text."""
 
-    def __init__(
-        self, code: str, *, line: int | None = None, severity: InputSeverity = "failure"
-    ) -> None:
+    def __init__(self, code: str, *, line: int | None = None) -> None:
         super().__init__(code)
-        self.code, self.line, self.severity = code, line, severity
+        self.code = code
+        self.line = line
 
     def __str__(self) -> str:
         return self.code if self.line is None else f"line {self.line}: {self.code}"

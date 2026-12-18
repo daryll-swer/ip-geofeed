@@ -119,7 +119,7 @@ def _repair_format(raw: bytes) -> bytes:
         raise InputError("bare-cr")
     final = b"" if not lines or lines.endswith(b"\n") else b"\r\n"
     if len(lines) + lines.count(b"\n") + len(final) > BODY_LIMIT:
-        raise InputError("input-size-limit", severity="incomplete")
+        raise InputError("input-size-limit")
     return lines.replace(b"\n", b"\r\n") + final
 
 

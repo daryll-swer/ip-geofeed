@@ -52,7 +52,7 @@ def _location(location: Location, number: int, warnings: Warnings) -> Location:
 
 
 def parse_feed(raw: bytes, *, own: bool) -> Feed:
-    """Parse bytes; managed feeds require CRLF and a budget callback may stop parsing."""
+    """Return rows and warnings. With own=True, line breaks must be CRLF."""
     rows: dict[Network, Location] = {}
     warnings: Warnings = []
     for number, key, location in feed_records(raw, own=own, warnings=warnings):
@@ -63,4 +63,4 @@ def parse_feed(raw: bytes, *, own: bool) -> Feed:
 def admit_candidate(feed: Feed) -> None:
     """Bound registration lookups without limiting historical comparisons."""
     if len(feed.rows) > CANDIDATE_LIMIT:
-        raise InputError("candidate-scope-limit", severity="incomplete")
+        raise InputError("candidate-scope-limit")

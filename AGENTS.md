@@ -72,6 +72,7 @@ audit. Stop release for missing controls, failed gates or material defects.
 
 Only with release authority: use a protected PR, confirm the reviewed,
 GitHub-tested and accepted trees agree, inspect the actual validation and
-registration summaries, verify the intended CSV bytes and required checks,
-and record evidence in PLANS. Revert a material regression through a
-protected PR. Check for permission changes before restoring older workflows.
+registration summaries and verify the intended CSV bytes and required checks.
+Record post-merge evidence on that PR. Carry the verified checkpoint into
+PLANS with the next substantive change. Revert a material regression through
+a protected PR. Check for permission changes before restoring older workflows.

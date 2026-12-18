@@ -73,9 +73,8 @@ class LocalInputTests(unittest.TestCase):
 
     def test_file_limit_is_inclusive_and_directory_is_unavailable(self) -> None:
         self.assertEqual(read_bounded(self.candidate, len(CANDIDATE)), CANDIDATE)
-        with self.assertRaisesRegex(InputError, "^input-size-limit$") as caught:
+        with self.assertRaisesRegex(InputError, "^input-size-limit$"):
             read_bounded(self.candidate, len(CANDIDATE) - 1)
-        self.assertEqual(caught.exception.severity, "incomplete")
         with self.assertRaises(OSError):
             read_bounded(self.directory)
 
@@ -89,10 +88,9 @@ class LocalInputTests(unittest.TestCase):
 
         with (
             patch("ip_geofeed.feed.files.os.fstat", side_effect=grow),
-            self.assertRaisesRegex(InputError, "^input-size-limit$") as caught,
+            self.assertRaisesRegex(InputError, "^input-size-limit$"),
         ):
             read_bounded(self.candidate, len(CANDIDATE))
-        self.assertEqual(caught.exception.severity, "incomplete")
 
     def test_failed_descriptor_setup_closes_the_opened_file(self) -> None:
         for operation in ("fstat", "fdopen"):
@@ -121,10 +119,9 @@ class LocalInputTests(unittest.TestCase):
         with (
             patch("ip_geofeed.feed.comparison.BODY_LIMIT", len(raw)),
             patch("ip_geofeed.feed.files.NamedTemporaryFile") as stage,
-            self.assertRaisesRegex(InputError, "^input-size-limit$") as caught,
+            self.assertRaisesRegex(InputError, "^input-size-limit$"),
         ):
             _validate_and_repair(self.candidate)
-        self.assertEqual(caught.exception.severity, "incomplete")
         stage.assert_not_called()
         self.assertEqual(self.candidate.read_bytes(), raw)
 
@@ -198,8 +195,7 @@ class LocalInputTests(unittest.TestCase):
         revision = "a" * 40
         with (
             patch("ip_geofeed.feed.files.subprocess.run", side_effect=FileNotFoundError) as git,
-            self.assertRaisesRegex(InputError, "^base-revision-unavailable$") as base,
+            self.assertRaisesRegex(InputError, "^base-revision-unavailable$"),
         ):
             read_revision(revision)
-        self.assertEqual(base.exception.severity, "incomplete")
         self.assertEqual(git.call_count, 1)

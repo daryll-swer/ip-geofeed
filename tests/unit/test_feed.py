@@ -16,7 +16,6 @@ class FeedTests(unittest.TestCase):
         with patch.object(InputError, "__str__", return_value="Line 1: invalid prefix"):
             self.assertEqual(str(error), "Line 1: invalid prefix")
             self.assertEqual(error.code, "invalid-prefix")
-            self.assertEqual(error.severity, "failure")
             self.assertEqual(error.line, 2)
 
     def test_optional_fields_comments_and_reserved_legacy_blank(self) -> None:
@@ -61,28 +60,20 @@ class FeedTests(unittest.TestCase):
         for raw, reason in cases:
             with self.subTest(reason=reason), self.assertRaisesRegex(InputError, reason) as error:
                 parse_feed(raw, own=True)
-            self.assertEqual(error.exception.severity, "failure")
+            self.assertEqual(error.exception.code, reason)
 
-    def test_feed_resource_limits_have_explicit_incomplete_severity(self) -> None:
+    def test_resource_limits_identify_the_file_or_the_offending_record(self) -> None:
         with (
             patch("ip_geofeed.feed.records.BODY_LIMIT", 1),
             self.assertRaises(InputError) as size_error,
         ):
             parse_feed(b"8.8.8.8,,,,\r\n", own=True)
-        self.assertEqual(
-            (size_error.exception.code, size_error.exception.line, size_error.exception.severity),
-            ("input-size-limit", None, "incomplete"),
-        )
+        self.assertEqual(size_error.exception.code, "input-size-limit")
+        self.assertIsNone(size_error.exception.line)
         with self.assertRaisesRegex(InputError, "^line 1: record-size-limit$") as record_error:
             parse_feed(b"8.8.8.8,US,," + b"x" * 131072 + b",\r\n", own=True)
-        self.assertEqual(
-            (
-                record_error.exception.code,
-                record_error.exception.line,
-                record_error.exception.severity,
-            ),
-            ("record-size-limit", 1, "incomplete"),
-        )
+        self.assertEqual(record_error.exception.code, "record-size-limit")
+        self.assertEqual(record_error.exception.line, 1)
 
     def test_canonical_duplicates_and_nesting(self) -> None:
         with self.assertRaisesRegex(InputError, "duplicate-prefix"):
@@ -139,13 +130,12 @@ class HistoricalBlobTests(unittest.TestCase):
         ):
             read_revision("d" * 40)
 
-    def test_git_timeout_is_incomplete_without_extracting_a_blob(self) -> None:
+    def test_git_timeout_reports_unavailable_history_without_reading_a_blob(self) -> None:
         with (
             patch(
                 "ip_geofeed.feed.files.subprocess.run", side_effect=TimeoutExpired("git", 10)
             ) as git,
-            self.assertRaisesRegex(InputError, "^base-revision-unavailable$") as error,
+            self.assertRaisesRegex(InputError, "^base-revision-unavailable$"),
         ):
             read_revision("d" * 40)
-        self.assertEqual(error.exception.severity, "incomplete")
         git.assert_called_once()

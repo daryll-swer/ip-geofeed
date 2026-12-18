@@ -26,14 +26,14 @@ def _read_bounded(path: Path, limit: int) -> tuple[bytes, os.stat_result]:
         if not stat.S_ISREG(info.st_mode):
             raise OSError(errno.EINVAL, "not a regular file", path)
         if info.st_size > limit:
-            raise InputError("input-size-limit", severity="incomplete")
+            raise InputError("input-size-limit")
         with os.fdopen(fd, "rb", closefd=False) as handle:
             raw = handle.read(limit + 1)
     finally:
         os.close(fd)
     # The descriptor's reported size is not authoritative for a growing file.
     if len(raw) > limit:
-        raise InputError("input-size-limit", severity="incomplete")
+        raise InputError("input-size-limit")
     return raw, info
 
 
@@ -114,31 +114,31 @@ def git_output(*args: str) -> bytes:
             check=True,
         ).stdout
     except OSError, subprocess.SubprocessError:
-        raise InputError("base-revision-unavailable", severity="incomplete") from None
+        raise InputError("base-revision-unavailable") from None
 
 
 def read_revision(revision: str) -> bytes:
     """Read a bounded, nonempty historical feed for advisory comparison."""
     if not revision or revision == "0" * 40:
-        raise InputError("missing-base-revision", severity="incomplete")
+        raise InputError("missing-base-revision")
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise InputError("invalid-base-revision")
     if git_output("-t", revision) != b"commit\n":
-        raise InputError("base-revision-not-commit", severity="incomplete")
+        raise InputError("base-revision-not-commit")
 
     spec = f"{revision}:{FEED_NAME}"
     size_text = git_output("-s", spec)
     if not re.fullmatch(rb"[0-9]{1,20}\n", size_text):
-        raise InputError("invalid-base-object-size", severity="incomplete")
+        raise InputError("invalid-base-object-size")
     size = int(size_text)
     if size > BODY_LIMIT:
-        raise InputError("input-size-limit", severity="incomplete")
+        raise InputError("input-size-limit")
     if size == 0:
         raise InputError("empty-feed")
     # Check the actual object's type: `cat-file blob` can peel some objects.
     if git_output("-t", spec) != b"blob\n":
-        raise InputError("base-revision-unavailable", severity="incomplete")
+        raise InputError("base-revision-unavailable")
     raw = git_output("blob", spec)
     if len(raw) != size:
-        raise InputError("base-object-size-mismatch", severity="incomplete")
+        raise InputError("base-object-size-mismatch")
     return raw
