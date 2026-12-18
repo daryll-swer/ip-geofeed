@@ -280,6 +280,15 @@ class CliTests(unittest.TestCase):
                 self.base.write_bytes(raw)
                 self.assert_unavailable(self.cli("compare", "--base", self.base), reason)
 
+    def test_oversized_record_rejects_validation_without_repair(self) -> None:
+        self.managed_checkout()
+        raw = b"# comment\n" * 6 + b"192.0.2.0/24,IN,," + b"x" * 131072 + b",\n"
+        self.candidate.write_bytes(raw)
+        result = self.cli("validate")
+        self.assertEqual((result.returncode, result.stdout), (1, ""))
+        self.assertEqual(result.stderr, "ERROR: line 7: record-size-limit\n")
+        self.assertEqual(self.candidate.read_bytes(), raw)
+
     def test_oversized_path_history_is_advisory(self) -> None:
         with self.base.open("wb") as handle:
             handle.truncate(BODY_LIMIT + 1)

@@ -63,15 +63,26 @@ class RegistrationTests(unittest.TestCase):
         self.assertIn("1 matched", output.getvalue())
 
     def test_validation_and_identity_fail_before_network(self) -> None:
-        for raw, env in ((ROW[:-2], FORK), (ROW, FORK | {"GITHUB_EVENT_NAME": "pull_request"})):
+        oversized = b"# comment\r\n" * 6 + b"192.0.2.0/24,IN,," + b"x" * 131072 + b",\r\n"
+        for raw, env, reason in (
+            (ROW[:-2], FORK, "publication-requires-final-crlf"),
+            (oversized, FORK, "line 7: record-size-limit"),
+            (
+                ROW,
+                FORK | {"GITHUB_EVENT_NAME": "pull_request"},
+                "expected-default-branch-on-github",
+            ),
+        ):
             with (
+                self.subTest(reason=reason),
                 patch.dict(os.environ, env, clear=True),
                 patch("ip_geofeed.registrations.read_bounded", return_value=raw),
                 patch("ip_geofeed.registrations.Transport") as transport,
-                redirect_stderr(io.StringIO()),
+                redirect_stderr(io.StringIO()) as errors,
                 redirect_stdout(io.StringIO()),
             ):
-                self.assertNotEqual(main([]), 0)
+                self.assertEqual(main([]), 2)
+                self.assertEqual(errors.getvalue(), f"Cannot check registrations: {reason}.\n")
                 transport.assert_not_called()
 
     def test_interruption_does_not_hide_a_failure_or_skip_the_next_prefix(self) -> None:

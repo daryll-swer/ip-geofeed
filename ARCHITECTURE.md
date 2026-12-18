@@ -28,6 +28,14 @@ not Python or YAML.
   commit ID. Historical LF, warnings and unavailable history are not
   confused with acceptance of the publication candidate.
 
+[InputError](src/ip_geofeed/domain/common.py) carries a safe code and
+an optional line number. The command decides what the error means.
+A candidate input error stops the command (exit 1 for `validate` or
+`compare`). An unreadable historical baseline only warns. With unusable input,
+`check-registrations` stops before network access (exit 2); it cannot
+establish a registration mismatch. See [ADR 0024](docs/adr/0024-issue-recovery.md)
+for the outcomes of actual lookups.
+
 ## Registration path
 
 [identity.py](src/ip_geofeed/identity.py) derives the exact raw URL from

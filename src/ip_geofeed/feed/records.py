@@ -15,7 +15,7 @@ _CSV_FIELD = re.compile(r'(?:"(?:[^"]|"")*"|[^,"]*)(?=,|$)')
 
 def _decode(raw: bytes, own: bool) -> tuple[str, bool]:
     if len(raw) > BODY_LIMIT:
-        raise InputError("input-size-limit", severity="incomplete")
+        raise InputError("input-size-limit")
     if raw.startswith(b"\xef\xbb\xbf"):
         raise InputError("utf8-bom")
     try:
@@ -33,7 +33,7 @@ def _decode(raw: bytes, own: bool) -> tuple[str, bool]:
 
 def _fields(value: str, number: int, warnings: Warnings) -> list[str]:
     if len(value) > 128 * 1024:
-        raise InputError("record-size-limit", line=number, severity="incomplete")
+        raise InputError("record-size-limit", line=number)
     if any(unicodedata.category(char) == "Cc" for char in value):
         raise InputError("control-character", line=number)
     try:
@@ -63,7 +63,7 @@ def _prefix(prefix: str, number: int, seen: set[Network], warnings: Warnings) ->
     if key in seen:
         raise InputError("duplicate-prefix", line=number)
     if len(seen) >= 500_000:
-        raise InputError("row-count-limit", severity="incomplete")
+        raise InputError("row-count-limit")
     if prefix != str(key) and key.version == 6 and "/" in prefix:
         warnings.append(("noncanonical-ipv6", number))
     return key
