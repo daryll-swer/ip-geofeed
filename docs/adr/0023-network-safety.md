@@ -98,11 +98,13 @@ Surface the limitation rather than accepting a third-party mirror.
 
 ## Accepted timing limitation
 
-The redirect deadline check and DNS startup are not atomic. If execution
-pauses between them until the attempt expires, DNS does not start. A
-direct transport caller with more than 120 seconds available can still
-retry the source under its remaining budget. This is a new attempt,
-not a renewal of the expired one.
+The redirect deadline check and DNS startup are not atomic. If the
+attempt has expired when `_dns_lookup` checks it, no worker starts.
+If execution pauses after that check, a worker can still start after
+expiry, but the caller rejects the late result. A direct transport
+caller with more than 120 seconds available can still retry the source
+under its remaining budget. This is a new attempt, not a renewal of the
+expired one.
 
 Only RDAP follows redirects in the shipped commands. Its caller budget
 is at most 45 seconds, so expiry leaves no time for another request.
