@@ -22,8 +22,15 @@
 - Keep UTF-8 without BOM, final CRLF, five fields, canonical uniqueness,
   IPv4/IPv6, overlaps and unrouted eligibility. Validate ISO country and
   subdivision codes. The operator owns geographic accuracy and consent.
+  Accept a canonical IPv6 address with or without `/128`, but never
+  both for the same address. Reject noncanonical spelling on publication;
+  never rewrite the operator's address or mask.
   Plain local `validate` may repair formatting after full validation;
   `validate --check`, CI, comparison and live checks never edit the file.
+- For parser changes, test both validation modes, failed repair without
+  writes, advisory comparison with older input and rejection before
+  registry access. Follow the [data path](ARCHITECTURE.md#data-path)
+  rather than adding validation rules to each command.
 - The only live geofeed question is whether the closest registration
   covering each entire listed CIDR names this repository's raw CSV.
   Select the range before examining links. Never inherit a URL or issue
@@ -43,7 +50,10 @@
 
 ## Verify and hand off
 
-With the pinned tools and an up-to-date default-branch tracking ref:
+For first setup or a toolchain change, follow the
+[local tools guide](README.md#optional-local-tools). Never overwrite an
+existing `.tooling` path. With the pinned tools and an up-to-date
+default-branch tracking ref:
 
 ```sh
 ./geofeed validate --check

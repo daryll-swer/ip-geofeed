@@ -1,115 +1,185 @@
 # AS149794 IP Geofeed
 
-AS149794 publishes the locations of its IPv4 and IPv6 prefixes in a
-[geofeed](geofeed.csv). IP geolocation services can use this CSV to
-update their databases. It is a statement by the network operator, not a
-measurement of where traffic enters the network.
-
-**AS149794 downloads:** [Operator link](https://www.daryllswer.com/geofeed) |
+[Download AS149794's geofeed](https://www.daryllswer.com/geofeed) |
 [Raw CSV on GitHub](https://raw.githubusercontent.com/daryll-swer/ip-geofeed/main/geofeed.csv)
 
-**Publishing your own feed?** [Start with a fork](#publish-your-own-feed).
-The links above belong to AS149794. Do not register them for your network.
+AS149794 publishes a list of IPv4 and IPv6 ranges and the locations it
+assigns to them. Geolocation providers can use this file to update their
+databases. It does not measure where your traffic enters the network.
+
+- **Using the data?** Download the raw CSV for import into a geolocation database.
+- **Maintaining a feed?** [Update the CSV](#updating-the-geofeed) and review the changes before merging.
+- **Publishing for another network?** [Start with a fork](#publish-your-own-feed). Register the exact URL shown in your fork's Actions summary.
 
 ## How it works
 
-The file on the repository's default branch is the publication. Merging
-a CSV edit changes the public file without a build or upload step.
+The root [geofeed.csv](geofeed.csv) on the default branch is the public
+file. Merging a change publishes it. There is no separate upload or build.
 
-A valid CSV can still go undiscovered. For example, after a repository
-rename, the registry might still point consumers at the old name. Two
-checks address these different problems:
+A file can be valid and still be hard to find. For example, if you rename
+a repository, the address registry might still point to the old URL.
+GitHub Actions checks the file and its registration separately:
 
-- **Validate geofeed** checks proposed edits offline, including the CSV
-  bytes and ISO codes. It does not require the new data to be published,
-  registered or announced in BGP before merging.
-- **Verify geofeed registrations** looks up each listed prefix after
-  publication. It checks whether the applicable registry record points
-  to the exact raw URL of this repository's CSV. It never visits the
-  URL in that record. A match does not prove the file is reachable.
+| When | Check | What success means |
+|---|---|---|
+| Pull request to the default branch and after merge | **Validate geofeed** | The CSV passes the formatting and ISO checks, and the offline tests and quality checks pass. |
+| After publication, weekly and on request | **Verify geofeed registrations** | The closest registration covering each listed range points directly to this repository's raw CSV. |
 
-## Publish your own feed
-
-Use a **public GitHub.com repository**. You need a valid CSV, permission
-to publish the data and a way to change the applicable registry records,
-possibly through your address provider. No ASN setting, domain, API key,
-local Python installation or changes to code or workflows are required.
-
-1. Fork the repository. In the fork's **Actions** tab, enable workflows
-   and check that scheduled runs are enabled. See
-   [GitHub's fork defaults](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/disable-and-enable-workflows).
-2. Replace the entire root `geofeed.csv`, including the operator comment,
-   with your own rows. Upload a file that preserves UTF-8 and CRLF, or
-   use the [optional local tools](#optional-local-tools). Open the pull
-   request against **your fork's default branch**, not the upstream project.
-3. Review the CSV diff and the `validate` result. Merge only when both
-   are correct. Configure your own branch protections if required.
-4. Open **Actions > Verify geofeed registrations** in your fork. The run
-   summary shows **Expected registration URL**. Copy it exactly. A first
-   run can fail until your registrations are updated.
-5. Register that URL on the network shown in **Covering registration**
-   for each row. Several rows can share one registration. Where the
-   registry uses an attribute, set `geofeed:` to that value. For rented
-   space, ask the party managing the registration. After propagation,
-   select **Run workflow** on the default branch. Check every row matches.
-
-For example, a fork called `example/network` with default branch `production`
-would register:
-
-```text
-https://raw.githubusercontent.com/example/network/production/geofeed.csv
-```
-
-Changing the owner, repository name or default branch changes the expected
-URL. A redirect, custom domain, commit-specific URL or link to GitHub's
-file viewer is **not** an exact match. This is the repository's monitoring
-policy, not an RFC requirement.
+You can list a prefix before announcing it in BGP. The pull request
+does not depend on live registry data or require new rows to appear
+in the previous publication. Monitoring never edits your file, changes
+a registration or rolls back a merge.
 
 ## Updating the geofeed
 
-Edit only [geofeed.csv](geofeed.csv) on a branch. Add, change, reorder or
-remove rows as needed. Use five comma-separated fields, including commas
-for empty values. Save as UTF-8 without a BOM, with CRLF after every line.
+You can use GitHub without installing Python.
+
+1. **Edit the file.** Start from the latest default branch. Add, change,
+   reorder or remove rows in `geofeed.csv`. Save as UTF-8 without a byte
+   order mark (BOM), with CRLF at the end of every line, including the last.
+2. **Propose the change.** Upload the file at the repository root on a
+   new branch. Open a pull request into the publishing repository's default
+   branch. Only the intended CSV rows should change.
+3. **Review before merging.** Check **Files changed** for removed ranges,
+   blank locations and postal codes. Wait for `validate` to pass. For a
+   line-ending error, use the [local tools](#optional-local-tools) or
+   save again with CRLF and upload the corrected file.
+4. **Check the published revision.** After merge, open **Actions >
+   Verify geofeed registrations** for that commit. Look for a match on
+   every row. [Read the results](#reading-the-registration-check) before
+   changing a registration. To undo a bad edit, revert it through a reviewed pull request.
+
+### Writing a row
+
+Use five fields. Keep the commas even when a field is empty. These
+examples use documentation addresses, not AS149794's actual ranges:
 
 ```csv
 # prefix,country_code,region_code,city,postal
 192.0.2.0/24,,,,
 192.0.2.128/25,SG,SG-05,Singapore,627753
-2001:db8::/32,IN,IN-KA,Bengaluru,560001
+2001:db8::1,IN,IN-KA,Bengaluru,560001
 ```
-
-These are documentation prefixes for illustrating syntax only.
 
 | Field | What to enter |
 |---|---|
-| Prefix | IPv4 or IPv6 network in CIDR notation, or a single address. Use canonical IPv6 notation. |
+| Prefix | IPv4 or IPv6 network in CIDR notation, or one address. Use compressed, lowercase IPv6 without surrounding spaces. |
 | Country | ISO 3166-1 alpha-2, such as `IN` or `SG`, or empty. |
 | Region | ISO 3166-2, such as `IN-KA`. If a country is supplied, it must agree. |
-| City | Optional UTF-8 text without commas. Check the spelling yourself. |
-| Postal | Optional text. Keep leading zeros. Do not publish sensitive location detail. |
+| City | Optional text without commas. Check the spelling yourself. |
+| Postal | Optional text without commas. Preserve leading zeros and avoid publishing sensitive details. |
 
-A blank location means no fixed location is supplied. Do not fill it with
-an office address. More-specific rows are allowed; identical prefixes,
-including alternative spellings of the same address, are not.
+**One address, one row.** Use either `2001:db8::1` or `2001:db8::1/128`.
+They mean the same thing, so listing both is a duplicate. If you see
+`noncanonical-ipv6`, change a spelling such as `2001:0DB8::1` to
+`2001:db8::1`. You do not need to add a mask.
 
-For example, AS149794 leaves `122.99.126.0/23` and `2400:7060::/44` blank
-and lists `122.99.127.0/24` and `2400:7060:1::/48` separately for Singapore.
-These are operator choices, not data required in a fork.
+**Overlapping ranges are allowed.** A blank location means the operator
+supplies no fixed geography for that range. For example, AS149794 leaves
+`122.99.126.0/23` and `2400:7060::/44` blank and lists the more specific
+`122.99.127.0/24` and `2400:7060:1::/48` for Singapore. A fork can replace
+all these rows.
 
-Review the diff before merging, including removed prefixes, blank fields
-and postal codes. Afterwards, inspect the registration summary. To undo
-an incorrect publication, revert the data change through a reviewed PR.
-Monitoring never rewrites the file, changes registry records or rolls back
-a merge.
+## Publish your own feed
 
-### Optional local tools
+You need a public GitHub.com repository, permission to publish the data
+and someone who can update the network registrations. This may be your
+address provider. No domain, ASN setting, API key or code change is needed.
 
-For automatic formatting or local development, use the CPython version in
-[.python-version](.python-version) as `python3` on Apple Silicon macOS or
-glibc Linux x86-64. From the checkout root, run `./geofeed bootstrap`
-once and again after toolchain changes. Tools live in `.tooling/`.
+1. Fork the repository. Enable GitHub Actions in your fork and check
+   [scheduled workflows](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/disable-and-enable-workflows),
+   which GitHub disables by default on public forks. When setting up
+   branch protection, require the `validate` check on your default branch.
+2. A new fork initially shows AS149794's data and links. Before sharing it,
+   [replace the CSV](#updating-the-geofeed), including the operator comment,
+   and update the README title, description and download links. Remove any
+   link you cannot verify. Target **your fork's default branch**, not the
+   upstream project.
+3. After merging, open **Actions > Verify geofeed registrations**.
+   Copy **Expected registration URL** from the run summary. The first
+   check can fail until your registry records point to the new file.
+4. Set the geofeed reference on the **Covering registration** shown for
+   each row. Several rows can share one registration. Use `geofeed:`
+   where supported, or ask the provider managing that record.
+5. Allow time for the update to appear. Select **Run workflow** on the
+   default branch and confirm every row matches.
 
-Before staging an edit:
+For example, `example/network` with default branch `production` would register:
+
+```text
+https://raw.githubusercontent.com/example/network/production/geofeed.csv
+```
+
+Changing the owner, repository name or default branch changes this URL.
+The check requires an exact match. A custom domain that redirects to the
+CSV, a link to the GitHub file viewer or a URL tied to a commit will fail.
+
+## Reading the registration check
+
+The job runs on pushes to the default branch, on Saturdays at 06:30 UTC
+(12:00 IST) and when run manually on the default branch. The separate
+**Python maintenance** job checks the interpreter version on Saturdays
+at 07:00 UTC (12:30 IST).
+
+The prefix determines the registry, not the country in the CSV. The
+checker uses IANA's IPv4 and IPv6 tables to find the starting regional
+Internet registry (AFRINIC, APNIC, ARIN, LACNIC or RIPE NCC). It looks up
+the network through RDAP and WHOIS and selects the **smallest registered
+range covering the entire row** before looking for a geofeed link.
+
+For example, if you list `192.0.2.0/25`:
+
+- If the closest registration is a /24, put the URL on that /24.
+- If the /25 has its own registration, it needs its own link. The checker
+  does not look for a missing link on a parent.
+- A /26 within it can point elsewhere. It is checked separately only if
+  you list it in this CSV. IPv6 works the same way.
+
+Either source can provide an unambiguous link at the selected range.
+The checker never visits the registered URL, so a match does not prove
+that the download works.
+
+| Result | What to do |
+|---|---|
+| Match | No registration change needed. |
+| Missing | Both lookups returned covering records but the selected range lacks a link. Add it there. |
+| Mismatch | Compare the record with the expected URL. Correct it or remove a row that belongs exclusively to another feed. |
+| Conflict | Ask the registry or provider to resolve contradictory ranges or references. |
+| Incomplete | Check availability, coverage or a pending registry transfer and retry. Do not assume the link is missing. |
+
+A WHOIS response mixing records and a service error can be incomplete.
+An unconfirmed transfer is also incomplete because the old registry's
+link may be stale. Any result other than a full set of matches fails
+the job. Check the Actions summary and configure
+[Actions failure notifications](https://docs.github.com/en/subscriptions-and-notifications/how-tos/managing-github-actions-notifications).
+Check weekly that the run actually took place. GitHub can disable
+schedules on inactive public repositories.
+
+## Optional local tools
+
+Use the CPython version in [.python-version](.python-version) as `python3`
+on Apple Silicon macOS or glibc Linux x86-64. Run commands from the checkout root.
+
+**Before first setup or a refresh**, check that `python3 --version` matches
+the pin and that `python3 -IB -W error -m pip --version` works. Bootstrap
+needs that interpreter's `pip`. If either check fails, stop before moving
+any existing environment.
+
+**First setup:** run `./geofeed bootstrap` once to create `.tooling/` for
+this checkout. You do not need to repeat it for each CSV edit.
+
+**After a toolchain change or interrupted setup:** bootstrap refuses to
+overwrite an existing `.tooling` path. Stop processes using the environment
+and inspect it. If it is a link, an unexpected file or contains unfamiliar
+data, stop. Otherwise move the directory to an unused backup location
+outside the checkout. Run `./geofeed bootstrap` again, then `./geofeed check`.
+Keep the backup until verification passes. To recover, inspect and move
+any partial replacement aside first. Restore the backup at its original
+path with the matching toolchain.
+
+**Before staging an edit**, fetch the latest default branch from `origin`.
+If `origin/HEAD` is missing or stale, run `git remote set-head origin --auto`
+after fetching. Save your edits and pause auto-save, then run:
 
 ```sh
 ./geofeed validate
@@ -118,82 +188,35 @@ git diff -- geofeed.csv
 ./geofeed check
 ```
 
-Save your edits and pause auto-save before running plain `validate`. It
-repairs a leading UTF-8 BOM, LF or mixed endings and a
-missing final CRLF only if the resulting data is valid. It never guesses
-missing fields or repairs invalid UTF-8. `validate --check` and CI only
-inspect the bytes. Use `--check` if another process might save the file
-during repair: a simultaneous save could be overwritten.
+Plain `validate` repairs a leading BOM, LF or mixed line endings and a
+missing final CRLF only after the candidate passes validation. It never
+rewrites IP addresses, guesses missing fields or fixes invalid UTF-8.
+Use `./geofeed validate --check` for a read-only check, especially if
+another process may save the file. A concurrent save could be overwritten.
 
-Comparison is advisory and reads the previous Git
-revision; fetch the latest default branch before comparing.
-
-To check registrations locally, run `./geofeed check-registrations`.
-The tool uses the GitHub HTTPS or SSH `origin` and the cached `origin/HEAD`,
-not your feature branch. If the default branch is missing or stale, run
-`git fetch origin` and `git remote set-head origin --auto`. A local edit
-does not publish anything.
-
-## Reading the registration check
-
-The job runs on default-branch pushes, Saturdays at 06:30 UTC (12:00 IST)
-and manual runs on the default branch. The separate Python maintenance
-job checks the interpreter pin on Saturdays at 07:00 UTC (12:30 IST).
-
-IANA's IPv4 and IPv6 bootstrap tables identify the starting registry:
-AFRINIC, APNIC, ARIN, LACNIC or RIPE NCC. This depends on the prefix,
-not the country in the CSV. The checker examines network records from
-RDAP and WHOIS. Either can supply an unambiguous reference, even if the
-other service is unavailable. A WHOIS reply with both network records
-and a service error is **Incomplete**: a closer registration could be
-missing. An unconfirmed transfer between registries is also **Incomplete**
-because a link at the old registry may be stale.
-
-For each CSV row, the checker selects the **smallest registered range
-covering the entire prefix** before it looks for a link. Only a reference
-on that range counts. Ranges covering only part of the row cannot
-supply or override its link. The checker never queries parent records
-for a missing link.
-
-For example, suppose you list `192.0.2.0/25`:
-
-- If the closest registration is `192.0.2.0/24`, put the URL on that /24.
-- If the /25 has its own registration, it needs its own reference. A
-  matching URL on the /24 cannot fill in a missing one on the /25.
-- A /26 inside the /25 may point elsewhere. It is checked separately
-  only if you also list it in this CSV. IPv6 works the same way.
-
-| Result | What to do |
-|---|---|
-| Match | No registration change needed. |
-| Missing | Both lookups returned records but the selected range has no link. Add it there. |
-| Mismatch | Compare the record with the expected URL. Correct it or remove a row belonging to a different feed. |
-| Conflict | Resolve contradictory references or ranges with the registry or provider. |
-| Incomplete | Evidence is insufficient, for example one source is unavailable and the other has no link. Check availability, referrals and formats, then retry. |
-
-Anything other than a complete set of matches fails the job. Check the
-Actions summary, not an issue tracker. Configure
-[Actions failure notifications](https://docs.github.com/en/subscriptions-and-notifications/how-tos/managing-github-actions-notifications)
-and periodically confirm scheduled runs actually occurred. GitHub can
-disable schedules on inactive public repositories.
+Comparison is advisory. If the earlier revision is unavailable, check the
+Git diff yourself. To query registries from this checkout, run
+`./geofeed check-registrations`. It derives the expected URL from the
+GitHub HTTPS or SSH `origin` and cached `origin/HEAD`, not your working branch.
 
 ## Standards and limits
 
 - [RFC 8805](https://www.rfc-editor.org/rfc/rfc8805.html#section-2.1.1)
-  specifies the data fields. Postal codes are deprecated but preserved;
-  the operator remains responsible for accuracy and consent. The pinned ISO
-  dataset checks country and subdivision codes, not cities or postcodes.
+  defines the fields. The five-field, CRLF and IPv6 spelling checks are
+  publication rules here. Postal codes are deprecated but preserved.
+  The ISO data checks countries and subdivisions, not cities or postcodes.
+  The operator is responsible for accuracy and consent.
 - [RFC 9632](https://www.rfc-editor.org/rfc/rfc9632.html#section-3)
   describes registration references and [RFC 9877](https://www.rfc-editor.org/rfc/rfc9877.html)
-  defines RDAP geofeed links. This operator check is stricter than
-  [consumer discovery](https://www.rfc-editor.org/rfc/rfc9632.html#section-4):
-  a consumer can find a feed on a broader registration even when the
-  closest one has no link. The check requires a direct reference.
-- The checker is limited to 1,024 listed prefixes. It does not enumerate
-  unlisted children, authenticate a signed feed, prove ownership or lease
-  rights, check BGP or ROAs, or measure adoption by geolocation providers.
+  defines RDAP geofeed links. This direct-link check is stricter than
+  [consumer discovery](https://www.rfc-editor.org/rfc/rfc9632.html#section-4),
+  which can find a reference on a broader registration.
+- The checker accepts at most 1,024 listed prefixes. It does not enumerate
+  unlisted children, verify signatures, establish ownership or lease rights,
+  check BGP or ROAs, or measure adoption by geolocation providers.
 
 ## For AI Agents
 
-Read [AGENTS.md](AGENTS.md), then the [current checkpoint](PLANS.md).
-The [architecture guide](ARCHITECTURE.md) maps the implementation and tests.
+Start with [AGENTS.md](AGENTS.md), then [PLANS.md](PLANS.md) for the
+verified checkpoint and next action. [ARCHITECTURE.md](ARCHITECTURE.md)
+maps the checks to code and tests.
