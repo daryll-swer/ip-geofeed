@@ -81,7 +81,7 @@ def bounded_read(wire: FragmentedWire, *, limit: int = 1024) -> bytes:
 
 class HttpProperties(unittest.TestCase):
     def test_valid_messages_preserve_decoded_bytes_at_each_fragmentation(self) -> None:
-        rng = random.Random(149794)  # noqa: S311 - fixed, reproducible test data only.
+        rng = random.Random(42)  # noqa: S311 - fixed, reproducible test data only.
         bodies = [b"", b"8.8.8.0/24,US,,,0001\r\n", b"\x00\xff\r\n" * 70]
         bodies.extend(rng.randbytes(length) for length in (1, 3, 31, 32, 63, 64, 127, 256, 511))
         for body, framing, compressed, widths in product(
@@ -108,7 +108,7 @@ class HttpProperties(unittest.TestCase):
         for framing, compressed, widths in product(
             ("length", "chunked"), (False, True), ((1,), (4, 17), (16384,))
         ):
-            wire = encode_response(b"publication\r\n", framing, compressed=compressed)
+            wire = encode_response(b"registry\r\n", framing, compressed=compressed)
             for end in range(len(wire)):
                 with self.subTest(framing=framing, gzip=compressed, widths=widths, end=end):
                     reader = Reader(FragmentedWire(fragments(wire[:end], widths)), Timer().deadline)
@@ -161,15 +161,15 @@ class HttpProperties(unittest.TestCase):
                         self.assertEqual(caught.exception.transient, code == "truncated-gzip")
 
     def test_chunk_extensions_are_ignored_but_delimiters_and_trailers_are_checked(self) -> None:
-        heading = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nETag: initial\r\n\r\n"
+        heading = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Note: initial\r\n\r\n"
         chunk = b'3; note="a;b"\r\nabc'
-        good = heading + chunk + b"\r\n0;done\r\nETag: trailer\r\n\r\n"
+        good = heading + chunk + b"\r\n0;done\r\nX-Note: trailer\r\n\r\n"
         with FragmentedWire(fragments(good, (1, 8))) as wire:
             reader = Reader(wire, Timer().deadline)
             self.assertEqual(read_status(reader), 200)
             fields = headers(reader)
             self.assertEqual(read_body(reader, fields, 3), b"abc")
-            self.assertEqual(fields["etag"], "initial")
+            self.assertEqual(fields["x-note"], "initial")
 
         for payload, code, transient in (
             (chunk + b"!!0\r\n\r\n", "invalid-http-line|http-line-limit", False),

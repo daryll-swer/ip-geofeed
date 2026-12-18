@@ -1,43 +1,45 @@
-name: Live geofeed checks
+name: Verify geofeed registrations
 
 on:
   push:
-    branches: [main]
+    branches: ['**']
   schedule:
     - cron: '30 6 * * 6'
   workflow_dispatch:
 
-permissions: {}
+permissions:
+  contents: read
 
 jobs:
-  # Independent of both checks: a genuine audit failure still needs notification.
-  # Expressions filter events; the shell comparison establishes exact identity.
-  publisher-context:
-    if: >-
-      github.repository == 'daryll-swer/ip-geofeed' && github.ref == 'refs/heads/main'
-      && (github.event_name == 'push' || github.event_name == 'schedule'
-      || github.event_name == 'workflow_dispatch')
+  # Actions expressions ignore case. Confirm the exact ref before the
+  # registration job can cancel another run in the shared group.
+  publishing-branch:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     timeout-minutes: 2
-    permissions: {}
+    outputs:
+      exact: ${{ steps.branch.outputs.exact }}
     steps:
-      - name: Verify exact publisher context
+      - name: Identify the publishing branch
+        id: branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          case "$GITHUB_EVENT_NAME" in push|schedule|workflow_dispatch) ;; *) exit 1 ;; esac
-          test "$GITHUB_REPOSITORY" = daryll-swer/ip-geofeed &&
-          test "$GITHUB_REF" = refs/heads/main
+          test -n "$DEFAULT_BRANCH"
+          if test "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH"; then
+            echo "exact=true" >> "$GITHUB_OUTPUT"
+          fi
 
-  audit:
-    needs: publisher-context
+  registrations:
+    needs: publishing-branch
+    if: needs.publishing-branch.outputs.exact == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    permissions:
-      contents: read
     concurrency:
-      group: geofeed-audit-main
+      group: geofeed-registrations
       cancel-in-progress: true
-    outputs:
-      result: ${{ steps.check.outputs.result }}
+    env:
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
     steps:
       - name: Check out run revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -55,76 +57,6 @@ jobs:
           python -I -B -bb -X dev -X warn_default_encoding -W error -m pip --python .tooling/bin/python install \
             --no-cache-dir --no-compile --require-hashes --only-binary=:all: --no-deps -r requirements.txt
 
-      - name: Run audit for accepted revision
-        id: check
-        run: ./geofeed ci-live audit
-
-  publication:
-    needs: publisher-context
-    runs-on: ubuntu-latest
-    timeout-minutes: 130
-    permissions:
-      contents: read
-    concurrency:
-      group: geofeed-publication-main
-      cancel-in-progress: true
-    outputs:
-      result: ${{ steps.check.outputs.result }}
-    steps:
-      - name: Check out run revision
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Set up pinned Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version-file: .python-version
-
-      - name: Install pinned ISO data
-        run: |
-          python -I -B -bb -X dev -X warn_default_encoding -W error -m venv --without-pip .tooling
-          python -I -B -bb -X dev -X warn_default_encoding -W error -m pip --python .tooling/bin/python install \
-            --no-cache-dir --no-compile --require-hashes --only-binary=:all: --no-deps -r requirements.txt
-
-      - name: Run publication for accepted revision
-        id: check
-        env:
-          GH_REF_TOKEN: ${{ github.token }}
-        run: ./geofeed ci-live publication
-
-  publish-issue:
-    needs: [audit, publication, publisher-context]
-    if: >-
-      ${{ always() && !cancelled() && github.repository == 'daryll-swer/ip-geofeed'
-        && github.ref == 'refs/heads/main' && (github.event_name == 'push'
-        || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
-        && needs.publisher-context.result == 'success' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    concurrency:
-      group: geofeed-trusted-issue-publisher
-      cancel-in-progress: false
-    permissions:
-      contents: read
-      actions: read
-      issues: write
-    steps:
-      - name: Check out trusted run revision
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Set up pinned Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version-file: .python-version
-
-      - name: Reconcile tracking issue
-        env:
-          AUDIT_REPORT: ${{ needs.audit.outputs.result }}
-          PUBLICATION_REPORT: ${{ needs.publication.outputs.result }}
-          AUDIT_STATUS: ${{ needs.audit.result }}
-          PUBLICATION_STATUS: ${{ needs.publication.result }}
-          GH_ISSUE_TOKEN: ${{ github.token }}
-        run: ./geofeed reconcile-issue --apply
+      - name: Compare registration references with this repository
+        shell: bash
+        run: ./geofeed check-registrations | tee -a "$GITHUB_STEP_SUMMARY"

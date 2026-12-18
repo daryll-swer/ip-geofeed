@@ -2,12 +2,39 @@ import ipaddress
 import unittest
 from itertools import permutations, product
 
+from hypothesis import strategies as st
+
 from ip_geofeed.domain.common import InputError
 from ip_geofeed.domain.networks import network
+from ip_geofeed.feed.comparison import _repair_format, validate_candidate
 from ip_geofeed.feed.parser import parse_feed
+from tests.support.generative import examples
 
 
 class FeedProperties(unittest.TestCase):
+    def test_repair_preserves_fork_data_and_is_idempotent(self) -> None:
+        def check(case: tuple[str, str, str, bytes, bytes, bool]) -> None:
+            address, city, postal, first, last, bom = case
+            prefix = network(address)
+            row = f"{prefix},GB,,{city},{postal}".encode()
+            raw = (b"\xef\xbb\xbf" if bom else b"") + b"# feed" + first + row + last
+            repaired = _repair_format(raw)
+            self.assertEqual(repaired, b"# feed\r\n" + row + b"\r\n")
+            self.assertEqual(_repair_format(repaired), repaired)
+            self.assertEqual(validate_candidate(repaired).rows, {prefix: ("GB", "", city, postal)})
+
+        examples(
+            st.tuples(
+                st.ip_addresses().map(str),
+                st.text(alphabet="AaBbc -'\u00e9\u6771", max_size=30),
+                st.text(alphabet="001239 AB-", max_size=12),
+                st.sampled_from((b"\n", b"\r\n")),
+                st.sampled_from((b"", b"\n", b"\r\n")),
+                st.booleans(),
+            ),
+            check,
+        )
+
     def test_equivalent_address_spellings_collide_in_both_orders(self) -> None:
         for ipv4 in (0, 1, 255, 256, 2**31, 2**32 - 1):
             address = ipaddress.IPv4Address(ipv4)

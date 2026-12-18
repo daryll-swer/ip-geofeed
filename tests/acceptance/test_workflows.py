@@ -34,7 +34,14 @@ class WorkflowTests(unittest.TestCase):
         jobs = object_fields(offline["jobs"])
         self.assertEqual(set(jobs), {"validate"})
         self.assertNotIn("permissions", object_fields(jobs["validate"]))
-        self.assertNotIn("ci-live", str(jobs))
+        self.assertNotIn("check-registrations", str(jobs))
+        self.assertIn("github.base_ref", str(object_fields(jobs["validate"])["if"]))
+        self.assertIn("repository.default_branch", str(object_fields(jobs["validate"])["if"]))
+        guard = object_fields(jobs["validate"])["if"]
+        self.assertEqual(
+            object_fields(jobs["validate"])["name"],
+            "${{ " + str(guard) + " && 'validate' || 'not-publishing' }}",
+        )
         self.assertNotIn("github.token", str(jobs))
         commands = [step.get("run") for step in steps(jobs["validate"])]
         self.assertIn("./geofeed validate --check", commands)
@@ -44,7 +51,13 @@ class WorkflowTests(unittest.TestCase):
             {"validate.yml", "live-audit.yml", "python-maintenance.yml"},
         )
         for path in ROOT.iterdir():
-            for job in object_fields(read(path.name)["jobs"]).values():
+            workflow = read(path.name)
+            self.assertEqual(workflow["permissions"], {"contents": "read"})
+            self.assertNotIn("github.token", str(workflow))
+            self.assertNotIn("secrets.", str(workflow))
+            self.assertNotIn("daryll-swer", str(workflow))
+            for job in object_fields(workflow["jobs"]).values():
+                self.assertNotIn("permissions", object_fields(job))
                 for step in steps(job):
                     if "uses" in step:
                         self.assertRegex(
@@ -53,46 +66,58 @@ class WorkflowTests(unittest.TestCase):
                         if str(step["uses"]).startswith("actions/checkout@"):
                             self.assertIs(object_fields(step["with"])["persist-credentials"], False)
 
-    def test_independent_gate_and_failure_notification(self) -> None:
-        live = read("live-audit.yml")
-        self.assertEqual(live["permissions"], {})
-        events = object_fields(live["on"])
-        self.assertEqual(set(events), {"push", "workflow_dispatch", "schedule"})
-        self.assertEqual(events["push"], {"branches": ["main"]})
-        jobs = object_fields(live["jobs"])
-        self.assertEqual(set(jobs), {"publisher-context", "audit", "publication", "publish-issue"})
-        gate = object_fields(jobs["publisher-context"])
-        self.assertEqual(gate["permissions"], {})
-        self.assertNotIn("needs", gate)
-        # Never execute checkout-provided commands here. The gate must compare
-        # case-sensitively, unlike an Actions expression.
-        self.assertEqual(
-            steps(gate)[0]["run"],
-            'case "$GITHUB_EVENT_NAME" in push|schedule|workflow_dispatch) ;; *) exit 1 ;; esac\n'
-            'test "$GITHUB_REPOSITORY" = daryll-swer/ip-geofeed &&\n'
-            'test "$GITHUB_REF" = refs/heads/main\n',
-        )
-        for name in ("audit", "publication"):
-            job = object_fields(jobs[name])
-            self.assertEqual(job["needs"], "publisher-context")
-            self.assertEqual(job["permissions"], {"contents": "read"})
-            self.assertEqual(steps(job)[-1]["run"], f"./geofeed ci-live {name}")
-            self.assertEqual(str(job).count("github.token"), int(name == "publication"))
-        writer = object_fields(jobs["publish-issue"])
-        self.assertEqual(
-            writer["permissions"], {"contents": "read", "actions": "read", "issues": "write"}
-        )
-        self.assertEqual(writer["needs"], ["audit", "publication", "publisher-context"])
-        self.assertIn("always() && !cancelled()", str(writer["if"]))
-        self.assertIn("needs.publisher-context.result == 'success'", str(writer["if"]))
-        self.assertEqual(str(writer).count("github.token"), 1)
-        self.assertIs(object_fields(writer["concurrency"])["cancel-in-progress"], False)
-        target = steps(writer)[-1]
-        self.assertEqual(target["run"], "./geofeed reconcile-issue --apply")
-        env = object_fields(target["env"])
-        self.assertEqual(env["GH_ISSUE_TOKEN"], "${{ github.token }}")
-        for name in ("audit", "publication"):
+    def test_scheduled_jobs_use_only_the_publishing_branch(self) -> None:
+        for path, job, cron in (
+            ("live-audit.yml", "registrations", "30 6 * * 6"),
+            ("python-maintenance.yml", "check-python", "0 7 * * 6"),
+        ):
+            workflow = read(path)
+            events = object_fields(workflow["on"])
+            self.assertEqual(events["schedule"], [{"cron": cron}])
+            triggers = {"schedule", "workflow_dispatch"}
+            if job == "registrations":
+                triggers.add("push")
+                self.assertEqual(events["push"], {"branches": ["**"]})
+            self.assertEqual(set(events), triggers)
+            jobs = object_fields(workflow["jobs"])
+            gate = "publishing-branch" if job == "registrations" else job
+            self.assertEqual(set(jobs), {gate, job})
+            context = object_fields(jobs[gate])
+            self.assertIn("github.event.repository.default_branch", str(context["if"]))
+            guard = steps(context)[0]
+            self.assertIn('test "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH"', str(guard["run"]))
             self.assertEqual(
-                env[name.upper() + "_REPORT"], "${{ needs." + name + ".outputs.result }}"
+                object_fields(guard.get("env", context.get("env")))["DEFAULT_BRANCH"],
+                "${{ github.event.repository.default_branch }}",
             )
-            self.assertEqual(env[name.upper() + "_STATUS"], "${{ needs." + name + ".result }}")
+
+    def test_exact_branch_gate_precedes_shared_cancellation(self) -> None:
+        workflow = read("live-audit.yml")
+        jobs = object_fields(workflow["jobs"])
+        audit = object_fields(jobs["registrations"])
+        self.assertNotIn("concurrency", workflow)
+        self.assertEqual(audit.get("needs"), "publishing-branch")
+        self.assertEqual(audit["if"], "needs.publishing-branch.outputs.exact == 'true'")
+        self.assertTrue(object_fields(audit["concurrency"])["cancel-in-progress"])
+        gate = object_fields(jobs["publishing-branch"])
+        self.assertNotIn("concurrency", gate)
+        self.assertEqual(len(steps(gate)), 1)
+        step = steps(gate)[0]
+        self.assertEqual(
+            object_fields(gate["outputs"])["exact"], "${{ steps.branch.outputs.exact }}"
+        )
+        self.assertEqual(step["id"], "branch")
+        self.assertIn(
+            'if test "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH"; then', str(step["run"])
+        )
+        self.assertIn('echo "exact=true" >> "$GITHUB_OUTPUT"', str(step["run"]))
+
+    def test_live_check_propagates_failure_through_the_summary_pipe(self) -> None:
+        workflow = read("live-audit.yml")
+        job = object_fields(workflow["jobs"])["registrations"]
+        step = steps(job)[-1]
+        self.assertEqual(step["shell"], "bash")
+        self.assertEqual(
+            step["run"], './geofeed check-registrations | tee -a "$GITHUB_STEP_SUMMARY"'
+        )
+        self.assertNotIn("continue-on-error", str(workflow))

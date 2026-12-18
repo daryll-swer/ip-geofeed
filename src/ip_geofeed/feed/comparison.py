@@ -11,8 +11,6 @@ from ip_geofeed.domain.common import BODY_LIMIT, InputError
 from ip_geofeed.domain.networks import net_key
 from ip_geofeed.feed.files import (
     FEED_NAME,
-    POLICY_PATH,
-    load_policy,
     read_bounded,
     read_repair_source,
     read_revision,
@@ -46,7 +44,6 @@ _PUBLICATION_HINTS = {
 
 class _Arguments(argparse.Namespace):
     geofeed: Path
-    policy: Path
     base: Path | None = None
     base_revision: str | None = None
 
@@ -55,13 +52,12 @@ def _arguments(command: str, argv: list[str]) -> _Arguments:
     description = __doc__
     if command == "validate":
         description = (
-            "Require a warning-free feed and valid policy. Without arguments at the checkout root "
+            "Require a warning-free feed. Without arguments at the checkout root "
             "and outside CI, repair a leading UTF-8 BOM, LF line endings, or a missing final "
             "CRLF in geofeed.csv."
         )
     parser = argparse.ArgumentParser(prog=f"geofeed {command}", description=description)
     parser.add_argument("geofeed", type=Path, nargs="?", default=Path(FEED_NAME))
-    parser.add_argument("--policy", type=Path, default=POLICY_PATH)
     if command == "compare":
         base = parser.add_mutually_exclusive_group(required=True)
         base.add_argument("--base", type=Path, help="Previous feed for a location-change review")
@@ -102,7 +98,8 @@ def _compare(candidate: bytes, feed: Feed, args: _Arguments) -> None:
             )
 
 
-def _candidate(raw: bytes, *, publication: bool) -> Feed:
+def validate_candidate(raw: bytes, *, publication: bool = True) -> Feed:
+    """Enforce local publication rules unless only comparing with historical input."""
     feed = parse_feed(raw, own=True)
     admit_candidate(feed)
     # Apply publication-only rules before installing any repaired bytes.
@@ -129,7 +126,7 @@ def _repair_format(raw: bytes) -> bytes:
 def _validate_and_repair(path: Path) -> Feed:
     original, info = read_repair_source(path)
     repaired = _repair_format(original)
-    feed = _candidate(repaired, publication=True)
+    feed = validate_candidate(repaired)
     if repaired != original:
         replace_repair_source(path, original, info, repaired)
         print(f"FIXED: normalised {FEED_NAME} to BOM-free UTF-8 with CRLF line endings")
@@ -147,15 +144,14 @@ def _repair_allowed(command: str, argv: list[str]) -> bool:
 
 
 def main(command: str, argv: list[str]) -> int:
-    """Validate candidate and policy before optionally comparing a historical feed."""
+    """Validate candidate before optionally comparing a historical feed."""
     args = _arguments(command, argv)
     try:
-        load_policy(args.policy)
         if _repair_allowed(command, argv):
             feed = _validate_and_repair(ROOT / FEED_NAME)
         else:
             candidate = read_bounded(args.geofeed)
-            feed = _candidate(candidate, publication=command == "validate")
+            feed = validate_candidate(candidate, publication=command == "validate")
             if command == "compare":
                 _compare(candidate, feed, args)
     except (OSError, InputError) as exc:
@@ -167,5 +163,5 @@ def main(command: str, argv: list[str]) -> int:
         return 1
     for code, line in feed.warnings:
         print(f"WARNING: {code} (line {line})")
-    print(f"OK: validated {len(feed.rows)} geofeed prefixes and policy")
+    print(f"OK: validated {len(feed.rows)} geofeed prefixes")
     return 0
