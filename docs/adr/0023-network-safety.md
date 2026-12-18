@@ -67,12 +67,47 @@ the same deadline. Do not repeat DNS to bypass a rejection.
 
 The client bounds DNS, HTTP headers, framing, decompression and bodies.
 Bootstrap is limited to 64 KiB, RDAP to 2 MiB, WHOIS to 4 MiB. There are
-at most three attempts and five HTTPS redirects per attempt, always within
-the caller's deadline. Respect valid
+at most three attempts and five HTTPS redirects per attempt. No
+authentication or write requests are needed.
+
 [Retry-After](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3)
-delays; stop if a required wait cannot fit. Malformed delays do not replace
-local transient backoff. No authentication or write requests are needed.
+sets a minimum wait on a redirect. Validate the destination and reject
+cycles before sleeping. A redirect continues the same request chain:
+never renew its attempt or replay the source to fit a wait. If the delay
+would leave no time to proceed, stop with an unconfirmed transfer. Keep
+the cooldown on both the starting URL and the responding hop, not on
+the destination merely named by the response.
+Stop if the attempt expires during the wait or has expired at the
+next hop's entry check. Do not infer the start time from a later error.
+
+Transient errors allow two retries. Wait one second before the first and
+two before the second, or longer if a valid server delay requires it.
+A missing or malformed delay adds no wait to that backoff.
+For example, if the next hop starts in time but its DNS lookup times
+out (`dns-timeout` or `deadline-exceeded`), a retry may restart at the
+source within the caller's remaining budget. This is a new request
+after a failed lookup, not an extension of the redirect wait.
+
+The 120-second ceiling on a server-directed sleep is a separate local
+limit from the [attempt deadline](../../ARCHITECTURE.md#network-timing).
+Reject excessive waits rather than shortening them.
 
 A registry that omits links, requires an unsupported national referral
 or publishes only an aggregate feed may be impossible to confirm.
 Surface the limitation rather than accepting a third-party mirror.
+
+## Accepted timing limitation
+
+The redirect deadline check and DNS startup are not atomic. If the
+attempt has expired when `_dns_lookup` checks it, no worker starts.
+If execution pauses after that check, a worker can still start after
+expiry, but the caller rejects the late result. A direct transport
+caller with more than 120 seconds available can still retry the source
+under its remaining budget. This is a new attempt, not a renewal of the
+expired one.
+
+Only RDAP follows redirects in the shipped commands. Its caller budget
+is at most 45 seconds, so expiry leaves no time for another request.
+Keep the entry check as the boundary rather than tracking DNS worker
+state. Revisit this decision before increasing the RDAP budget beyond
+the attempt limit or enabling redirects for a longer-lived caller.

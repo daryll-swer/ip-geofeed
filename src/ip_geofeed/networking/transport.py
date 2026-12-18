@@ -42,16 +42,6 @@ class _RetryAfter(FetchError):
         self.not_before = not_before
 
 
-@dataclass
-class _Attempts:
-    deadline: Deadline
-    left: int = ATTEMPTS
-
-    def start(self) -> Deadline:
-        self.left -= 1
-        return self.deadline.child(ATTEMPT_SECONDS)
-
-
 @dataclass(frozen=True)
 class Response:
     """HTTP result with normalised headers and decoded, otherwise unchanged bytes."""
@@ -120,11 +110,43 @@ def _public_retry_at(value: str | None, budget: Deadline) -> float | None:
     return budget.clock.now() + delay if isinstance(delay, float) else None
 
 
-def _pause_retry_after(delay: float, budget: Deadline) -> None:
-    # Reject unaffordable delays rather than retrying sooner than requested.
-    if delay > MAX_RETRY_AFTER_SLEEP or delay >= budget.remaining():
+def _pause_retry_after(not_before: float | None, budget: Deadline, *, backoff: float = 0) -> None:
+    # A redirect spends the current attempt. A transient retry waits between
+    # attempts, using the caller's budget and at least the local backoff.
+    if not_before is None:
+        return
+    delay = max(not_before - budget.clock.now(), backoff)
+    try:
+        if delay > 0:
+            if delay > MAX_RETRY_AFTER_SLEEP or delay >= budget.remaining():
+                raise FetchError("http-retry-after-budget-exceeded")
+            budget.pause(delay)
+    except FetchError as exc:
+        # Expiry while checking or sleeping is terminal. Retrying here
+        # could replay a redirect source under a fresh attempt deadline.
+        raise FetchError(exc.code) from None
+    # Use the same time sample for both edges of the permitted window.
+    now = budget.clock.now()
+    if now >= budget.end:
+        raise FetchError("deadline-exceeded")
+    if now < not_before:
         raise FetchError("http-retry-after-budget-exceeded")
-    budget.pause(delay)
+
+
+def _retry[T](operation: Callable[[Deadline], T], deadline: Deadline) -> T:
+    for retry in range(ATTEMPTS):
+        attempt = deadline.child(ATTEMPT_SECONDS)
+        try:
+            return operation(attempt)
+        except FetchError as exc:
+            if not exc.transient or retry + 1 == ATTEMPTS:
+                raise
+            backoff = 2.0**retry
+            if isinstance(exc, _RetryAfter):
+                _pause_retry_after(exc.not_before, deadline, backoff=backoff)
+            else:
+                deadline.pause(backoff)
+    raise AssertionError("unreachable")
 
 
 class Transport:
@@ -202,6 +224,10 @@ class Transport:
     def _public_exchange(
         self, target: Target, selected: str, budget: Deadline, limit: int
     ) -> Response:
+        # Do not start a redirected hop after expiry. Once it starts, its
+        # transient failures follow the same retry policy as the first hop.
+        if target.url != selected and budget.clock.now() >= budget.end:
+            raise UnconfirmedTarget("deadline-exceeded")
         try:
             not_before = self._public_not_before.get(target.url)
             if not_before is not None:
@@ -217,44 +243,6 @@ class Transport:
             if (not_before := self._public_not_before.get(target.url)) is not None:
                 self._remember_public_wait(selected, not_before)
             raise
-
-    def _wait_redirect(
-        self, not_before: float | None, attempt: Deadline, attempts: _Attempts
-    ) -> Deadline:
-        if not_before is None:
-            return attempt
-        delay = not_before - attempt.clock.now()
-        if delay <= 0:
-            return attempt
-        if not_before >= attempt.end and not attempts.left:
-            raise FetchError("http-retry-after-budget-exceeded")
-        _pause_retry_after(delay, attempts.deadline)
-        now = attempt.clock.now()
-        if now < not_before:
-            raise FetchError("http-retry-after-budget-exceeded")
-        if now < attempt.end:
-            return attempt
-        # The idle wait can outlast the first I/O budget without replaying
-        # the redirect. A fresh I/O budget costs one of the same attempts.
-        if not attempts.left:
-            raise FetchError("http-retry-after-budget-exceeded")
-        return attempts.start()
-
-    def _retry[T](self, operation: Callable[[Deadline, _Attempts], T], deadline: Deadline) -> T:
-        attempts = _Attempts(deadline)
-        for retry in range(ATTEMPTS):
-            try:
-                return operation(attempts.start(), attempts)
-            except FetchError as exc:
-                if not exc.transient or not attempts.left:
-                    raise
-                delay = 2.0**retry
-                if isinstance(exc, _RetryAfter):
-                    delay = max(delay, exc.not_before - deadline.clock.now())
-                    _pause_retry_after(delay, deadline)
-                else:
-                    deadline.pause(delay)
-        raise AssertionError("unreachable")
 
     def get(
         self,
@@ -275,7 +263,7 @@ class Transport:
         # for this lookup only. None marks an unresolved redirect.
         redirected: dict[str, str | None] = {}
 
-        def operation(attempt: Deadline, attempts: _Attempts) -> Response:
+        def operation(attempt: Deadline) -> Response:
             target = selected
             seen: set[str] = set()
             for hop in range(REDIRECTS + 1):
@@ -304,12 +292,12 @@ class Transport:
                 if following.url in seen:
                     raise FetchError("redirect-cycle")
                 redirected[target.url] = following.url
-                attempt = self._wait_redirect(not_before, attempt, attempts)
+                _pause_retry_after(not_before, attempt)
                 target = following
             raise AssertionError("unreachable")
 
         try:
-            return self._retry(operation, deadline)
+            return _retry(operation, deadline)
         except FetchError as exc:
             if redirected:
                 raise UnconfirmedTarget(exc.code) from None
@@ -318,7 +306,7 @@ class Transport:
     def whois(self, host: str, query: str, deadline: Deadline) -> str:
         """Query a fixed RIR service, retrying transient failures without following referrals."""
         request = encode_query(query)
-        return self._retry(lambda attempt, _: query_registry(host, request, attempt), deadline)
+        return _retry(lambda attempt: query_registry(host, request, attempt), deadline)
 
 
 def decode_json(response: Response) -> dict[str, object]:
