@@ -145,13 +145,16 @@ class CliTests(unittest.TestCase):
             ("extra-fields-ignored", b"192.0.2.0/24,IN,,,,extra"),
             ("legacy-blank-country", b"192.0.2.0/24,ZZ,,,"),
             ("noncanonical-ipv6", b"2001:0db8::/32,,,,"),
+            ("noncanonical-ipv6", b"2001:db8:0:0:0:0:0:1,,,,"),
+            ("noncanonical-ipv6", b"2001:DB8::1,,,,"),
+            ("noncanonical-ipv6", b" 2001:db8::1 ,,,,"),
             ("comma-in-locality", b'192.0.2.0/24,IN,,"A,B",'),
         )
         for code, row in cases:
             canonical = b"# comment\r\n" + CANDIDATE + row + b"\r\n"
             needs_repair = b"\xef\xbb\xbf" + canonical.replace(b"\r\n", b"\n").rstrip(b"\n")
             for args, raw in (((), canonical), (("--check",), canonical), ((), needs_repair)):
-                with self.subTest(code=code, args=args, repair=raw == needs_repair):
+                with self.subTest(code=code, row=row, args=args, repair=raw == needs_repair):
                     self.candidate.write_bytes(raw)
                     before = self.candidate.stat()
                     result = self.cli("validate", *args)
@@ -162,6 +165,33 @@ class CliTests(unittest.TestCase):
                     self.assertNotIn(row.decode(), result.stderr)
                     self.assertEqual(self.candidate.read_bytes(), raw)
                     self.assertEqual(self.candidate.stat().st_ino, before.st_ino)
+
+    def test_ipv6_address_and_host_cidr_validate_and_compare(self) -> None:
+        self.managed_checkout()
+        bare = b"2001:db8::1,,,,\r\n"
+        cidr = b"2001:db8::1/128,,,,\r\n"
+        noncanonical = b"2001:DB8::1,,,,\r\n"
+        for raw, history, advisory in (
+            (bare, noncanonical, ""),
+            (cidr, bare, ""),
+            (noncanonical, cidr, "WARNING: noncanonical-ipv6 (line 1)\n"),
+        ):
+            with self.subTest(raw=raw):
+                self.candidate.write_bytes(raw)
+                self.base.write_bytes(history)
+                if not advisory:
+                    for args in ((), ("--check",)):
+                        checked = self.cli("validate", *args)
+                        self.assertEqual(
+                            (checked.returncode, checked.stdout, checked.stderr), (0, SUCCESS, "")
+                        )
+                compared = self.cli("compare", "--base", self.base)
+                self.assertEqual(
+                    (compared.returncode, compared.stdout, compared.stderr),
+                    (0, BYTE_ONLY + advisory + SUCCESS, ""),
+                )
+                self.assertEqual(self.candidate.read_bytes(), raw)
+                self.assertEqual(self.base.read_bytes(), history)
 
     def test_comparison_remains_advisory_for_omitted_fields(self) -> None:
         raw = b"192.0.2.0/24,IN\r\n"

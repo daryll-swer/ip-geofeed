@@ -66,6 +66,7 @@ class RegistrationTests(unittest.TestCase):
         oversized = b"# comment\r\n" * 6 + b"192.0.2.0/24,IN,," + b"x" * 131072 + b",\r\n"
         for raw, env, reason in (
             (ROW[:-2], FORK, "publication-requires-final-crlf"),
+            (ROW + b"2001:DB8::1,,,,\r\n", FORK, "line 2: noncanonical-ipv6"),
             (oversized, FORK, "line 7: record-size-limit"),
             (
                 ROW,

@@ -64,8 +64,10 @@ def _prefix(prefix: str, number: int, seen: set[Network], warnings: Warnings) ->
         raise InputError("duplicate-prefix", line=number)
     if len(seen) >= 500_000:
         raise InputError("row-count-limit")
-    if prefix != str(key) and key.version == 6 and "/" in prefix:
-        warnings.append(("noncanonical-ipv6", number))
+    if key.version == 6:
+        canonical = str(key) if "/" in prefix else str(key.network_address)
+        if prefix != canonical:
+            warnings.append(("noncanonical-ipv6", number))
     return key
 
 
