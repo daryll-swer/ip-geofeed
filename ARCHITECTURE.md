@@ -14,19 +14,26 @@ not Python or YAML.
   ordinary permissions. Repair requires a single writer: the final check
   and atomic replacement are separate operations. Use `validate --check`
   when an editor or automation may be writing the same file.
-- [feed/records.py](src/ip_geofeed/feed/records.py) decodes UTF-8, comments,
-  CSV fields and canonical networks. [feed/parser.py](src/ip_geofeed/feed/parser.py)
+- [feed/records.py](src/ip_geofeed/feed/records.py) decodes UTF-8, comments
+  and CSV fields. The [network parser](src/ip_geofeed/domain/networks.py)
+  gives a single address and its host CIDR the same key for duplicate
+  detection and comparison. Check IPv6 spelling against the corresponding
+  address or network text: both `2001:db8::1` and `2001:db8::1/128` are
+  valid individually. Noncanonical spelling produces a warning, not an edit.
+- [feed/parser.py](src/ip_geofeed/feed/parser.py)
   checks ISO membership via pinned pycountry. City and postal fields are
   text, not coordinates. Limits include 20 MiB of input, 128 Ki characters
   per record and 1,024 candidate prefixes. The separate limited secret scan
   rejects checkout files over 8 MiB.
 - [feed/comparison.py](src/ip_geofeed/feed/comparison.py) owns publication
-  policy. Local repair handles a leading BOM, LF and an absent final CRLF
-  only. It validates the entire result before writing. Explicit paths,
+  policy. Both validation modes and registration preflight reject warnings.
+  Local repair handles a leading BOM, LF or mixed line endings and an absent
+  final CRLF. It validates the entire result before writing. Explicit paths,
   `--check`, CI and a different working directory disable repair.
-  Comparison reads a historical path or a bounded Git blob at a full
-  commit ID. Historical LF, warnings and unavailable history are not
-  confused with acceptance of the publication candidate.
+  `compare` reports candidate warnings without promoting them to errors.
+  It reads a historical path or bounded Git blob at a full commit ID and
+  accepts historical LF and noncanonical spelling. A byte-only difference
+  is distinct from a location change.
 
 [InputError](src/ip_geofeed/domain/common.py) carries a safe code and
 an optional line number. The command decides what the error means.
@@ -93,7 +100,9 @@ for notification semantics.
 
 | Symptom | First check | Offline regression |
 |---|---|---|
+| Bootstrap refuses an existing path | [Inspect the environment before refreshing](README.md#optional-local-tools) | [Bootstrap](tests/unit/test_bootstrap.py) |
 | Format or ISO rejection | Reported line, code and committed bytes | [CLI](tests/acceptance/test_cli.py), [parser](tests/unit/test_feed.py), [file safety](tests/unit/test_input_limits.py) |
+| Duplicate or noncanonical IPv6 | Address spelling versus network identity | [Prefix properties](tests/properties/test_feed_properties.py), [CLI](tests/acceptance/test_cli.py), [registration preflight](tests/acceptance/test_registrations.py) |
 | A fork expects the upstream URL | Default branch, event or local origin | [Identity](tests/unit/test_identity.py) |
 | Missing or conflicting reference | Whole CIDR, record scope and protocol | [Registry](tests/unit/test_registry.py), [properties](tests/properties/test_registry.py) |
 | Timeouts or rejected referrals | Host, public addresses and remaining budget | [Transport](tests/unit/test_transport.py), [retries](tests/unit/test_http_retry.py) |

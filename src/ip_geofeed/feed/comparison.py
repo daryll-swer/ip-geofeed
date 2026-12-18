@@ -23,7 +23,9 @@ _PUBLICATION_HINTS = {
     "omitted-fields": "Expected five CSV fields. Keep commas for intentionally empty fields.",
     "extra-fields-ignored": "Expected five CSV fields. Check for an extra comma or column.",
     "legacy-blank-country": "Use an empty country field instead of ZZ for an unlocated prefix.",
-    "noncanonical-ipv6": "Use a compressed lowercase IPv6 prefix without surrounding spaces.",
+    "noncanonical-ipv6": (
+        "Use a compressed lowercase IPv6 address or CIDR without surrounding spaces."
+    ),
     "comma-in-locality": "Use a city and postal code without embedded commas.",
     "utf8-bom": "Save the file as UTF-8 without a byte order mark.",
     "invalid-utf8": "Save the file as UTF-8 without a byte order mark.",
