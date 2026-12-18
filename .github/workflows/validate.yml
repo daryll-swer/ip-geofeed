@@ -2,15 +2,17 @@ name: Validate geofeed
 
 on:
   push:
-    branches: [main]
+    branches: ['**']
   pull_request:
-    branches: [main]
 
 permissions:
   contents: read
 
 jobs:
   validate:
+    # A skipped job can satisfy a required check. Reserve its name for real validation.
+    name: ${{ (github.base_ref || github.ref_name) == github.event.repository.default_branch && 'validate' || 'not-publishing' }}
+    if: (github.base_ref || github.ref_name) == github.event.repository.default_branch
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -28,7 +30,7 @@ jobs:
       - name: Bootstrap pinned dependencies and tools
         run: ./geofeed bootstrap
 
-      - name: Validate candidate and policy
+      - name: Validate committed CSV bytes
         run: ./geofeed validate --check
 
       - name: Compare with the previous publication

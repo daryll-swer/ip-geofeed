@@ -1,4 +1,4 @@
-"""Interpret HTTP Retry-After without depending on either client's retry policy."""
+"""Interpret HTTP Retry-After independently of the retry policy."""
 
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ def parse_retry_after(value: str | None, wall: float) -> RetryAfter:
 
     match = next((m for pattern in _HTTP_DATES if (m := pattern.fullmatch(value))), None)
     if match is None:
-        # The wire reader joins repeated fields; none of these grammars accept a list.
+        # Retry-After accepts a single delay or date, never a list.
         return "malformed"
     year = int(match["year"])
     month = _MONTHS.index(match["month"]) + 1

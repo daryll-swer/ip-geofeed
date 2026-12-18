@@ -5,7 +5,6 @@ from datetime import UTC, datetime
 from email.utils import formatdate
 from unittest.mock import MagicMock, Mock, patch
 
-from ip_geofeed.github.client import ApiError, GitHubAPI, Operation
 from ip_geofeed.networking.deadlines import Clock, Deadline, FetchError
 from ip_geofeed.networking.protocol import parse_retry_after
 from ip_geofeed.networking.transport import Transport
@@ -268,15 +267,15 @@ class TransportTests(unittest.TestCase):
         self.assertEqual((connect.call_count, timer.tick), (2, 0.002))
         sleep.assert_not_called()
 
-    def test_clients_share_wire_retry_after_parsing_but_not_malformed_policy(self) -> None:
-        for fields, public_tick, github_tick in (
-            (b"Retry-After: 7\r\n", 7, 7),
-            (b"Retry-After: Sat, 21 Nov 2026 16:00:07 GMT\r\n", 7, 7),
-            (b"Retry-After: Saturday, 21-Nov-26 16:00:07 GMT\r\n", 7, 7),
-            (b"Retry-After: Sat Nov 21 16:00:07 2026\r\n", 7, 7),
-            (b"Retry-After: 2\r\nRetry-After: 3\r\n", 1, None),
-            (b"Retry-After: \r\n", 1, None),
-            (b"", 1, 60),
+    def test_wire_retry_after_uses_local_backoff_for_missing_or_malformed_values(self) -> None:
+        for fields, expected in (
+            (b"Retry-After: 7\r\n", 7),
+            (b"Retry-After: Sat, 21 Nov 2026 16:00:07 GMT\r\n", 7),
+            (b"Retry-After: Saturday, 21-Nov-26 16:00:07 GMT\r\n", 7),
+            (b"Retry-After: Sat Nov 21 16:00:07 2026\r\n", 7),
+            (b"Retry-After: 2\r\nRetry-After: 3\r\n", 1),
+            (b"Retry-After: \r\n", 1),
+            (b"", 1),
         ):
             with self.subTest(fields=fields):
                 raw = b"HTTP/1.1 429 Busy\r\n" + fields + b"\r\n"
@@ -285,60 +284,7 @@ class TransportTests(unittest.TestCase):
                 feed = feed_wire()
                 with patch("ip_geofeed.networking.transport.dial", side_effect=[public, feed]):
                     self.assertEqual(Transport().get(A_FEED, timer.deadline).body, FEED)
-                self.assertEqual(timer.tick, public_tick)
-                self.assertNotIn(b"Authorization:", public.sendall.call_args.args[0])
-
-                timer = Timer(120)
-                auth = http_wire(raw)
-                api = GitHubAPI(Transport(), "synthetic", timer.deadline, Mock())
-                with patch(
-                    "ip_geofeed.networking.transport.dial", side_effect=[auth, feed_wire()]
-                ) as connect:
-                    if github_tick is None:
-                        with self.assertRaisesRegex(ApiError, "github-backoff-budget-exceeded"):
-                            api.get(Operation.RUN, "/repos/a/b/actions/runs/1")
-                        self.assertEqual((connect.call_count, timer.tick), (1, 0))
-                    else:
-                        reply = api.get(Operation.RUN, "/repos/a/b/actions/runs/1")
-                        self.assertEqual((reply.receipt.attempt, timer.tick), (2, github_tick))
-                self.assertEqual(
-                    {call.args[0] for call in connect.call_args_list}, {"api.github.com"}
-                )
-                self.assertIn(
-                    b"Authorization: Bearer synthetic\r\n", auth.sendall.call_args.args[0]
-                )
-
-    def test_public_cooldown_does_not_affect_github_or_replay_a_write(self) -> None:
-        timer = Timer(120)
-        client = Transport()
-        path = "/repos/a/b/issues"
-        auth = GitHubAPI(client, "synthetic", timer.deadline, Mock())
-        public = redirect_wire("https://external.example/", retry_after=("600",))
-        redirect = redirect_wire("https://external.example/", retry_after=("600",))
-        write = http_wire(b"HTTP/1.1 503 Busy\r\nRetry-After: 600\r\n\r\n")
-        independent = feed_wire()
-        with patch(
-            "ip_geofeed.networking.transport.dial",
-            side_effect=[public, redirect, write, independent],
-        ) as connect:
-            with self.assertRaisesRegex(FetchError, "http-retry-after-budget-exceeded"):
-                client.get("https://api.github.com" + path, timer.deadline)
-            with self.assertRaisesRegex(ApiError, "status=302 attempt=1 throttle=none"):
-                auth.get(Operation.ISSUE, path)
-            with self.assertRaisesRegex(
-                ApiError, "status=503 attempt=1 throttle=retry-after"
-            ) as err:
-                auth.write(Operation.PATCH, path, {"title": "fixture"})
-            self.assertTrue(err.exception.ambiguous)
-            self.assertEqual(
-                client.get("https://api.github.com/elsewhere", timer.deadline).body, FEED
-            )
-        self.assertEqual(timer.tick, 0)
-        self.assertEqual([call.args[0] for call in connect.call_args_list], ["api.github.com"] * 4)
-        write.sendall.assert_called_once()
-        self.assertIn(b"Authorization: Bearer synthetic\r\n", write.sendall.call_args.args[0])
-        for sock in (public, independent):
-            self.assertNotIn(b"Authorization:", sock.sendall.call_args.args[0])
+                self.assertEqual(timer.tick, expected)
 
     def test_retry_after_parser_distinguishes_invalid_missing_and_unaffordable(self) -> None:
         wall = Timer().clock.wall()

@@ -14,11 +14,10 @@ from ip_geofeed.domain.common import BODY_LIMIT
 
 CLI = Path(__file__).resolve().parents[2] / "geofeed"
 CANDIDATE = b"8.8.8.0/24,US,US-CA,Current,0007\r\n"
-SUCCESS = "OK: validated 1 geofeed prefixes and policy\n"
+SUCCESS = "OK: validated 1 geofeed prefixes\n"
 BYTE_ONLY = "NOTE: historical comparison found byte-only differences (no location changes)\n"
 REVISION = "a" * 40
 GIT_COMMAND = ["--no-lazy-fetch", "--no-replace-objects", "cat-file"]
-POLICY = b'{"version":1,"delegations":[],"https_ports":[]}'
 
 
 class CliTests(unittest.TestCase):
@@ -55,7 +54,6 @@ class CliTests(unittest.TestCase):
         shutil.copytree(CLI.parent / "src", self.work / "src", symlinks=True)
         shutil.copy(CLI.parent / ".python-version", self.work)
         (self.work / ".tooling").symlink_to(CLI.parent / ".tooling", target_is_directory=True)
-        (self.work / "geofeed-policy.json").write_bytes(POLICY)
 
     def test_local_repair_preserves_records_and_leaves_clean_file_untouched(self) -> None:
         self.managed_checkout()
@@ -115,7 +113,6 @@ class CliTests(unittest.TestCase):
         self.managed_checkout()
         self.assert_read_only_validation("--check")
         self.assert_read_only_validation("geofeed.csv")
-        self.assert_read_only_validation("--policy", "geofeed-policy.json")
         for variable in ("CI", "GITHUB_ACTIONS"):
             for value in ("true", ""):
                 self.assert_read_only_validation(env={variable: value})
@@ -193,7 +190,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(self.candidate.read_bytes(), raw)
         self.assertEqual(self.base.read_bytes(), history)
 
-    def test_invalid_data_or_policy_never_causes_a_partial_rewrite(self) -> None:
+    def test_invalid_data_never_causes_a_partial_rewrite(self) -> None:
         self.managed_checkout()
         invalid_inputs = (
             b"\xef\xbb\xbf\xef\xbb\xbf" + CANDIDATE,
@@ -209,10 +206,6 @@ class CliTests(unittest.TestCase):
                 self.candidate.write_bytes(raw)
                 self.assertEqual(self.cli("validate").returncode, 1)
                 self.assertEqual(self.candidate.read_bytes(), raw)
-        (self.work / "geofeed-policy.json").write_bytes(b"{}")
-        self.candidate.write_bytes(CANDIDATE[:-2])
-        self.assertEqual(self.cli("validate").returncode, 1)
-        self.assertEqual(self.candidate.read_bytes(), CANDIDATE[:-2])
 
     def test_bare_validation_does_not_replace_linked_files(self) -> None:
         self.managed_checkout()
@@ -237,28 +230,13 @@ class CliTests(unittest.TestCase):
         object_type: str = "commit",
         feed_type: str = "blob",
         blob_status: int = 0,
-        policy: bytes | None = None,
     ) -> dict[str, str]:
         git = self.work / "git"
         fixture = self.work / "git-object"
         fixture.write_bytes(content)
-        policy_fixture = self.work / "git-policy"
-        if policy is None:
-            policy_fixture.unlink(missing_ok=True)
-        else:
-            policy_fixture.write_bytes(policy)
         git.write_text(
             "#!/bin/sh\n"
             f'printf "%s\\n" "$@" >> {shlex.quote(str(self.log))}\n'
-            'case "$5" in *:geofeed-policy.json)\n'
-            f"    test -f {shlex.quote(str(policy_fixture))} || exit 3\n"
-            '    case "$4" in\n'
-            f'        -s) printf "%s\\n" {len(policy) if policy is not None else 0} ;;\n'
-            "        -t) printf 'blob\\n' ;;\n"
-            f"        blob) /bin/cat {shlex.quote(str(policy_fixture))} ;;\n"
-            "        *) exit 91 ;;\n"
-            "    esac; exit ;;\n"
-            "esac\n"
             'case "$4" in\n'
             '    -t) case "$5" in\n'
             f'        *:geofeed.csv) printf "%s\\n" {shlex.quote(feed_type)} ;;\n'
@@ -307,18 +285,12 @@ class CliTests(unittest.TestCase):
             handle.truncate(BODY_LIMIT + 1)
         self.assert_unavailable(self.cli("compare", "--base", self.base), "input-size-limit")
 
-    def test_invalid_candidate_and_policy_fail_before_git_lookup(self) -> None:
+    def test_invalid_candidate_fails_before_git_lookup(self) -> None:
         env = self.fake_git(len(CANDIDATE), CANDIDATE)
         self.candidate.write_bytes(CANDIDATE.replace(b"\r\n", b"\n"))
         result = self.cli("compare", f"--base-revision={REVISION}", env=env)
         self.assertEqual((result.returncode, result.stdout), (1, ""))
         self.assertEqual(result.stderr, "ERROR: publication-requires-crlf\n")
-        self.candidate.write_bytes(CANDIDATE)
-        policy = self.work / "invalid policy.json"
-        policy.write_text("{}", encoding="utf-8")
-        result = self.cli("compare", "--policy", policy, f"--base-revision={REVISION}", env=env)
-        self.assertEqual((result.returncode, result.stdout), (1, ""))
-        self.assertEqual(result.stderr, "ERROR: invalid-policy\n")
         self.assertFalse(self.log.exists())
 
     def test_identical_history_produces_no_diff(self) -> None:
@@ -334,9 +306,7 @@ class CliTests(unittest.TestCase):
                 self.base.write_bytes(b"# Historical comment\n" + b"\n".join(ordering) + b"\n")
                 result = self.cli("compare", "--base", self.base)
                 self.assertEqual((result.returncode, result.stderr), (0, ""))
-                self.assertEqual(
-                    result.stdout, BYTE_ONLY + "OK: validated 3 geofeed prefixes and policy\n"
-                )
+                self.assertEqual(result.stdout, BYTE_ONLY + "OK: validated 3 geofeed prefixes\n")
 
     def test_location_changes_keep_sorted_before_after_json(self) -> None:
         self.candidate.write_bytes(CANDIDATE + b"9.9.9.0/24,,,,\r\n")
@@ -344,7 +314,7 @@ class CliTests(unittest.TestCase):
         result = self.cli("compare", "--base", self.base)
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         lines = result.stdout.splitlines()
-        self.assertEqual(lines[-1], "OK: validated 2 geofeed prefixes and policy")
+        self.assertEqual(lines[-1], "OK: validated 2 geofeed prefixes")
         self.assertEqual(
             [json.loads(line) for line in lines[:-1]],
             [

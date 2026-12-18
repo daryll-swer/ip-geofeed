@@ -12,9 +12,7 @@ from ip_geofeed.networking.deadlines import Deadline, FetchError
 HEADER_LIMIT = 65536
 MAX_INTERIM_RESPONSES = 8
 TOKEN = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
-SINGLE_HEADERS = frozenset(
-    {"location", "transfer-encoding", "content-length", "content-encoding", "etag", "last-modified"}
-)
+SINGLE_HEADERS = frozenset({"location", "transfer-encoding", "content-length", "content-encoding"})
 
 
 class Reader:
@@ -75,19 +73,15 @@ def read_status(reader: Reader, budget: HeaderBudget | None = None) -> int:
 
 
 class AmbiguousHeader(FetchError):
-    """Retain only cooldown fields from a complete but otherwise unusable head."""
+    """Retain Retry-After from a complete but otherwise unusable head."""
 
     def __init__(self, fields: dict[str, str]) -> None:
         super().__init__("ambiguous-http-header")
-        self.cooldown: dict[str, str] = {
-            key: fields[key]
-            for key in ("retry-after", "x-ratelimit-remaining", "x-ratelimit-reset")
-            if key in fields
-        }
+        self.retry_after = fields.get("retry-after")
 
 
 def headers(reader: Reader, budget: HeaderBudget | None = None) -> dict[str, str]:
-    """Parse bounded fields and reject repeated framing or validator headers."""
+    """Parse bounded fields and reject repeated framing or redirect headers."""
     budget = budget or HeaderBudget()
     result: dict[str, str] = {}
     ambiguous = False

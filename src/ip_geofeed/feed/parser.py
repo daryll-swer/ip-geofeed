@@ -1,7 +1,7 @@
-"""Pure parsing of managed and independent feed bytes."""
+"""Parse current and historical geofeed bytes."""
 
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 
@@ -51,18 +51,16 @@ def _location(location: Location, number: int, warnings: Warnings) -> Location:
     return country, region, city, postal
 
 
-def parse_feed(raw: bytes, *, own: bool, check_budget: Callable[[], float] | None = None) -> Feed:
+def parse_feed(raw: bytes, *, own: bool) -> Feed:
     """Parse bytes; managed feeds require CRLF and a budget callback may stop parsing."""
     rows: dict[Network, Location] = {}
     warnings: Warnings = []
-    for number, key, location in feed_records(
-        raw, own=own, warnings=warnings, check_budget=check_budget
-    ):
+    for number, key, location in feed_records(raw, own=own, warnings=warnings):
         rows[key] = _location(location, number, warnings)
     return Feed(rows, tuple(warnings))
 
 
 def admit_candidate(feed: Feed) -> None:
-    """Bound live lookups without limiting historical or remote feeds."""
+    """Bound registration lookups without limiting historical comparisons."""
     if len(feed.rows) > CANDIDATE_LIMIT:
         raise InputError("candidate-scope-limit", severity="incomplete")

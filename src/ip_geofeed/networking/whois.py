@@ -1,25 +1,30 @@
-"""Single bounded exchanges with the fixed APNIC WHOIS service."""
+"""Single bounded WHOIS exchanges with the five RIR services."""
 
 import re
 
 from ip_geofeed.networking.addresses import dial, recv_bounded
 from ip_geofeed.networking.deadlines import Deadline, FetchError
 
-WHOIS_HOST = "whois.apnic.net"
+_WHOIS_HOSTS = frozenset(
+    {"whois.apnic.net", "whois.arin.net", "whois.ripe.net", "whois.afrinic.net", "whois.lacnic.net"}
+)
 WHOIS_LIMIT = 4 * 1024 * 1024
 
 
 def encode_query(query: str) -> bytes:
     """Validate and encode one WHOIS query without accepting control characters."""
-    if not re.fullmatch(r"[-A-Za-z0-9 .,:/]{1,160}", query):
+    # ARIN uses + for details. Only the encoder may supply the final CRLF.
+    if not re.fullmatch(r"[-A-Za-z0-9 .,:/+]{1,160}", query):
         raise FetchError("invalid-whois-query")
     return (query + "\r\n").encode("ascii")
 
 
-def query_apnic(request: bytes, deadline: Deadline) -> str:
-    """Send a validated WHOIS request and read the bounded reply to EOF."""
+def query_registry(host: str, request: bytes, deadline: Deadline) -> str:
+    """Send a validated query to a fixed RIR and read the bounded reply to EOF."""
+    if host not in _WHOIS_HOSTS:
+        raise FetchError("unapproved-whois-host")
     try:
-        with dial(WHOIS_HOST, 43, deadline, None) as sock:
+        with dial(host, 43, deadline, None) as sock:
             sock.settimeout(deadline.remaining())
             sock.sendall(request)
             data = bytearray()

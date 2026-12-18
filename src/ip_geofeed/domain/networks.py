@@ -69,12 +69,6 @@ class Span:
             self.version == other.version and self.first <= other.first <= other.last <= self.last
         )
 
-    def overlaps(self, other: Span) -> bool:
-        """Check for a shared address in the same family."""
-        return (
-            self.version == other.version and self.first <= other.last and other.first <= self.last
-        )
-
     def blocks(self) -> list[Network]:
         """Return the minimal CIDR cover of the span."""
         # Keep both endpoints in the same family, even for small IPv6 integers.

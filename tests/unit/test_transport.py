@@ -8,19 +8,19 @@ import unittest
 from collections.abc import Callable
 from unittest.mock import MagicMock, Mock, call, patch
 
-from ip_geofeed.github.client import ApiError, GitHubAPI, Operation
 from ip_geofeed.networking.addresses import dial, resolve, url_target
 from ip_geofeed.networking.deadlines import Clock, Deadline, FetchError
 from ip_geofeed.networking.http import Reader, headers, read_body
-from ip_geofeed.networking.transport import GITHUB_TOKEN_LIMIT, GitHubWireError, Response, Transport
-from tests.support.fixtures import (
-    Timer,
-)
+from ip_geofeed.networking.transport import Response, Transport
+from tests.support.fixtures import Timer
 from tests.support.http import A_FEED, B_FEED, FEED, Wire, feed_wire, http_wire, redirect_wire
 
-REVISION = "a" * 40
 MALFORMED_LOCATION = "https://[bad-ipv6/diagnostic-marker"
 EMPTY_AUTHORITY = "https:///moved"
+_DIAL = "ip_geofeed.networking.transport.dial"
+_WHOIS_DIAL = "ip_geofeed.networking.whois.dial"
+_A_RDAP = "https://first.example/rdap/ip/192.0.2.0/24"
+_B_RDAP = "https://second.example/rdap/ip/192.0.2.0/24"
 
 
 class DialFallbackTests(unittest.TestCase):
@@ -42,7 +42,9 @@ class DialFallbackTests(unittest.TestCase):
         wire.recv.side_effect = [b"% APNIC\n", b""]
         self.constructor.side_effect = [OSError(errno.EAFNOSUPPORT, "unsupported family"), wire]
 
-        self.assertEqual(Transport().whois("8.8.8.0/24", Timer().deadline), "% APNIC\n")
+        self.assertEqual(
+            Transport().whois("whois.apnic.net", "8.8.8.0/24", Timer().deadline), "% APNIC\n"
+        )
 
         self.resolver.assert_called_once_with(
             "whois.apnic.net.", 43, socket.AF_UNSPEC, socket.SOCK_STREAM, socket.IPPROTO_TCP
@@ -123,9 +125,7 @@ class DialFallbackTests(unittest.TestCase):
 
 
 class TransportTests(unittest.TestCase):
-    def test_informational_responses_are_not_the_public_or_authenticated_final_response(
-        self,
-    ) -> None:
+    def test_informational_responses_are_not_the_final_response(self) -> None:
         early = b"HTTP/1.1 103 Early Hints\r\nLink: </preview>\r\nRetry-After: 999\r\n\r\n"
         control = b"HTTP/1.1 100 Continue\r\n\r\n"
         final = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
@@ -136,17 +136,9 @@ class TransportTests(unittest.TestCase):
                 wire.recv.side_effect = [interim + final[:5], final[5:]]
                 client = Transport()
                 with patch("ip_geofeed.networking.transport.dial", return_value=wire):
-                    public = client.get(A_FEED, Timer().deadline)
+                    response = client.get(A_FEED, Timer().deadline)
                     self.assertEqual(
-                        (public.status, public.headers, public.body),
-                        (200, {"content-length": "2"}, b"ok"),
-                    )
-                    wire.recv.side_effect = [interim + final]
-                    authenticated = client.github_exchange(
-                        "/repos/a/b/issues", Timer().deadline, "synthetic"
-                    )
-                    self.assertEqual(
-                        (authenticated.status, authenticated.headers, authenticated.body),
+                        (response.status, response.headers, response.body),
                         (200, {"content-length": "2"}, b"ok"),
                     )
 
@@ -179,31 +171,6 @@ class TransportTests(unittest.TestCase):
                     else:
                         with self.assertRaisesRegex(FetchError, limit):
                             client.get(A_FEED, timer.deadline)
-                sock.sendall.assert_called_once()
-
-    def test_github_write_attributes_a_partial_reply_only_to_a_final_status(self) -> None:
-        early = b"HTTP/1.1 103 Early Hints\r\nRetry-After: 7200\r\n\r\n"
-        for final, status, ambiguous in (
-            (b"", None, True),
-            (b"HTTP/1.1 101 Switching Protocols\r\n\r\n", None, True),
-            (b"HTTP/1.1 429 Too Many Requests\r\nBad header\r\n", 429, False),
-            (b"HTTP/1.1 503 Busy\r\nBad header\r\n", 503, True),
-        ):
-            with self.subTest(status=status, ambiguous=ambiguous):
-                sock = http_wire(b"")
-                sock.recv.side_effect = [early + final, b""]
-                api = GitHubAPI(Transport(), "synthetic", Timer().deadline)
-                with (
-                    patch("ip_geofeed.networking.transport.dial", return_value=sock) as connect,
-                    self.assertRaises(ApiError) as error,
-                ):
-                    api.write(Operation.PATCH, "/repos/a/b/issues", {"title": "fixture"})
-                self.assertEqual(error.exception.receipt.status, status)
-                self.assertEqual(error.exception.ambiguous, ambiguous)
-                self.assertEqual(
-                    error.exception.receipt.throttle, "secondary" if status == 429 else "none"
-                )
-                connect.assert_called_once()
                 sock.sendall.assert_called_once()
 
     def test_url_target_rejects_insecure_urls_credentials_and_special_ranges(self) -> None:
@@ -323,36 +290,6 @@ class TransportTests(unittest.TestCase):
                 worker.join(1)
                 self.assertFalse(worker.is_alive())
 
-    def test_redirect_validates_every_hop_and_never_forwards_foreign_validators(self) -> None:
-        client = Transport()
-        start = "https://example.org/start"
-        with patch.object(
-            client,
-            "_exchange",
-            side_effect=[
-                Response(302, b"", {"location": "https://another.example/feed"}, start),
-                Response(200, b"new", {}, "https://another.example/feed"),
-            ],
-        ) as request:
-            self.assertEqual(client.get(start, Timer().deadline, fresh=True).body, b"new")
-            self.assertEqual(
-                [call.args[3] for call in request.call_args_list],
-                [{"Cache-Control": "no-cache"}] * 2,
-            )
-        for redirect, code in (
-            ("https://[::1]/", "non-public-address"),
-            ("/start", "redirect-cycle"),
-            ("http://another.example/feed", "unsafe-https-url"),
-        ):
-            with patch.object(
-                client,
-                "_exchange",
-                return_value=Response(302, b"", {"location": redirect}, start),
-            ) as request:
-                with self.subTest(redirect=redirect), self.assertRaisesRegex(FetchError, code):
-                    client.get(start, Timer().deadline, fresh=True)
-                request.assert_called_once()
-
     def test_invalid_ipv6_location_is_permanent_but_fixed_redirect_has_priority(self) -> None:
         for location, fixed, code in (
             (MALFORMED_LOCATION, False, "unsafe-https-url"),
@@ -382,6 +319,7 @@ class TransportTests(unittest.TestCase):
     ) -> None:
         for location, code in (
             (B_FEED, "redirect-cycle"),
+            ("/other", "unapproved-https-url"),
             ("https://[::1]/", "non-public-address"),
             (MALFORMED_LOCATION, "unsafe-https-url"),
         ):
@@ -398,7 +336,7 @@ class TransportTests(unittest.TestCase):
                     ],
                 ) as connect:
                     with self.assertRaisesRegex(FetchError, f"^{code}$"):
-                        client.get(A_FEED, timer.deadline)
+                        client.get(A_FEED, timer.deadline, allowed_urls=frozenset({A_FEED, B_FEED}))
                     self.assertEqual((connect.call_count, timer.tick), (2, 0))
                     timer.sleep(60)
                     for url in (A_FEED, B_FEED):
@@ -457,14 +395,80 @@ class TransportTests(unittest.TestCase):
             )
             self.assertTrue(wire.sendall.call_args.args[0].startswith(b"GET /moved HTTP/1.1\r\n"))
 
-    def test_conditional_hit_and_transient_retry_budget(self) -> None:
+    def test_allowlist_rejects_unapproved_initial_urls_before_waiting_or_dial(self) -> None:
+        allowed = frozenset({_A_RDAP})
+        for url, allowed_urls in (
+            (_A_RDAP, frozenset()),
+            (_B_RDAP, allowed),
+            ("https://first.example.other.example/rdap/ip/192.0.2.0/24", allowed),
+            ("https://first.example/synthetic-feed.csv", allowed),
+            (_A_RDAP + "?extra=1", allowed),
+        ):
+            with self.subTest(url=url, allowed_urls=allowed_urls), patch(_DIAL) as connect:
+                timer = Timer()
+                with self.assertRaisesRegex(FetchError, "^unapproved-https-url$") as caught:
+                    Transport().get(url, timer.deadline, allowed_urls=allowed_urls)
+                self.assertFalse(caught.exception.transient)
+                self.assertEqual(timer.tick, 0)
+                connect.assert_not_called()
+
+    def test_allowlist_rejects_same_host_path_and_query_redirects_without_waiting(self) -> None:
+        for location in ("/synthetic-feed.csv", "?extra=1"):
+            with (
+                self.subTest(location=location),
+                patch(_DIAL, side_effect=[redirect_wire(location, retry_after=("10",))]) as connect,
+            ):
+                timer = Timer()
+                with self.assertRaisesRegex(FetchError, "^unapproved-https-url$") as caught:
+                    Transport().get(_A_RDAP, timer.deadline, allowed_urls=frozenset({_A_RDAP}))
+                self.assertFalse(caught.exception.transient)
+                self.assertEqual(timer.tick, 0)
+                connect.assert_called_once()
+
+    def test_allowlist_checks_each_rdap_redirect_and_respects_fixed_mode(self) -> None:
+        approved = "https://SECOND.example:443/rdap/ip/192.0.2.0/24"
+        allowed = frozenset({_A_RDAP, _B_RDAP})
+        client = Transport()
+        with patch(_DIAL, return_value=redirect_wire(approved)) as connect:
+            with self.assertRaisesRegex(FetchError, "^redirect-not-allowed$"):
+                client.get(_A_RDAP, Timer().deadline, fixed=True, allowed_urls=allowed)
+            connect.assert_called_once()
+
+        body = (
+            b'{"rdapConformance":["rdap_level_0"],"objectClassName":"ip network",'
+            b'"startAddress":"192.0.2.0","endAddress":"192.0.2.255","ipVersion":"v4"}'
+        )
+        with patch(_DIAL, side_effect=[redirect_wire(approved), feed_wire(body)]) as connect:
+            result = client.get(_A_RDAP, Timer().deadline, allowed_urls=allowed)
+            self.assertEqual((result.url, result.body), (_B_RDAP, body))
+            self.assertEqual(
+                [attempt.args[:2] for attempt in connect.call_args_list],
+                [("first.example", 443), ("second.example", 443)],
+            )
+
+        for location, code in (
+            ("/rdap/ip/192.0.2.0/25", "unapproved-https-url"),
+            ("//second.example.other.example/rdap/ip/192.0.2.0/24", "unapproved-https-url"),
+            ("https://second.example:8443/rdap/ip/192.0.2.0/24", "unapproved-https-port"),
+            ("http://second.example/rdap/ip/192.0.2.0/24", "unsafe-https-url"),
+        ):
+            pending = [redirect_wire(approved), redirect_wire(location)]
+            with self.subTest(location=location), patch(_DIAL, side_effect=pending) as connect:
+                with self.assertRaisesRegex(FetchError, f"^{code}$"):
+                    client.get(_A_RDAP, Timer().deadline, allowed_urls=allowed)
+                self.assertEqual(
+                    [attempt.args[0] for attempt in connect.call_args_list],
+                    ["first.example", "second.example"],
+                )
+
+    def test_unsolicited_not_modified_and_transient_retry_budget(self) -> None:
         client = Transport()
         url = "https://example.org/"
         with (
             patch.object(client, "_exchange", return_value=Response(304, b"", {}, url)) as request,
             self.assertRaisesRegex(FetchError, "^unexpected-not-modified$"),
         ):
-            client.get(url, Timer().deadline, fresh=True)
+            client.get(url, Timer().deadline)
         request.assert_called_once()
         timer = Timer()
         with patch.object(
@@ -476,7 +480,7 @@ class TransportTests(unittest.TestCase):
                 Response(200, b"\r\n", {}, url),
             ],
         ) as request:
-            self.assertEqual(client.get(url, timer.deadline, fresh=True).body, b"\r\n")
+            self.assertEqual(client.get(url, timer.deadline).body, b"\r\n")
             self.assertEqual(request.call_count, 3)
             self.assertEqual(timer.tick, 3)
 
@@ -517,29 +521,61 @@ class TransportTests(unittest.TestCase):
                 sock.return_value.close.assert_called_once()
                 sock.return_value.sendall.assert_not_called()
 
-    def test_whois_uses_only_apnic_and_bounds_query_and_exchange(self) -> None:
+    def test_whois_uses_the_five_fixed_rirs_without_following_referrals(self) -> None:
+        referral = b"ReferralServer: whois://referral.example:43\r\n"
         client = Transport()
-        timer = Timer()
-        with patch("ip_geofeed.networking.whois.dial") as connect:
-            with self.assertRaisesRegex(FetchError, "invalid-whois-query"):
-                client.whois("example\r\nsecond-query", timer.deadline)
+        for host in (
+            "whois.apnic.net",
+            "whois.arin.net",
+            "whois.ripe.net",
+            "whois.afrinic.net",
+            "whois.lacnic.net",
+        ):
+            with self.subTest(host=host), patch(_WHOIS_DIAL) as connect:
+                wire = connect.return_value.__enter__.return_value
+                wire.recv.side_effect = [b"% registry\n", referral, b""]
+                self.assertEqual(
+                    client.whois(host, "8.8.8.0/24", Timer().deadline),
+                    (b"% registry\n" + referral).decode("ascii"),
+                )
+                connect.assert_called_once()
+                selected, port, attempt, context = connect.call_args.args
+                self.assertEqual((selected, port, attempt.end, context), (host, 43, 120, None))
+                wire.sendall.assert_called_once_with(b"8.8.8.0/24\r\n")
+
+    def test_whois_rejects_unapproved_hosts_and_query_injection_before_dial(self) -> None:
+        client = Transport()
+        with patch(_WHOIS_DIAL) as connect:
+            for host in ("referral.example", "whois.apnic.net:43", "whois.arin.net.other.example"):
+                with (
+                    self.subTest(host=host),
+                    self.assertRaisesRegex(FetchError, "^unapproved-whois-host$"),
+                ):
+                    client.whois(host, "8.8.8.0/24", Timer().deadline)
+            with self.assertRaisesRegex(FetchError, "^invalid-whois-query$"):
+                client.whois("whois.apnic.net", "example\r\nsecond-query", Timer().deadline)
             connect.assert_not_called()
-            wire = connect.return_value.__enter__.return_value
-            wire.recv.side_effect = [b"% APNIC\n", b"test", b""]
-            self.assertEqual(
-                client.whois("-L -r -T inetnum 8.8.8.0/24", timer.deadline), "% APNIC\ntest"
-            )
-            host, port, attempt, context = connect.call_args.args
-            self.assertEqual((host, port, attempt.end, context), ("whois.apnic.net", 43, 120, None))
-            wire.sendall.assert_called_once_with(b"-L -r -T inetnum 8.8.8.0/24\r\n")
+
+    def test_whois_retries_only_the_selected_rir_within_the_original_budget(self) -> None:
+        host = "whois.lacnic.net"
+        timer = Timer(5)
+        with patch(_WHOIS_DIAL) as connect:
+            connect.return_value.__enter__.return_value.recv.side_effect = [b"% registry\n", b""]
+            connect.side_effect = [TimeoutError, connect.return_value]
+            self.assertEqual(Transport().whois(host, "8.8.8.0/24", timer.deadline), "% registry\n")
+        self.assertEqual(connect.call_count, 2)
+        for request in connect.call_args_list:
+            selected, port, attempt, tls = request.args
+            self.assertEqual((selected, port, attempt.end, tls), (host, 43, 5, None))
+        self.assertEqual(timer.tick, 1)
 
     def test_whois_size_limit_is_permanent(self) -> None:
         client = Transport()
-        with patch("ip_geofeed.networking.whois.dial") as connect:
+        with patch(_WHOIS_DIAL) as connect:
             wire = connect.return_value.__enter__.return_value
             wire.recv.return_value = b"x" * 16384
             with self.assertRaisesRegex(FetchError, "whois-body-limit"):
-                client.whois("8.8.8.0/24", Timer().deadline)
+                client.whois("whois.arin.net", "8.8.8.0/24", Timer().deadline)
             connect.assert_called_once()
 
     def test_headers_and_body_use_absolute_budget_even_with_progress(self) -> None:
@@ -598,123 +634,25 @@ class TransportTests(unittest.TestCase):
                 100,
             )
 
-    def test_authenticated_origin_and_redirect_boundary(self) -> None:
-        client = Transport()
-        with patch.object(client, "_exchange") as request:
-            with self.assertRaisesRegex(FetchError, "invalid-github-api-path"):
-                client.github_exchange("@host.example", Timer().deadline, "token")
-            request.assert_not_called()
-
-    def test_long_authorization_serialises_only_to_github_and_does_not_follow_redirects(
-        self,
-    ) -> None:
-        client = Transport()
-        token = "synthetic." + "a" * (GITHUB_TOKEN_LIMIT - len("synthetic."))
-        wire = MagicMock()
-        wire.__enter__.return_value = wire
-        wire.recv.return_value = (
-            b"HTTP/1.1 302 Found\r\n"
-            b"Location: https://example.org/other\r\nContent-Length: 0\r\n\r\n"
-        )
-        with patch("ip_geofeed.networking.transport.dial", return_value=wire) as connect:
-            result = client.github_exchange("/repos/owner/repo/issues", Timer().deadline, token)
-        self.assertEqual(result.status, 302)
-        connect.assert_called_once()
-        self.assertEqual(connect.call_args.args[:2], ("api.github.com", 443))
-        self.assertIs(connect.call_args.args[3], client.context)
-        sent = wire.sendall.call_args.args[0]
-        self.assertIn(("Authorization: Bearer " + token + "\r\n").encode("ascii"), sent)
-
-    def test_ordinary_main_and_discovered_gets_ignore_ambient_credentials(self) -> None:
+    def test_gets_ignore_ambient_credentials_and_proxies(self) -> None:
         client = Transport()
         env = {
-            "GITHUB_TOKEN": "synthetic-one",
-            "GH_ISSUE_TOKEN": "synthetic-two",
-            "GH_REF_TOKEN": "synthetic-three",
-            "HTTPS_PROXY": "https://test-proxy.example",
+            "HTTPS_PROXY": "https://operator:synthetic@test-proxy.example",
+            "NETRC": "/not-used",
         }
-        for url in (
-            "https://api.github.com/repos/owner/repo/git/ref/heads/main",
-            "https://public.example/geofeed.csv",
-        ):
-            with (
-                self.subTest(url=url),
-                patch.dict(os.environ, env),
-                patch("ip_geofeed.networking.transport.dial") as connect,
-            ):
-                wire = connect.return_value.__enter__.return_value
-                wire.recv.return_value = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"
-                self.assertEqual(client.get(url, Timer().deadline).body, b"{}")
-                sent = wire.sendall.call_args.args[0]
-                self.assertNotIn(b"Authorization", sent)
-                self.assertNotIn(b"synthetic", sent)
-                self.assertEqual(connect.call_args.args[0], url_target(url).host)
-
-    def test_authenticated_ref_response_cap_applies_before_body_read(self) -> None:
-        client = Transport()
-        with patch("ip_geofeed.networking.transport.dial") as connect:
-            wire = connect.return_value.__enter__.return_value
-            wire.recv.return_value = b"HTTP/1.1 200 OK\r\nContent-Length: 65537\r\n\r\n"
-            with self.assertRaises(GitHubWireError) as caught:
-                client.github_exchange(
-                    "/repos/owner/repo/git/ref/heads/main",
-                    Timer().deadline,
-                    "synthetic",
-                    limit=65536,
-                )
-        self.assertEqual(caught.exception.status, 200)
-        self.assertEqual(caught.exception.code, "transferred-body-limit")
-        wire.recv.assert_called_once()
-        request = wire.sendall.call_args.args[0]
-        self.assertIn(b"Cache-Control: no-cache\r\n", request)
-
-    def test_authenticated_wire_retains_http_status_and_throttle_headers(self) -> None:
-        client = Transport()
-        path = "/repos/owner/repo/issues"
-        with patch("ip_geofeed.networking.transport.dial") as connect:
-            wire = connect.return_value.__enter__.return_value
-            wire.recv.return_value = (
-                b"HTTP/1.1 503 Busy\r\nRetry-After: 7\r\nContent-Length: 0\r\n\r\n"
-            )
-            reply = client.github_exchange(path, Timer().deadline, "synthetic")
-            self.assertEqual((reply.status, reply.headers["retry-after"]), (503, "7"))
-            wire.recv.side_effect = [b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\n{", b""]
-            with self.assertRaises(GitHubWireError) as caught:
-                client.github_exchange(
-                    path, Timer().deadline, "synthetic", method="POST", payload={}
-                )
+        first, second = redirect_wire(B_FEED), feed_wire(b"{}")
+        with patch.dict(os.environ, env), patch(_DIAL, side_effect=[first, second]) as connect:
+            self.assertEqual(client.get(A_FEED, Timer().deadline).body, b"{}")
             self.assertEqual(
-                (caught.exception.code, caught.exception.status), ("truncated-response", 201)
+                [attempt.args[0] for attempt in connect.call_args_list],
+                ["first.example", "second.example"],
             )
-
-    def test_unsafe_authorization_and_oversized_generic_headers_fail_before_dial(self) -> None:
-        client = Transport()
-        budget = Timer().deadline
-        fixture = "synthetic"
-        with patch("ip_geofeed.networking.transport.dial") as connect:
-            for token, code in (
-                ("", "github-token-missing"),
-                ("x" * (GITHUB_TOKEN_LIMIT + 1), "github-token-size-limit"),
-                ("x\ny", "github-token-unsafe-header"),
-                ("x\ty", "github-token-unsafe-header"),
-                ("x y", "github-token-unsafe-header"),
-                ("x\x7f", "github-token-unsafe-header"),
-            ):
-                with self.subTest(code=code), self.assertRaisesRegex(FetchError, code):
-                    client.github_exchange("/repos/owner/repo/issues", budget, token)
-            with self.assertRaisesRegex(FetchError, "invalid-github-api-origin"):
-                client._exchange(
-                    url_target("https://example.org/"), budget, 100, {}, github_token=fixture
-                )
-            with self.assertRaisesRegex(FetchError, "invalid-request-header"):
-                client._exchange(
-                    url_target("https://example.org/"),
-                    budget,
-                    100,
-                    {"aUtHoRiZaTiOn": "Bearer synthetic"},
-                )
-            with self.assertRaisesRegex(FetchError, "invalid-request-header"):
-                client._exchange(
-                    url_target("https://example.org/"), budget, 100, {"If-None-Match": "x" * 1025}
-                )
-            connect.assert_not_called()
+        for host, wire in (("first.example", first), ("second.example", second)):
+            self.assertEqual(
+                wire.sendall.call_args.args[0],
+                (
+                    f"GET /feed HTTP/1.1\r\nHost: {host}\r\n"
+                    "User-Agent: geofeed-check/1.0\r\nConnection: close\r\n"
+                    "Accept-Encoding: gzip\r\n\r\n"
+                ).encode("ascii"),
+            )

@@ -15,12 +15,11 @@ from ip_geofeed.feed.files import (
     read_repair_source,
     read_revision,
     replace_repair_source,
-    require_accepted_inputs,
 )
 
 CLI = Path(__file__).resolve().parents[2] / "geofeed"
 CANDIDATE = b"8.8.8.0/24,US,US-CA,Current,0007\r\n"
-SUCCESS = "OK: validated 1 geofeed prefixes and policy\n"
+SUCCESS = "OK: validated 1 geofeed prefixes\n"
 
 
 class LocalInputTests(unittest.TestCase):
@@ -59,10 +58,6 @@ class LocalInputTests(unittest.TestCase):
     def assert_unavailable_inputs(self, unavailable: Path) -> None:
         cases = (
             (("validate", unavailable), (1, "", "ERROR: local-file-unavailable\n")),
-            (
-                ("validate", self.candidate, "--policy", unavailable),
-                (1, "", "ERROR: policy-unavailable\n"),
-            ),
             (
                 ("compare", self.candidate, "--base", unavailable),
                 (
@@ -199,7 +194,7 @@ class LocalInputTests(unittest.TestCase):
         stage.assert_not_called()
         self.assertEqual(self.candidate.read_bytes(), raw)
 
-    def test_missing_git_keeps_historical_and_accepted_classifications(self) -> None:
+    def test_missing_git_makes_comparison_unavailable(self) -> None:
         revision = "a" * 40
         with (
             patch("ip_geofeed.feed.files.subprocess.run", side_effect=FileNotFoundError) as git,
@@ -207,11 +202,4 @@ class LocalInputTests(unittest.TestCase):
         ):
             read_revision(revision)
         self.assertEqual(base.exception.severity, "incomplete")
-        self.assertEqual(git.call_count, 1)
-        with (
-            patch("ip_geofeed.feed.files.subprocess.run", side_effect=FileNotFoundError) as git,
-            self.assertRaisesRegex(InputError, "^accepted-feed-unavailable$") as accepted,
-        ):
-            require_accepted_inputs(revision, b"", b"")
-        self.assertEqual(accepted.exception.severity, "incomplete")
         self.assertEqual(git.call_count, 1)

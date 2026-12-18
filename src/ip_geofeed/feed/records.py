@@ -4,7 +4,7 @@ import csv
 import io
 import re
 import unicodedata
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 
 from ip_geofeed.domain.common import BODY_LIMIT, InputError
 from ip_geofeed.domain.networks import Network, network
@@ -70,7 +70,7 @@ def _prefix(prefix: str, number: int, seen: set[Network], warnings: Warnings) ->
 
 
 def feed_records(
-    raw: bytes, *, own: bool, warnings: Warnings, check_budget: Callable[[], float] | None = None
+    raw: bytes, *, own: bool, warnings: Warnings
 ) -> Iterator[tuple[int, Network, tuple[str, str, str, str]]]:
     """Yield checked records with distinct canonical prefixes and raw geography fields."""
     content, lf_only = _decode(raw, own)
@@ -78,8 +78,6 @@ def feed_records(
         warnings.append(("lf-line-ending", 0))
     seen: set[Network] = set()
     for number, physical in enumerate(io.StringIO(content, newline="\n"), 1):
-        if check_budget is not None and number % 128 == 1:
-            check_budget()
         line = physical.removesuffix("\n").removesuffix("\r")
         value = line.partition("#")[0]
         if not value.strip():
@@ -90,5 +88,3 @@ def feed_records(
         yield number, key, (country, region, city, postal)
     if not seen:
         raise InputError("empty-feed")
-    if check_budget is not None:
-        check_budget()

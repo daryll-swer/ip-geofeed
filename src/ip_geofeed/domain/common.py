@@ -2,12 +2,10 @@
 
 import json
 import re
-from datetime import UTC, datetime
 from typing import Literal
 
 BODY_LIMIT = 20 * 1024 * 1024
 CANDIDATE_LIMIT = 1024
-SELECTED_URL_LIMIT = 4096
 _DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 type InputSeverity = Literal["incomplete", "failure"]
 
@@ -56,18 +54,3 @@ def object_fields(value: object) -> dict[str, object]:
     # JSON object keys are strings. Narrow values to object until a caller validates them.
     fields: dict[str, object] = value
     return fields
-
-
-def timestamp(value: str) -> datetime:
-    """Parse an evidence timestamp in UTC, treating a missing offset as UTC."""
-    if not isinstance(value, str) or not 19 <= len(value) <= 35 or "T" not in value:
-        raise ValueError("invalid timestamp")
-    parsed = datetime.fromisoformat(
-        value.removesuffix("Z") + ("+00:00" if value.endswith("Z") else "")
-    )
-    local = parsed.replace(tzinfo=parsed.tzinfo or UTC)
-    try:
-        return local.astimezone(UTC)
-    except OverflowError:
-        # A valid local datetime can still fall outside datetime's range in UTC.
-        raise ValueError("invalid timestamp") from None
