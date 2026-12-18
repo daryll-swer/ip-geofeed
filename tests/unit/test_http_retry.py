@@ -1,13 +1,13 @@
-import ssl
 import unittest
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from email.utils import formatdate
+from itertools import chain, repeat
 from unittest.mock import MagicMock, Mock, patch
 
 from ip_geofeed.networking.deadlines import Clock, Deadline, FetchError
 from ip_geofeed.networking.protocol import parse_retry_after
-from ip_geofeed.networking.transport import Transport
+from ip_geofeed.networking.transport import Transport, UnconfirmedTarget
 from tests.support.fixtures import Timer
 from tests.support.http import A_FEED, B_FEED, FEED, Wire, feed_wire, http_wire, redirect_wire
 
@@ -180,9 +180,10 @@ class TransportTests(unittest.TestCase):
         for outer, latency, values, succeeds in (
             (12, 2, ("9",), True),
             (12, 2, ("10",), False),
+            (12, 2, ("11",), False),
             (900, 110, ("9",), True),
-            (900, 110, ("10",), True),
-            (600, 1, ("120",), True),
+            (900, 110, ("10",), False),
+            (600, 1, ("120",), False),
             (7200, 0, ("7000",), False),
             (7200, 0, ("9" * 5000,), False),
         ):
@@ -201,45 +202,123 @@ class TransportTests(unittest.TestCase):
                             (connect.call_count, timer.tick), (2, latency + int(values[0]))
                         )
                     else:
-                        with self.assertRaisesRegex(FetchError, "http-retry-after-budget-exceeded"):
+                        reason = "http-retry-after-budget-exceeded"
+                        with self.assertRaisesRegex(UnconfirmedTarget, reason):
                             client.get(A_FEED, timer.deadline)
+                        # Refusal must preserve the cooldown for a subsequent short lookup.
+                        with self.assertRaisesRegex(FetchError, reason):
+                            client.get(A_FEED, Deadline(timer.clock, latency + 1))
                         self.assertEqual((connect.call_count, timer.tick), (1, latency))
 
-    def test_redirect_wait_renewals_share_the_attempt_limit_without_replay(self) -> None:
+    def test_redirect_chain_checks_cycles_before_waiting_within_one_budget(self) -> None:
         for final, expected in (
             ("/four", "http-retry-after-budget-exceeded"),
             (A_FEED, "redirect-cycle"),
         ):
             with self.subTest(final=final):
-                timer = Timer(600)
+                timer = Timer(12)
                 replies = [
-                    redirect_wire(location, retry_after=("120",))
+                    redirect_wire(location, retry_after=("4",))
                     for location in ("/two", "/three", final)
                 ]
-                visits: list[tuple[float, float]] = []
-
-                def connect(
-                    _host: str,
-                    _port: int,
-                    attempt: Deadline,
-                    _context: ssl.SSLContext,
-                    clock: Timer = timer,
-                    sockets: list[MagicMock] = replies,
-                    seen: list[tuple[float, float]] = visits,
-                ) -> MagicMock:
-                    seen.append((clock.tick, attempt.end))
-                    response = sockets[len(seen) - 1]
-                    raw: bytes = response.recv.return_value
-                    response.recv.side_effect = Wire(raw, clock, delay=1).recv
-                    return response
-
                 with (
-                    patch("ip_geofeed.networking.transport.dial", side_effect=connect),
-                    self.assertRaisesRegex(FetchError, expected),
+                    patch("ip_geofeed.networking.transport.dial", side_effect=replies) as connect,
+                    self.assertRaisesRegex(UnconfirmedTarget, expected),
                 ):
                     Transport().get(A_FEED, timer.deadline)
-                self.assertEqual(visits, [(0, 120), (121, 241), (242, 362)])
-                self.assertEqual(timer.tick, 243)
+                self.assertEqual((connect.call_count, timer.tick), (3, 8))
+
+    def test_expired_deadline_prevents_first_attempt(self) -> None:
+        with (
+            patch("ip_geofeed.networking.transport.dial") as connect,
+            self.assertRaisesRegex(FetchError, "deadline-exceeded"),
+        ):
+            Transport().get(A_FEED, Timer(0).deadline)
+        connect.assert_not_called()
+
+    def test_redirect_cannot_proceed_on_early_wake_or_expired_attempt(self) -> None:
+        def check(reason: str, *ticks: int) -> None:
+            now = Mock(return_value=0)
+
+            def sleep(delay: float) -> None:
+                self.assertEqual(delay, 4)
+                # Resume during the wait check or at the start of the next hop.
+                now.side_effect = chain(ticks, repeat(ticks[-1]))
+
+            with (
+                patch(
+                    "ip_geofeed.networking.transport.dial",
+                    return_value=redirect_wire(B_FEED, retry_after=("4",)),
+                ) as connect,
+                self.assertRaisesRegex(UnconfirmedTarget, reason),
+            ):
+                Transport().get(A_FEED, Deadline(Clock(now, sleep), 600))
+            connect.assert_called_once()
+
+        check("http-retry-after-budget-exceeded", 2)
+        check("deadline-exceeded", 120)
+        check("deadline-exceeded", 119, 120)
+        check("deadline-exceeded", 119, 119, 120)
+
+    def test_timely_destination_start_preserves_transient_retries(self) -> None:
+        def check(timeout: int, code: str) -> None:
+            timer = Timer(600)
+            visits: list[tuple[str, float]] = []
+
+            def dial(host: str, *_args: object) -> MagicMock:
+                visits.append((host, timer.tick))
+                if host == "first.example":
+                    return redirect_wire(B_FEED, retry_after=("1",))
+                if len(visits) == 2:
+                    timer.sleep(timeout)
+                    raise FetchError(code, transient=True)
+                return feed_wire()
+
+            with patch("ip_geofeed.networking.transport.dial", side_effect=dial):
+                self.assertEqual(Transport().get(A_FEED, timer.deadline).body, FEED)
+            self.assertEqual(
+                visits,
+                [
+                    ("first.example", 0),
+                    ("second.example", 1),
+                    ("first.example", timeout + 2),
+                    ("second.example", timeout + 3),
+                ],
+            )
+
+        for code in ("deadline-exceeded", "dns-timeout"):
+            check(5, code)
+            check(119, code)
+
+    def test_time_lost_before_sleep_cannot_extend_a_wait_or_replay_a_redirect(self) -> None:
+        def check(reply: MagicMock, *, budget: int, start: int, resume: int, stop: int) -> None:
+            timer = Timer()
+            ticks: Iterator[float] = iter(())
+
+            def wall() -> float:
+                nonlocal ticks
+                # Deschedule after checking a transient delay, or just before
+                # checking a redirect delay (which also records a cooldown).
+                ticks = iter((start, start, start, resume))
+                return timer.clock.wall()
+
+            def now() -> float:
+                timer.tick = next(ticks, timer.tick)
+                return timer.tick
+
+            with (
+                patch(
+                    "ip_geofeed.networking.transport.dial", side_effect=[reply, feed_wire()]
+                ) as dial,
+                self.assertRaisesRegex(FetchError, "deadline-exceeded"),
+            ):
+                Transport().get(A_FEED, Deadline(Clock(now, timer.sleep, wall), budget))
+            self.assertEqual((dial.call_count, timer.tick), (1, stop))
+
+        busy = http_wire(b"HTTP/1.1 503 Busy\r\nRetry-After: 59\r\n\r\n")
+        check(busy, budget=60, start=0, resume=59, stop=60)
+        redirect = redirect_wire(B_FEED, retry_after=("2",))
+        check(redirect, budget=600, start=119, resume=120, stop=120)
 
     def test_redirect_delay_can_expire_while_recording_cooldowns(self) -> None:
         timer = Timer()

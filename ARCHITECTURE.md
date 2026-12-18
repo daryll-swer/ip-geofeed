@@ -73,11 +73,21 @@ The result is a human-readable table, not an authorisation token.
    incomplete (unavailable evidence). A malformed direct link cannot
    be rescued by the other source. Never contact or print observed URLs.
 
-The [transport](src/ip_geofeed/networking/) has no CSV, reporter or GitHub
-API dependency. See [ADR 0023](docs/adr/0023-network-safety.md) for network
-limits and [ADR 0024](docs/adr/0024-issue-recovery.md) for notification
-semantics. [Python maintenance](src/ip_geofeed/operations/maintenance.py)
-only compares stable release metadata with the pinned runtime.
+## Network timing
+
+The caller owns the overall deadline. IANA bootstrap uses the remaining
+prefix budget. RDAP gets half the time left after bootstrap, and WHOIS
+gets half the time left when it starts. Only RDAP follows redirects.
+[Python maintenance](src/ip_geofeed/operations/maintenance.py) has a
+separate 60-second deadline for its fixed release endpoint.
+
+The [transport](src/ip_geofeed/networking/transport.py) has no CSV,
+reporter or GitHub API dependency. One retry loop bounds both HTTPS and
+WHOIS. Each attempt ends at the earlier of the caller's deadline and
+120 seconds from its start. Redirects share that deadline; backoff
+between attempts uses the caller's time. See [ADR 0023](docs/adr/0023-network-safety.md)
+for network controls and [ADR 0024](docs/adr/0024-issue-recovery.md)
+for notification semantics.
 
 ## Diagnose and test
 
