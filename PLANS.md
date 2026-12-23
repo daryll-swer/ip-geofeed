@@ -5,7 +5,7 @@ Read [AGENTS.md](AGENTS.md) for the working rules and
 Check the publishing repository and its default branch before resuming.
 The evidence below is for AS149794, not a release or data requirement for a fork.
 
-## Verified production: 18 December 2026
+## Previous production checkpoint: 18 December 2026
 
 [PR #52 production evidence](https://github.com/daryll-swer/ip-geofeed/pull/52#issuecomment-7832174410):
 the PR tip, [GitHub test merge](https://github.com/daryll-swer/ip-geofeed/actions/runs/50238393887)
@@ -27,21 +27,19 @@ were unchanged.
 - Branch protection, including strict required `validate`, was unchanged.
   The historical issue remained closed. Monitoring uses Actions only.
 
-## Current work: IPv6 spelling and maintainer guidance
+## Current work: Bengaluru IPv4 location
 
-Base: `fd559edf69a0eb4d1f60c3de0b1e78baf0d1039a`. The previous validator
-accepted `2001:DB8::1` but rejected `2001:DB8::1/128`. The candidate
-rejects both spellings on publication. Canonical forms remain valid
-individually and duplicate together. Comparison stays advisory. The
-[operator guide](README.md#optional-local-tools) covers first setup and
-refresh without changing the bootstrap safeguards.
+Base: [PR #53](https://github.com/daryll-swer/ip-geofeed/pull/53#issuecomment-7832941883),
+accepted on `main` as `995a965e3fce21530b921b005aeeb3cce4534c1c`.
+Change only `122.99.127.0/24` from Singapore to Bengaluru, Karnataka,
+India (`IN,IN-KA,Bengaluru,560001`). Keep `122.99.126.0/23` blank and
+`2400:7060:1::/48` in Singapore. The README example follows the CSV.
 
-Local checks: validation and comparison against the base passed. All
-204 offline tests ran without skips, including failed repair without
-writes and rejection before registry access. Ruff, formatting, strict
-mypy, actionlint and the limited secret scan passed. The example rows
-validated, internal links resolved and the CSV blob stayed identical.
-These are local results, not evidence of a new deployment.
+Local verification: validation passed and comparison reported one location
+change, with no prefixes added or removed. A byte comparison confirmed
+the exact row replacement and no other CSV changes (nine prefixes,
+425 bytes, 11 CRLF lines). All 204 offline tests passed without skips,
+as did Ruff, formatting, strict mypy, actionlint and the limited secret scan.
 
 ## Boundaries to retain
 
@@ -56,14 +54,7 @@ These are local results, not evidence of a new deployment.
 
 ## Next safe action
 
-Protected review and final verification found no functional regression.
-The one documentation recheck covered tree `a84be79ed351b98368a013db7f6313ee22f1b37f`.
-Only this checkpoint and the README changed afterwards: clarify inherited
-fork links and check Python and pip before moving an old environment.
-
-Obtain an operator decision on the final documentation delta before
-release. Do not repeat the general review. GitHub CI and post-merge
-checks are pending. If already published, check the PR and the accepted
-commit's two push workflows before acting. Record production evidence
-on that PR and return to routine monitoring. Revert a material regression
-through a protected PR.
+Use the [release checks](AGENTS.md#verify-and-hand-off) for this change.
+After merge, check both push workflows for the accepted commit and compare
+the public CSV bytes with Git. See the [pull request for this branch](https://github.com/daryll-swer/ip-geofeed/pulls?q=is%3Apr+head%3Adata%2Fbengaluru-122-99-127)
+for the outcome before taking further action.

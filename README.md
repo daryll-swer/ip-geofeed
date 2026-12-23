@@ -76,9 +76,9 @@ They mean the same thing, so listing both is a duplicate. If you see
 
 **Overlapping ranges are allowed.** A blank location means the operator
 supplies no fixed geography for that range. For example, AS149794 leaves
-`122.99.126.0/23` and `2400:7060::/44` blank and lists the more specific
-`122.99.127.0/24` and `2400:7060:1::/48` for Singapore. A fork can replace
-all these rows.
+`122.99.126.0/23` and `2400:7060::/44` blank. The more specific entries
+locate `122.99.127.0/24` in Bengaluru and `2400:7060:1::/48` in Singapore.
+A fork can replace all these rows.
 
 ## Publish your own feed
 
